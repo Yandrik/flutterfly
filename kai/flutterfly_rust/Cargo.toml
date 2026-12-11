@@ -1,0 +1,15 @@
+[package]
+name = "flutterfly_rust"
+version = "0.1.0"
+edition = "2021"
+description = "FLUTTER — neural-particle ecosystems with counterfactual branching (Rust + wgpu)"
+
+[dependencies]
+winit = "0.30"
+wgpu = "0.20"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = true
+opt-level = 3
