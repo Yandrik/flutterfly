@@ -71,6 +71,101 @@ class SimServer:
         spec_path.write_text(json.dumps(specs))
         self._call("render-crops", "--crops", spec_path, "--gpu", gpu)
 
+    def export_specimen(
+        self, checkpoint: Path, cx: float, cy: float, radius: float, output: Path, gpu: int = 0
+    ) -> None:
+        """Cuts the organism around `(cx, cy)` out of a `.flf` checkpoint into a `.flsp` file."""
+        output.parent.mkdir(parents=True, exist_ok=True)
+        self._call(
+            "export-specimen", "--checkpoint", checkpoint, "--cx", cx, "--cy", cy,
+            "--radius", radius, "--output", output, "--gpu", gpu,
+        )  # fmt: skip
+
+    def breed_hero(
+        self,
+        specimen: Path,
+        config: str | Path,
+        output: Path,
+        *,
+        preview_png: Path | None = None,
+        gpu: int = 0,
+        grid_size: int = 1024,
+        target_pop: int = 1_000_000,
+        copies: int = 4,
+        seed: int | None = None,
+        warmup_ticks: int = 120,
+        genome_bank: Path | None = None,
+    ) -> None:
+        """Transplants a specimen into a hero world whose physics are scaled from `config`.
+
+        `config` is a preset name, a JSON config or a `.flf` checkpoint.
+        """
+        args: list[object] = [
+            "breed-hero", "--specimen", specimen, "--config", config, "--output", output,
+            "--gpu", gpu, "--grid-size", grid_size, "--target-pop", target_pop,
+            "--copies", copies, "--warmup-ticks", warmup_ticks,
+        ]  # fmt: skip
+        if preview_png is not None:
+            args += ["--preview-png", preview_png]
+            preview_png.parent.mkdir(parents=True, exist_ok=True)
+        if seed is not None:
+            args += ["--seed", seed]
+        if genome_bank is not None:
+            args += ["--genome-bank", genome_bank]
+        output.parent.mkdir(parents=True, exist_ok=True)
+        self._call(*args, timeout=600.0 + warmup_ticks)
+
+    def render_video(
+        self,
+        input_path: str | Path,
+        output: Path,
+        *,
+        gpu: int = 0,
+        warmup_ticks: int = 0,
+        frames: int = 360,
+        ticks_per_frame: int = 2,
+        fps: int = 60,
+        width: int = 1080,
+        height: int = 1080,
+        supersample: bool = True,
+        cx: float | None = None,
+        cy: float | None = None,
+        zoom_start: float = 1.0,
+        zoom_end: float = 18.0,
+        mode: str = "stained-glass",
+        contours: bool = True,
+        follow_roi: bool = False,
+        storyboard: Path | None = None,
+        crf: int = 16,
+        x264_preset: str = "medium",
+    ) -> None:
+        """Exports an H.264 video of a preset or `.flf` checkpoint.
+
+        A `storyboard` replaces the zoom, mode and contour arguments. `follow_roi` replaces the
+        camera center, also the storyboard's, by the organism tracked from `(cx, cy)`.
+        """
+        args: list[object] = [
+            "render", "--input", input_path, "--output", output, "--gpu", gpu,
+            "--warmup-ticks", warmup_ticks, "--frames", frames,
+            "--ticks-per-frame", ticks_per_frame, "--fps", fps, "--width", width,
+            "--height", height, "--zoom-start", zoom_start, "--zoom-end", zoom_end,
+            "--mode", mode, "--crf", crf, "--x264-preset", x264_preset,
+        ]  # fmt: skip
+        if cx is not None:
+            args += ["--cx", cx]
+        if cy is not None:
+            args += ["--cy", cy]
+        if storyboard is not None:
+            args += ["--storyboard", storyboard]
+        if not supersample:
+            args.append("--no-supersample")
+        if not contours:
+            args.append("--no-contours")
+        if follow_roi:
+            args.append("--follow-roi")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        self._call(*args, timeout=600.0 + warmup_ticks + 10.0 * frames)
+
     def run_trial(
         self,
         config_path: Path,

@@ -307,6 +307,17 @@ impl SimConfig {
         cfg
     }
 
+    /// Dense Hero 3M mega-world profile at 1024x1024 (fits comfortably inside 24GB RTX 4090 & 32GB RX 7900).
+    pub fn dense_hero_3m() -> Self {
+        let mut cfg = Self::hero_1m();
+        cfg.preset_name = "dense_hero_3m_1024".to_string();
+        cfg.max_cells = 3_200_000;
+        cfg.target_pop = 3_000_000;
+        cfg.initial_pop = 2_200_000;
+        cfg.cell_diameter_texels = 0.58;
+        cfg
+    }
+
     /// Validate structural constraints before creating GPU resources.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(

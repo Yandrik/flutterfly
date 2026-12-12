@@ -6,6 +6,7 @@ import { ColorScale, METRICS, isActive, type MetricKey } from "./metrics";
 import type { ArchiveEntry, ArchiveResponse, CheckpointInfo, GpuInfo } from "./protocol";
 import { Scatter } from "./scatter";
 import { clamp, fmtCompact, fmtFixed, fmtInt, fmtSigned, h, loadPref, savePref, setText } from "./util";
+import { parseVlmVerdict, vlmPills } from "./vlm";
 
 /** While the atlas is hidden only its badge needs the archive, so it polls less often. */
 const POLL_VISIBLE_MS = 5000;
@@ -345,6 +346,7 @@ function tipContent(e: ArchiveEntry): HTMLElement[] {
     h("dt", {}, label),
     h("dd", {}, value, note && h("span", {}, note)),
   ];
+  const verdict = parseVlmVerdict(e.vlm_caption);
   return [
     h("header", {}, h("strong", {}, e.exp_id), statusTag(e), h("span", {}, `gen ${e.generation}`)),
     h(
@@ -353,6 +355,16 @@ function tipContent(e: ArchiveEntry): HTMLElement[] {
       picture(e.thumb_url, "", "", "No world image"),
       ...(e.best_crop_url ? [picture(e.best_crop_url, "", "", "")] : []),
     ),
+    ...(verdict
+      ? [
+          h(
+            "div",
+            { class: "tip-verdict" },
+            h("span", { class: "vlm-pills" }, ...vlmPills(verdict)),
+            verdict.text && h("p", {}, verdict.text),
+          ),
+        ]
+      : []),
     h(
       "dl",
       {},

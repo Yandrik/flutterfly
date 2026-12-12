@@ -7,7 +7,16 @@ import { Connection, type LinkState } from "./connection";
 import { Drawer } from "./drawer";
 import { Hud } from "./hud";
 import { Inspector } from "./inspector";
-import type { ArchiveEntry, ClientMessage, GpuInfo, LoadJob, ServerMessage, Telemetry } from "./protocol";
+import type {
+  ArchiveEntry,
+  BreedSpecimen,
+  Camera,
+  ClientMessage,
+  GpuInfo,
+  LoadJob,
+  ServerMessage,
+  Telemetry,
+} from "./protocol";
 import { Stage } from "./stage";
 import { StreamControl } from "./stream";
 import { Toasts } from "./toasts";
@@ -19,6 +28,10 @@ const DRAWER_WIDTH = 336;
 const OVERLAY_BREAKPOINT = 860;
 /** Received fps needs a moment to settle after resuming the stream. */
 const RESUME_SETTLE_MS = 3000;
+const HERO_GRID = 1024;
+/** Where `breed_specimen` leaves the server's camera: close up on the middle copy. */
+const HERO_CAMERA: Camera = { cx: HERO_GRID / 2, cy: HERO_GRID / 2, zoom: 8 };
+const CINEMA_HINT = "Cinema mode — press K or Esc to restore UI";
 
 type Mode = "live" | "atlas";
 
@@ -47,6 +60,8 @@ let awaitingLoad = false;
 let awaitingFocus: ArchiveEntry | null = null;
 /** The discovery on screen whose best organism can still be revisited. */
 let shownSpecimen: ArchiveEntry | null = null;
+/** The hero world being grown. The server answers nothing else meanwhile. */
+let breeding: { exp: string; millions: number } | null = null;
 let mode: Mode = "live";
 let resumedAt = -Infinity;
 
@@ -65,6 +80,7 @@ const connection = new Connection({
 const camera = new CameraLink((cam) => connection.send({ type: "camera_set", ...cam }));
 const stage: Stage = new Stage(byId<HTMLCanvasElement>("view"), camera, {
   onInspect: (px, py, x, y) => {
+    if (inCinema()) return;
     if (send({ type: "inspect_pixel", px, py })) inspector.open(x, y);
   },
   onViewChange: paintView,
@@ -80,6 +96,7 @@ const drawer = new Drawer(
       awaitingSave = send(name ? { type: "save_checkpoint", name } : { type: "save_checkpoint" });
     },
     refreshCheckpoints: () => void refreshCheckpoints(true),
+    enterCinema: () => setCinema(true),
   },
   stream,
 );
@@ -93,6 +110,20 @@ const atlas = new Atlas(byId("atlas"), {
     if (entry.best_roi) showSpecimen(entry);
     awaitingFocus = focus ? entry : null;
     setMode("live");
+  },
+  breed: (entry, checkpointId, roi, millions) => {
+    const sent = breed(entry.exp_id, millions, {
+      checkpoint_id: checkpointId,
+      cx: roi.cx,
+      cy: roi.cy,
+      // Some margin, so the cut does not clip the wings.
+      radius: Math.max(roi.radius * 1.4, 16),
+      copies: 4,
+      hero_grid_size: HERO_GRID,
+      hero_target_pop: millions * 1_000_000,
+      warmup_ticks: 60,
+    });
+    if (sent) setMode("live");
   },
   onArchive: (active) => {
     setText(atlasCount, fmtInt(active));
@@ -111,9 +142,31 @@ function send(msg: ClientMessage): boolean {
   return sent;
 }
 
-/** Replaces the world on the selected GPU. */
 function loadJob(job: LoadJob): boolean {
-  if (!send({ type: "load_job", ...job })) return false;
+  return replaceWorld({ type: "load_job", ...job });
+}
+
+function breed(exp: string, millions: number, job: BreedSpecimen): boolean {
+  if (!replaceWorld({ type: "breed_specimen", ...job })) return false;
+  toasts.show("info", `Breeding ${exp} into ${HERO_GRID}² Hero...`);
+  setBreeding({ exp, millions });
+  return true;
+}
+
+/** Locks the view on the old world until the hero world is ready. */
+function setBreeding(next: typeof breeding): void {
+  breeding = next;
+  connection.expectSilence = next !== null;
+  paintNotice();
+}
+
+/** Replaces the world on the selected GPU. */
+function replaceWorld(msg: ClientMessage): boolean {
+  if (breeding) {
+    toasts.show("info", `Still breeding ${breeding.exp}. Try again once it is live.`);
+    return false;
+  }
+  if (!send(msg)) return false;
   // The server recentres the camera for a new world; follow it.
   camera.release();
   drawer.adoptJob();
@@ -141,6 +194,14 @@ function focusOrganism(entry: ArchiveEntry): void {
   stage.cameraChanged();
 }
 
+function focusHero(): void {
+  camera.reset(HERO_CAMERA, HERO_GRID);
+  // Sent as well, in case a camera move was still queued behind the breeding.
+  camera.move(HERO_CAMERA);
+  camera.flush();
+  stage.cameraChanged();
+}
+
 function onLinkState(state: LinkState): void {
   hud.setLink(state);
   drawer.setLink(state);
@@ -157,6 +218,10 @@ function onLinkState(state: LinkState): void {
     lostMessage = `Lost the connection to GPU ${selectedGpu}. Reconnecting…`;
     toasts.show("error", lostMessage);
     telemetry = null;
+    // Replies to whatever was requested are lost with the socket.
+    awaitingSave = awaitingLoad = false;
+    awaitingFocus = null;
+    setBreeding(null);
     inspector.close();
   }
   paintNotice();
@@ -178,6 +243,8 @@ function onMessage(msg: ServerMessage): void {
         void refreshCheckpoints(false);
       } else if (awaitingLoad) {
         awaitingLoad = false;
+        if (breeding && msg.ok) focusHero();
+        setBreeding(null);
         if (!msg.ok) showSpecimen(null);
         else if (awaitingFocus) focusOrganism(awaitingFocus);
         awaitingFocus = null;
@@ -200,6 +267,7 @@ function selectGpu(id: number): void {
   stage.clear();
   inspector.close();
   awaitingLoad = false;
+  setBreeding(null);
   showSpecimen(null);
   paintTitle();
   const gpu = gpus.find((g) => g.gpu_id === id);
@@ -261,10 +329,12 @@ function paintNotice(): void {
     text = gpuListFailed ? "sim-server is not answering. Retrying…" : "Looking for GPUs…";
   } else if (state === "connecting") text = `Connecting to GPU ${selectedGpu}…`;
   else if (state === "retrying") text = `Reconnecting to GPU ${selectedGpu}…`;
+  else if (breeding) text = `Breeding ${breeding.exp} into Hero ${breeding.millions}M…`;
   else if (!stage.hasFrame) text = "Waiting for the first frame…";
   setText(notice, text);
   notice.hidden = text === "";
-  document.body.classList.toggle("is-stale", stage.hasFrame && state !== "open");
+  document.body.classList.toggle("is-stale", stage.hasFrame && (state !== "open" || breeding !== null));
+  document.body.classList.toggle("is-breeding", breeding !== null);
 }
 
 function paintTitle(): void {
@@ -277,6 +347,7 @@ function setMode(next: Mode): void {
   if (mode === "atlas" && next === "live") resumedAt = performance.now();
   mode = next;
   const inAtlas = next === "atlas";
+  if (inAtlas) setCinema(false);
   document.body.classList.toggle("in-atlas", inAtlas);
   byId("mode-live").setAttribute("aria-pressed", String(!inAtlas));
   byId("mode-atlas").setAttribute("aria-pressed", String(inAtlas));
@@ -297,8 +368,28 @@ function setDrawer(open: boolean): void {
   drawerEl.inert = !open;
   drawerToggle.setAttribute("aria-expanded", String(open));
   drawerToggle.title = open ? "Hide controls (Tab)" : "Show controls (Tab)";
-  stage.setInset(open && window.innerWidth >= OVERLAY_BREAKPOINT ? DRAWER_WIDTH : 0);
+  layoutStage();
   savePref("drawer", open);
+}
+
+/** Makes room for the drawer, or in cinema mode streams a picture that fills the window. */
+function layoutStage(): void {
+  const cinema = inCinema();
+  const beside = !cinema && drawerOpen() && window.innerWidth >= OVERLAY_BREAKPOINT;
+  stage.setInset(beside ? DRAWER_WIDTH : 0);
+  stream.setAspect(cinema ? window.innerWidth / Math.max(1, window.innerHeight) : 1);
+}
+
+/** Cinema mode hides every overlay of the live view and leaves only the picture. */
+function setCinema(on: boolean): void {
+  if (on === inCinema() || (on && mode !== "live")) return;
+  document.body.classList.toggle("cinema-mode", on);
+  if (on) {
+    inspector.close();
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    toasts.show("hint", CINEMA_HINT);
+  } else toasts.retract("hint", CINEMA_HINT);
+  layoutStage();
 }
 
 function setHud(visible: boolean): void {
@@ -306,7 +397,13 @@ function setHud(visible: boolean): void {
   savePref("hud", visible);
 }
 
-const drawerOpen = () => document.body.classList.contains("drawer-open");
+// Declarations, not constants: the stage and drawer callbacks above may ask at any time.
+function drawerOpen(): boolean {
+  return document.body.classList.contains("drawer-open");
+}
+function inCinema(): boolean {
+  return document.body.classList.contains("cinema-mode");
+}
 
 // --- Keyboard -----------------------------------------------------------------------------------
 
@@ -324,6 +421,10 @@ document.addEventListener("pointerup", () => {
 window.addEventListener("keydown", (e) => {
   const focused = document.activeElement;
   if (e.key === "Escape") {
+    if (inCinema()) {
+      setCinema(false);
+      return;
+    }
     if (mode === "atlas" && !focused?.matches(TEXT_ENTRY)) atlas.clearSelection();
     inspector.close();
     if (focused instanceof HTMLElement) focused.blur();
@@ -344,6 +445,16 @@ window.addEventListener("keydown", (e) => {
   // The remaining shortcuts steer the simulation, which is out of sight in the atlas.
   if (mode === "atlas") {
     if (plain && letter === "f") atlas.fit();
+    return;
+  }
+  if (plain && letter === "k") {
+    setCinema(!inCinema());
+    e.preventDefault();
+    return;
+  }
+  // These two only rearrange overlays that cinema mode hides.
+  if (inCinema() && (e.key === "Tab" || letter === "h")) {
+    e.preventDefault();
     return;
   }
 

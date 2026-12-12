@@ -25,12 +25,16 @@ const BACKOFF_MIN_MS = 500;
 const BACKOFF_MAX_MS = 8000;
 /** Telemetry runs at 5-10 Hz, so this much silence means a half-open socket. */
 const SILENCE_LIMIT_MS = 15_000;
+/** Growing a multi-million cell world blocks the server's socket, telemetry included. */
+const BUSY_SILENCE_LIMIT_MS = 180_000;
 const STATS_WINDOW_MS = 2000;
 const SEQ_RESET_GAP = 16;
 
 /** One GPU stream at a time, with automatic reconnect and ACK flow control. */
 export class Connection {
   state: LinkState = "idle";
+  /** Set while the server works on a long job and is expected to go quiet. */
+  expectSilence = false;
   private ws: WebSocket | null = null;
   private path: string | null = null;
   private attempts = 0;
@@ -45,7 +49,8 @@ export class Connection {
 
   constructor(private readonly handlers: ConnectionHandlers) {
     window.setInterval(() => {
-      if (this.state === "open" && performance.now() - this.lastMessageAt > SILENCE_LIMIT_MS) {
+      const limit = this.expectSilence ? BUSY_SILENCE_LIMIT_MS : SILENCE_LIMIT_MS;
+      if (this.state === "open" && performance.now() - this.lastMessageAt > limit) {
         this.drop();
       }
     }, 2000);

@@ -9,7 +9,8 @@ use jpeg_encoder::{ColorType, Encoder};
 use sim_core::config::{CameraState, RenderConfig, SimConfig};
 use sim_core::{
     CellInspectInfo, EvalMapExtractor, GpuContext, SimEngine, SimRenderer, SimStats,
-    load_checkpoint, save_checkpoint,
+    export_specimen, load_checkpoint, load_genome_bank, save_checkpoint,
+    seed_engine_from_genome_bank, transplant_specimen,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{error, info, warn};
@@ -18,6 +19,7 @@ use crate::protocol::{
     ClientMessage, GpuWorkerSummary, PhysicsSnapshot, RenderStyleSnapshot, ServerMessage,
     resolve_preset,
 };
+use crate::video::{scale_config_to_hero, specimen_ring_centers};
 
 /// Single encoded JPEG frame shared (zero-copy) across all connected WS clients on one GPU.
 #[derive(Clone, Debug)]
@@ -57,6 +59,7 @@ impl GpuWorkerHandle {
         gpu_id: usize,
         initial_config: SimConfig,
         checkpoints_dir: PathBuf,
+        archive_dir: PathBuf,
         initial_target_sps: f32,
     ) -> Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -99,6 +102,7 @@ impl GpuWorkerHandle {
                     gpu_id,
                     initial_config,
                     checkpoints_dir,
+                    archive_dir,
                     initial_target_sps,
                     cmd_rx,
                     frame_tx_w,
@@ -144,6 +148,7 @@ fn run_worker_thread(
     gpu_id: usize,
     mut config: SimConfig,
     checkpoints_dir: PathBuf,
+    archive_dir: PathBuf,
     mut target_sps: f32,
     mut cmd_rx: mpsc::UnboundedReceiver<WorkerCommand>,
     frame_tx: broadcast::Sender<Arc<EncodedFrame>>,
@@ -266,6 +271,7 @@ fn run_worker_thread(
                         &mut target_fps,
                         &mut pinned_quality,
                         &checkpoints_dir,
+                        &archive_dir,
                         &mut force_render,
                     );
                     if let (Some(tx), Some(resp)) = (reply_tx, reply) {
@@ -464,6 +470,7 @@ fn handle_client_command(
     target_fps: &mut u8,
     pinned_quality: &mut Option<u8>,
     checkpoints_dir: &Path,
+    archive_dir: &Path,
     force_render: &mut bool,
 ) -> Option<ServerMessage> {
     match msg {
@@ -597,6 +604,7 @@ fn handle_client_command(
             seed,
             checkpoint_id,
             config: inline_cfg,
+            genome_bank_id,
         } => {
             if let Some(ckpt_id) = checkpoint_id.filter(|s| !s.is_empty()) {
                 // Sanitize filename to prevent path traversal
@@ -628,52 +636,123 @@ fn handle_client_command(
                         })
                     }
                 }
-            } else if let Some(mut cfg) = inline_cfg {
-                if let Some(s) = seed {
-                    cfg.seed = s;
-                }
-                match cfg
-                    .validate()
-                    .and_then(|_| engine.reset(cfg.clone()).map(|_| cfg))
-                {
-                    Ok(cfg) => {
-                        *config = cfg;
-                        *camera = CameraState::centered(config.grid_size);
-                        *force_render = true;
-                        Some(ServerMessage::Status {
-                            ok: true,
-                            message: format!(
-                                "Launched '{}' (seed {}, G={})",
-                                config.preset_name, config.seed, config.grid_size
-                            ),
-                        })
-                    }
-                    Err(e) => Some(ServerMessage::Status {
-                        ok: false,
-                        message: format!("Inline config launch failed: {e}"),
-                    }),
-                }
             } else {
-                let preset_name = preset.unwrap_or_else(|| "search".to_string());
-                match resolve_preset(&preset_name, seed)
-                    .and_then(|cfg| engine.reset(cfg.clone()).map(|_| cfg))
-                {
+                let target_cfg_res = if let Some(mut cfg) = inline_cfg {
+                    if let Some(s) = seed {
+                        cfg.seed = s;
+                    }
+                    cfg.validate().map(|_| cfg)
+                } else {
+                    let preset_name = preset.unwrap_or_else(|| "search".to_string());
+                    resolve_preset(&preset_name, seed)
+                };
+                match target_cfg_res.and_then(|cfg| engine.reset(cfg.clone()).map(|_| cfg)) {
                     Ok(cfg) => {
+                        let mut bank_note = String::new();
+                        if let Some(bank_id) = genome_bank_id.filter(|s| !s.is_empty()) {
+                            if let Some(safe) = Path::new(&bank_id).file_name() {
+                                let bank_path = archive_dir.join(safe);
+                                if bank_path.is_file() {
+                                    match load_genome_bank(&bank_path)
+                                        .and_then(|(_, g)| seed_engine_from_genome_bank(engine, &g))
+                                    {
+                                        Ok(n) => bank_note = format!(" + {n} bank cells"),
+                                        Err(e) => {
+                                            warn!("Failed loading genome bank {:?}: {e}", bank_path)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         *config = cfg;
                         *camera = CameraState::centered(config.grid_size);
                         *force_render = true;
                         Some(ServerMessage::Status {
                             ok: true,
                             message: format!(
-                                "Launched '{}' (seed {}, G={})",
+                                "Launched '{}' (seed {}, G={}){bank_note}",
                                 config.preset_name, config.seed, config.grid_size
                             ),
                         })
                     }
                     Err(e) => Some(ServerMessage::Status {
                         ok: false,
-                        message: format!("Preset launch failed: {e}"),
+                        message: format!("World launch failed: {e}"),
                     }),
+                }
+            }
+        }
+        ClientMessage::BreedSpecimen {
+            checkpoint_id,
+            cx,
+            cy,
+            radius,
+            copies,
+            hero_grid_size,
+            hero_target_pop,
+            warmup_ticks,
+        } => {
+            let res = (|| -> Result<String> {
+                if !checkpoint_id.is_empty() {
+                    let safe_name = Path::new(&checkpoint_id)
+                        .file_name()
+                        .context("Invalid checkpoint filename")?;
+                    let ckpt_path = checkpoints_dir.join(safe_name);
+                    load_checkpoint(engine, &ckpt_path)?;
+                }
+                let src_cfg = engine.config().clone();
+                let g = src_cfg.grid_size as f32;
+                let r = radius.clamp(6.0, g * 0.45);
+                let bbox_min = [(cx - r).rem_euclid(g), (cy - r).rem_euclid(g)];
+                let bbox_max = [(cx + r).rem_euclid(g), (cy + r).rem_euclid(g)];
+
+                std::fs::create_dir_all(checkpoints_dir)?;
+                let tmp_specimen = checkpoints_dir.join(format!(".breed_{}.flsp", std::process::id()));
+                let extracted = export_specimen(engine, bbox_min, bbox_max, &tmp_specimen)?;
+
+                let h_grid = hero_grid_size.unwrap_or(1024).clamp(512, 1024);
+                let h_pop = hero_target_pop.unwrap_or(1_000_000).clamp(100_000, 3_000_000);
+                let hero_cfg = scale_config_to_hero(src_cfg, h_grid, h_pop);
+                hero_cfg.validate()?;
+                engine.reset(hero_cfg.clone())?;
+
+                let centers = specimen_ring_centers(hero_cfg.grid_size, copies.unwrap_or(4));
+                let mut placed = 0usize;
+                for c in &centers {
+                    placed += transplant_specimen(engine, &tmp_specimen, *c)?;
+                }
+                let _ = std::fs::remove_file(&tmp_specimen);
+
+                let warm = warmup_ticks.unwrap_or(60).min(500);
+                let mut rem = warm;
+                while rem > 0 {
+                    let b = rem.min(32);
+                    engine.step(b);
+                    rem -= b;
+                }
+
+                *config = hero_cfg;
+                *camera = CameraState {
+                    cx: config.grid_size as f32 * 0.5,
+                    cy: config.grid_size as f32 * 0.5,
+                    zoom: 8.0,
+                };
+                *force_render = true;
+                Ok(format!(
+                    "Bred specimen ({extracted} cells x {} = {placed}) into {}² Hero ({} target pop)",
+                    centers.len(),
+                    config.grid_size,
+                    config.target_pop
+                ))
+            })();
+            match res {
+                Ok(msg) => Some(ServerMessage::Status { ok: true, message: msg }),
+                Err(e) => {
+                    error!("BreedSpecimen failed: {e:#}");
+                    Some(ServerMessage::Status {
+                        ok: false,
+                        message: format!("Breed failed: {e}"),
+                    })
                 }
             }
         }

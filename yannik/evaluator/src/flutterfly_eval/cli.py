@@ -30,6 +30,13 @@ def _positive(text: str) -> int:
     return value
 
 
+def _non_negative(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     formatter = argparse.ArgumentDefaultsHelpFormatter
     parser = argparse.ArgumentParser(prog="flutterfly-eval", description=__doc__)
@@ -85,6 +92,46 @@ def build_parser() -> argparse.ArgumentParser:
         "--base-url", default=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
     )
     judge.add_argument("--model", required=True, help="vision model name at that endpoint")
+
+    switch = argparse.BooleanOptionalAction
+    hero = commands.add_parser(
+        "breed-hero", formatter_class=formatter, help="breed the best organism and film it"
+    )
+    hero.add_argument("--archive-dir", type=Path, default=_REPO / "archive")
+    hero.add_argument("--checkpoints-dir", type=Path, default=_REPO / "checkpoints")
+    hero.add_argument("--sim-server", type=Path, default=DEFAULT_SIM_SERVER)
+    hero.add_argument("--out-dir", type=Path, help="(default: hero/ in the archive directory)")
+    hero.add_argument("--exp-id", help="entry to breed (default: the best one)")
+    hero.add_argument("--gpu", type=int, default=0, help="sim-server GPU index")
+    hero.add_argument("--grid-size", type=_positive, default=1024)
+    hero.add_argument("--target-pop", type=_positive, default=1_000_000)
+    hero.add_argument("--copies", type=_positive, default=4, help="organisms to transplant")
+    hero.add_argument("--warmup-ticks", type=_non_negative, default=120)
+    hero.add_argument(
+        "--genome-bank", action=switch, default=False,
+        help="fill the background from the archive's genome bank",
+    )  # fmt: skip
+    hero.add_argument("--render-video", action=switch, default=True)
+    hero.add_argument("--frames", type=_positive, default=360)
+    hero.add_argument("--fps", type=_positive, default=60)
+    hero.add_argument("--width", type=_positive, default=1080)
+    hero.add_argument("--height", type=_positive, default=1080)
+    hero.add_argument("--supersample", action=switch, default=True, help="render at 2x")
+    hero.add_argument("--follow-roi", action=switch, default=True, help="track the organism")
+    hero.add_argument("--max-zoom", type=float, default=26.0)
+    hero.add_argument(
+        "--crf", type=_non_negative, default=16, help="H.264 quality, lower is better"
+    )
+
+    report = commands.add_parser(
+        "report", formatter_class=formatter, help="write an HTML showcase of the archive"
+    )
+    report.add_argument("--archive-dir", type=Path, default=_REPO / "archive")
+    report.add_argument("--output", type=Path, required=True, help="HTML file to write")
+    report.add_argument("--top", type=_positive, default=20, help="entries with a card")
+    report.add_argument(
+        "--embed-images", action="store_true", help="put the images into the HTML file"
+    )
     return parser
 
 
@@ -150,6 +197,49 @@ def _judge(args: argparse.Namespace) -> int:
     return 0
 
 
+def _breed_hero(args: argparse.Namespace) -> int:
+    from .hero import run_breed_hero
+
+    result = run_breed_hero(
+        args.archive_dir,
+        args.checkpoints_dir,
+        args.out_dir or args.archive_dir / "hero",
+        SimServer(args.sim_server),
+        exp_id=args.exp_id,
+        gpu=args.gpu,
+        grid_size=args.grid_size,
+        target_pop=args.target_pop,
+        copies=args.copies,
+        warmup_ticks=args.warmup_ticks,
+        use_genome_bank=args.genome_bank,
+        render_video=args.render_video,
+        frames=args.frames,
+        fps=args.fps,
+        width=args.width,
+        height=args.height,
+        supersample=args.supersample,
+        follow_roi=args.follow_roi,
+        max_zoom=args.max_zoom,
+        crf=args.crf,
+    )
+    print(f"Bred {result.exp_id}")
+    for path in (result.hero_checkpoint, result.preview, result.storyboard, result.video):
+        if path:
+            print(f"  {path}")
+    return 0
+
+
+def _report(args: argparse.Namespace) -> int:
+    from .report import generate_showcase_report
+
+    print(
+        generate_showcase_report(
+            args.archive_dir, args.output, top=args.top, embed_images=args.embed_images
+        )
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     # Only our own progress: model loading logs every HTTP request and weight file at INFO.
@@ -157,7 +247,13 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S"
     )
     logging.getLogger("flutterfly_eval").setLevel(logging.INFO)
-    handler = {"sweep": _sweep, "verify-synthetic": _verify, "vlm-judge": _judge}[args.command]
+    handler = {
+        "sweep": _sweep,
+        "verify-synthetic": _verify,
+        "vlm-judge": _judge,
+        "breed-hero": _breed_hero,
+        "report": _report,
+    }[args.command]
     try:
         return handler(args)
     except (SimError, RuntimeError, FileNotFoundError, ValueError) as error:

@@ -32,7 +32,10 @@ use crate::protocol::{
     resolve_preset,
 };
 use crate::synthetic::{generate_synthetic_suite, render_crops_batch};
-use crate::video::{HeadlessRunArgs, RenderVideoArgs, export_video, run_headless_trial};
+use crate::video::{
+    BreedHeroArgs, HeadlessRunArgs, RenderVideoArgs, breed_hero_cli, export_specimen_cli,
+    export_video, run_headless_trial,
+};
 use crate::worker::{GpuWorkerHandle, WorkerCommand};
 
 #[derive(Parser, Debug)]
@@ -148,25 +151,119 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_supersample: bool,
 
-        /// Starting zoom factor.
+        /// Optional initial camera center X in world coordinates (defaults to grid_size / 2).
+        #[arg(long)]
+        cx: Option<f32>,
+
+        /// Optional initial camera center Y in world coordinates (defaults to grid_size / 2).
+        #[arg(long)]
+        cy: Option<f32>,
+
+        /// Starting zoom factor (ignored when `--storyboard` is provided).
         #[arg(long, default_value_t = 1.0)]
         zoom_start: f32,
 
-        /// Ending zoom factor.
+        /// Ending zoom factor (ignored when `--storyboard` is provided).
         #[arg(long, default_value_t = 12.0)]
         zoom_end: f32,
 
-        /// Shading mode.
+        /// Shading mode (ignored when `--storyboard` is provided).
         #[arg(long, value_enum, default_value_t = CliRenderMode::StainedGlass)]
         mode: CliRenderMode,
 
-        /// Disable log-field contours.
+        /// Disable log-field contours (ignored when `--storyboard` is provided).
         #[arg(long, default_value_t = false)]
         no_contours: bool,
+
+        /// Smoothly track the local foreground organism centroid near `(cx, cy)` across frames.
+        #[arg(long, default_value_t = false)]
+        follow_roi: bool,
+
+        /// Optional multi-keyframe camera & shader choreography JSON (`storyboard.json`).
+        #[arg(long)]
+        storyboard: Option<PathBuf>,
 
         /// libx264 CRF quality (lower = higher quality).
         #[arg(long, default_value_t = 16)]
         crf: u32,
+
+        /// libx264 encoder speed preset (`fast`, `medium`, `slow`).
+        #[arg(long, default_value = "medium")]
+        x264_preset: String,
+    },
+
+    /// Extract a single organism specimen around `(cx, cy, radius)` from a `.flf` checkpoint into `.flsp`.
+    ExportSpecimen {
+        /// Source `.flf` checkpoint path.
+        #[arg(long)]
+        checkpoint: PathBuf,
+
+        /// Organism center X in world coordinates.
+        #[arg(long)]
+        cx: f32,
+
+        /// Organism center Y in world coordinates.
+        #[arg(long)]
+        cy: f32,
+
+        /// Bounding radius in world texels.
+        #[arg(long)]
+        radius: f32,
+
+        /// Output `.flsp` specimen path.
+        #[arg(long)]
+        output: PathBuf,
+
+        /// Hardware GPU index.
+        #[arg(long, default_value_t = 0)]
+        gpu: usize,
+    },
+
+    /// Transplant a winning `.flsp` specimen into a scaled `1024²` Hero (`1M–3M`) world and save `.flf`.
+    BreedHero {
+        /// Source `.flsp` specimen file.
+        #[arg(long)]
+        specimen: PathBuf,
+
+        /// Base preset name, JSON config path, or source `.flf` checkpoint to scale physics from.
+        #[arg(long, default_value = "clonal")]
+        config: String,
+
+        /// Output Hero `.flf` checkpoint path.
+        #[arg(long)]
+        output: PathBuf,
+
+        /// Optional preview PNG path rendered at 6x zoom centered on the primary bred organism.
+        #[arg(long)]
+        preview_png: Option<PathBuf>,
+
+        /// Hardware GPU index.
+        #[arg(long, default_value_t = 0)]
+        gpu: usize,
+
+        /// Hero world grid resolution (default 1024).
+        #[arg(long, default_value_t = 1024)]
+        grid_size: u32,
+
+        /// Hero target population (1000000 for Hero 1M, up to 3000000 for Dense Hero 3M).
+        #[arg(long, default_value_t = 1_000_000)]
+        target_pop: u32,
+
+        /// Number of clonal specimen copies transplanted into the hero world.
+        #[arg(long, default_value_t = 4)]
+        copies: u32,
+
+        /// Optional seed override for the hero world.
+        #[arg(long)]
+        seed: Option<u64>,
+
+        /// Warmup ticks run after transplanting so organisms settle and build morphogen halos.
+        #[arg(long, default_value_t = 120)]
+        warmup_ticks: u32,
+
+        /// Optional `.flgb` elite genome bank for background ecosystem cells.
+        #[arg(long)]
+        genome_bank: Option<PathBuf>,
     },
 
     /// Run a headless seeded trial and dump 256x256 `.flm` eval maps + `metrics.jsonl`.
@@ -493,6 +590,7 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
                                 let needs_reply = matches!(
                                     cmd,
                                     ClientMessage::LoadJob { .. }
+                                        | ClientMessage::BreedSpecimen { .. }
                                         | ClientMessage::SaveCheckpoint { .. }
                                         | ClientMessage::InspectPixel { .. }
                                 );
@@ -642,30 +740,77 @@ async fn main() -> Result<()> {
             width,
             height,
             no_supersample,
+            cx,
+            cy,
             zoom_start,
             zoom_end,
             mode,
             no_contours,
+            follow_roi,
+            storyboard,
             crf,
+            x264_preset,
+        } => export_video(RenderVideoArgs {
+            input,
+            seed,
+            output,
+            gpu,
+            warmup_ticks,
+            frames,
+            ticks_per_frame,
+            fps,
+            width,
+            height,
+            supersample: !no_supersample,
+            cx,
+            cy,
+            zoom_start,
+            zoom_end,
+            mode: mode.into(),
+            contours: !no_contours,
+            follow_roi,
+            storyboard,
+            crf,
+            x264_preset,
+        }),
+        Commands::ExportSpecimen {
+            checkpoint,
+            cx,
+            cy,
+            radius,
+            output,
+            gpu,
         } => {
-            export_video(RenderVideoArgs {
-                input,
-                seed,
-                output,
+            export_specimen_cli(&checkpoint, cx, cy, radius, &output, gpu)?;
+            Ok(())
+        }
+        Commands::BreedHero {
+            specimen,
+            config,
+            output,
+            preview_png,
+            gpu,
+            grid_size,
+            target_pop,
+            copies,
+            seed,
+            warmup_ticks,
+            genome_bank,
+        } => {
+            breed_hero_cli(BreedHeroArgs {
+                specimen,
+                base_config: config,
+                output_checkpoint: output,
+                preview_png,
                 gpu,
+                grid_size,
+                target_pop,
+                copies,
+                seed,
                 warmup_ticks,
-                frames,
-                ticks_per_frame,
-                fps,
-                width,
-                height,
-                supersample: !no_supersample,
-                zoom_start,
-                zoom_end,
-                mode: mode.into(),
-                contours: !no_contours,
-                crf,
-            })
+                genome_bank,
+            })?;
+            Ok(())
         }
         Commands::Run {
             preset,
@@ -731,6 +876,7 @@ async fn main() -> Result<()> {
                     gpu_id,
                     cfg,
                     checkpoints_dir.clone(),
+                    archive_dir.clone(),
                     target_sps,
                 )?);
                 workers.insert(gpu_id, handle);

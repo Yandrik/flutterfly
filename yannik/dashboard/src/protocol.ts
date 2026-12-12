@@ -195,6 +195,20 @@ export interface LoadJob {
   seed?: number;
   checkpoint_id?: string;
   config?: Record<string, unknown>;
+  /** Genome bank in the archive folder that seeds the founders of a `preset` or `config` world. */
+  genome_bank_id?: string;
+}
+
+/** Cuts an organism out of a checkpoint and transplants copies of it into a new, larger world. */
+export interface BreedSpecimen {
+  checkpoint_id: string;
+  cx: number;
+  cy: number;
+  radius: number;
+  copies?: number;
+  hero_grid_size?: number;
+  hero_target_pop?: number;
+  warmup_ticks?: number;
 }
 
 export type ClientMessage =
@@ -205,6 +219,7 @@ export type ClientMessage =
   | ({ type: "render_style" } & Partial<RenderStyle>)
   | ({ type: "update_physics" } & Partial<Physics>)
   | ({ type: "load_job" } & LoadJob)
+  | ({ type: "breed_specimen" } & BreedSpecimen)
   | { type: "save_checkpoint"; name?: string }
   | { type: "inspect_pixel"; px: number; py: number };
 

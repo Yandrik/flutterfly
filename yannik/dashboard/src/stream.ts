@@ -15,15 +15,26 @@ export interface StreamSettings {
 
 const DEFAULTS: StreamSettings = { resolution: 768, fps: 30, quality: 88, autoQuality: true };
 
-/** Owns `viewport_set`. The stream is square, so one whole world period fits at zoom 1. */
+/** The server clamps either side to this. */
+const MAX_SIDE = 1440;
+
+/**
+ * Owns `viewport_set`. The stream is square, so one whole world period fits at zoom 1, unless
+ * `setAspect` asks for a picture that fills the window.
+ */
 export class StreamControl {
   readonly settings: StreamSettings;
+  private aspect = 1;
   private readonly push = throttle(() => {
     const { resolution, fps, quality } = this.settings;
+    // The short side keeps the chosen resolution, and with it the world span the camera shows.
+    const long = Math.max(this.aspect, 1 / this.aspect);
+    const short = Math.min(resolution, MAX_SIDE / long);
+    const side = (scale: number) => 2 * Math.round((short * scale) / 2);
     this.send({
       type: "viewport_set",
-      width: resolution,
-      height: resolution,
+      width: side(Math.max(1, this.aspect)),
+      height: side(Math.max(1, 1 / this.aspect)),
       target_fps: fps,
       quality,
     });
@@ -48,6 +59,13 @@ export class StreamControl {
   update(patch: Partial<StreamSettings>): void {
     Object.assign(this.settings, patch);
     savePref("stream", this.settings);
+    this.push();
+  }
+
+  /** Width over height of the streamed picture. */
+  setAspect(aspect: number): void {
+    if (aspect === this.aspect) return;
+    this.aspect = aspect;
     this.push();
   }
 

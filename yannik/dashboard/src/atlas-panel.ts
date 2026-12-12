@@ -4,6 +4,7 @@ import { Segmented, Toggle } from "./controls";
 import { METRICS, isActive, rankValue, type ColorScale, type MetricKey } from "./metrics";
 import type { ArchiveEntry, ArchiveRoiSummary, CheckpointInfo, GpuInfo } from "./protocol";
 import { fmtCompact, fmtFixed, fmtInt, fmtSigned, h, loadPref, savePref, setText } from "./util";
+import { parseVlmVerdict, vlmPills, type VlmVerdict } from "./vlm";
 
 type SortKey = Exclude<MetricKey, "generation"> | "created_unix_ms";
 type Tab = "leaderboard" | "inspector";
@@ -14,6 +15,8 @@ export interface PanelActions {
   selectGpu(id: number): void;
   launch(entry: ArchiveEntry): void;
   loadCheckpoint(entry: ArchiveEntry, checkpointId: string, focus: boolean): void;
+  /** Transplants the entry's best organism into a hero world of `millions` million cells. */
+  breed(entry: ArchiveEntry, checkpointId: string, roi: ArchiveRoiSummary, millions: number): void;
 }
 
 const PHYSICS_KEYS: readonly [key: string, label: string][] = [
@@ -41,6 +44,17 @@ export class AtlasPanel {
   private readonly gpuPills = h("div", { class: "segmented", role: "group", "aria-label": "GPU" });
   private readonly launchButton = h("button", { type: "button", class: "primary" });
   private readonly checkpointButton = h("button", { type: "button" }, "Load Checkpoint");
+  private readonly breedButton = h("button", { type: "button", class: "accent" });
+  private readonly breedScale = new Segmented<number>(
+    "Hero population",
+    [
+      [1, "1M"],
+      [2, "2M"],
+      [3, "3M"],
+    ],
+    1,
+    () => this.paintActions(),
+  );
   private readonly focusBest = new Toggle("Center on best organism", loadPref("focusBest", true), (on) =>
     savePref("focusBest", on),
   );
@@ -113,10 +127,16 @@ export class AtlasPanel {
       const id = entry && this.checkpointId(entry);
       if (id) this.actions.loadCheckpoint(entry, id, this.focusBest.current && entry.best_roi !== null);
     });
+    this.breedButton.addEventListener("click", () => {
+      const entry = this.selected;
+      const id = entry && this.checkpointId(entry);
+      if (id && entry.best_roi) this.actions.breed(entry, id, entry.best_roi, this.breedScale.current);
+    });
     this.footer = h(
       "footer",
       {},
       this.gpuPills,
+      h("div", { class: "breed" }, this.breedButton, this.breedScale.el),
       h("div", { class: "row" }, this.launchButton, this.checkpointButton),
       this.focusBest.el,
       this.actionNote,
@@ -255,7 +275,7 @@ export class AtlasPanel {
         picture(entry.best_crop_url, `Best organism of ${entry.exp_id}`, "Best organism", "No organism crop", true),
       ),
       ...(entry.motion_strip_url ? [strip(entry.exp_id, entry.motion_strip_url)] : []),
-      ...(entry.vlm_caption ? [h("blockquote", {}, entry.vlm_caption)] : []),
+      ...verdictBox(parseVlmVerdict(entry.vlm_caption)),
       metrics("Butterfly", METRICS.butterfly_score.format(entry.butterfly_score), [
         ["Target z", fmtSigned(entry.target_z, 2)],
         ["Target similarity", fmtFixed(entry.target_sim, 3)],
@@ -329,6 +349,21 @@ export class AtlasPanel {
     this.checkpointButton.disabled = !online || !checkpoint;
     this.focusBest.el.hidden = !checkpoint || !entry.best_roi;
 
+    const breedBlocker = !entry.best_roi
+      ? checkpoint
+        ? "No organism was tracked in this world, so there is nothing to breed."
+        : "Breeding needs a tracked organism and a saved checkpoint; this world has neither."
+      : !checkpoint
+        ? "No checkpoint was saved for this world, so its organism cannot be extracted."
+        : !online
+          ? `Waiting for a connection to ${name}.`
+          : "";
+    setText(this.breedButton, `Breed → Hero ${this.breedScale.current}M`);
+    this.breedButton.disabled = breedBlocker !== "";
+    this.breedButton.title =
+      breedBlocker ||
+      `Transplant 4 copies of the best organism into a 1024² world of ${this.breedScale.current}M cells on ${name}`;
+
     const notes: string[] = [];
     if (!online) notes.push(`Waiting for a connection to ${name}.`);
     else {
@@ -359,6 +394,7 @@ class Row {
   private readonly scores = h("span", { class: "leader-sub mono" });
   private readonly retired = h("span", { class: "tag" }, "Retired");
   private readonly value = h("span", { class: "leader-value" });
+  private readonly verdict = h("span", { class: "vlm-pills", hidden: true });
   private readonly shots = h("span", { class: "leader-shots" });
   private entry: ArchiveEntry | null = null;
 
@@ -372,6 +408,7 @@ class Row {
         h("span", { class: "leader-name" }, this.swatch, h("strong", {}, id), this.retired),
         this.job,
         this.scores,
+        this.verdict,
       ),
       this.value,
     );
@@ -394,6 +431,11 @@ class Row {
       this.shots.replaceChildren(
         ...[entry.thumb_url, entry.best_crop_url].flatMap((url) => (url ? [picture(url, "", "", "")] : [])),
       );
+    }
+    if (!old || old.vlm_caption !== entry.vlm_caption) {
+      const verdict = parseVlmVerdict(entry.vlm_caption);
+      this.verdict.hidden = verdict === null;
+      this.verdict.replaceChildren(...(verdict ? vlmPills(verdict) : []));
     }
     this.swatch.style.background = color;
     this.retired.hidden = isActive(entry);
@@ -456,6 +498,21 @@ const organism = (roi: ArchiveRoiSummary): HTMLElement => {
   const known = rows.filter(([, value]) => value !== "–");
   return metrics("Best organism", `radius ${fmtFixed(roi.radius, 1)}`, known);
 };
+
+/** Empty when the judge has not seen this entry. */
+const verdictBox = (verdict: VlmVerdict | null): HTMLElement[] =>
+  verdict
+    ? [
+        h(
+          "section",
+          { class: "verdict", "aria-label": "VLM judge verdict" },
+          h("h3", {}, "VLM judge verdict", h("span", { class: "vlm-pills" }, ...vlmPills(verdict))),
+          verdict.text
+            ? h("blockquote", { title: "Captioned blind: the judge was not told what to look for" }, verdict.text)
+            : h("p", { class: "panel-note" }, "The judge gave no caption."),
+        ),
+      ]
+    : [];
 
 export const statusTag = (entry: ArchiveEntry): HTMLElement =>
   h("span", { class: `tag ${isActive(entry) ? "tag-active" : ""}` }, isActive(entry) ? "Active" : "Retired");

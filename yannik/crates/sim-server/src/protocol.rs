@@ -76,6 +76,11 @@ pub fn builtin_presets() -> Vec<PresetEntry> {
             label: "Dense Hero 2M (1024²)".to_string(),
             config: SimConfig::dense_hero_2m(),
         },
+        PresetEntry {
+            id: "dense_3m".to_string(),
+            label: "Dense Hero 3M (1024²)".to_string(),
+            config: SimConfig::dense_hero_3m(),
+        },
     ]
 }
 
@@ -85,6 +90,7 @@ pub fn resolve_preset(name_or_path: &str, seed_override: Option<u64>) -> anyhow:
         "clonal" | "clonal_butterfly_512" => SimConfig::clonal_butterfly_512(),
         "hero" | "hero_1m" | "hero_1m_1024" => SimConfig::hero_1m(),
         "dense" | "dense_2m" | "dense_hero_2m_1024" => SimConfig::dense_hero_2m(),
+        "dense_3m" | "hero_3m" | "dense_hero_3m_1024" => SimConfig::dense_hero_3m(),
         path => {
             let text = std::fs::read_to_string(path)?;
             serde_json::from_str(&text)?
@@ -293,6 +299,17 @@ pub enum ClientMessage {
         seed: Option<u64>,
         checkpoint_id: Option<String>,
         config: Option<SimConfig>,
+        genome_bank_id: Option<String>,
+    },
+    BreedSpecimen {
+        checkpoint_id: String,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        copies: Option<u32>,
+        hero_grid_size: Option<u32>,
+        hero_target_pop: Option<u32>,
+        warmup_ticks: Option<u32>,
     },
     SaveCheckpoint {
         name: Option<String>,

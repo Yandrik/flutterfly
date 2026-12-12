@@ -46,6 +46,7 @@ h2, h3, p, dl, dd { margin: 0; }
 }
 #view.is-dragging { cursor: grabbing; }
 .is-stale #view { opacity: 0.35; }
+.is-breeding #view { pointer-events: none; }
 
 #notice {
   position: fixed;
@@ -387,6 +388,14 @@ kbd {
 .toast-ok .toast-icon { color: var(--good); }
 .toast-error .toast-icon { color: var(--bad); }
 .toast-error { border-color: rgb(242 115 107 / 0.45); }
+
+/* --- Cinema mode -------------------------------------------------------------------------- */
+
+.cinema-button { display: flex; align-items: center; justify-content: center; gap: 9px; width: 100%; margin-top: 18px; }
+.cinema-mode :is(#modes, #notice, #hud, #scale, #inspector, #drawer, #drawer-toggle, #specimen),
+.cinema-mode .toast:not(.toast-hint) { display: none; }
+.toast-hint { padding: 7px 14px; color: var(--ink-2); animation: hint 2.8s ease-in forwards; }
+@keyframes hint { 0%, 60% { opacity: 1; } 100% { opacity: 0; } }
 
 /* --- Small screens ----------------------------------------------------------------------- */
 

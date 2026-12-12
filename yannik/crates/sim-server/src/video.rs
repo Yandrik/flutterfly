@@ -1,19 +1,113 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use sim_core::config::{CameraState, RenderConfig, RenderMode};
+use serde::{Deserialize, Serialize};
+use sim_core::config::{CameraState, RenderConfig, RenderMode, SimConfig};
 use sim_core::{
-    EvalMapExtractor, GpuContext, SimEngine, SimRenderer, export_genome_bank, load_checkpoint,
-    load_genome_bank, save_checkpoint, seed_engine_from_genome_bank,
+    EVAL_MAP_SIZE, EvalMapExtractor, GpuContext, SimEngine, SimRenderer, export_genome_bank,
+    export_specimen, load_checkpoint, load_genome_bank, read_checkpoint_meta, save_checkpoint,
+    seed_engine_from_genome_bank, transplant_specimen,
 };
 use tracing::{info, warn};
 
 use crate::protocol::resolve_preset;
+
+/// Single keyframe in a choreographed hero video `storyboard.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoryboardKeyframe {
+    /// Normalized timeline position in `[0.0, 1.0]`.
+    pub t: f32,
+    pub cx: f32,
+    pub cy: f32,
+    pub zoom: f32,
+    #[serde(default = "default_render_mode")]
+    pub mode: RenderMode,
+    #[serde(default = "default_true")]
+    pub contours: bool,
+    #[serde(default = "default_contour_opacity")]
+    pub contour_opacity: f32,
+    #[serde(default = "default_bloom")]
+    pub bloom: f32,
+    #[serde(default = "default_exposure")]
+    pub exposure: f32,
+}
+
+fn default_render_mode() -> RenderMode {
+    RenderMode::StainedGlass
+}
+fn default_true() -> bool {
+    true
+}
+fn default_contour_opacity() -> f32 {
+    0.38
+}
+fn default_bloom() -> f32 {
+    0.32
+}
+fn default_exposure() -> f32 {
+    1.15
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Storyboard {
+    pub keyframes: Vec<StoryboardKeyframe>,
+}
+
+impl Storyboard {
+    fn sample(&self, t: f32, grid_size: f32) -> (CameraState, RenderConfig) {
+        let mut rcfg = RenderConfig::default();
+        if self.keyframes.is_empty() {
+            return (CameraState::centered(grid_size as u32), rcfg);
+        }
+        let t = t.clamp(0.0, 1.0);
+        let mut idx = 0usize;
+        while idx + 1 < self.keyframes.len() && self.keyframes[idx + 1].t <= t {
+            idx += 1;
+        }
+        let a = &self.keyframes[idx];
+        let b = if idx + 1 < self.keyframes.len() {
+            &self.keyframes[idx + 1]
+        } else {
+            a
+        };
+        let span = (b.t - a.t).max(1e-6);
+        let u = ((t - a.t) / span).clamp(0.0, 1.0);
+        // Smoothstep cubic ease-in-out
+        let s = u * u * (3.0 - 2.0 * u);
+
+        // Shortest toroidal pan between keyframe centers
+        let mut dx = b.cx - a.cx;
+        dx -= grid_size * (dx / grid_size).round();
+        let mut dy = b.cy - a.cy;
+        dy -= grid_size * (dy / grid_size).round();
+
+        let mut cam = CameraState {
+            cx: a.cx + dx * s,
+            cy: a.cy + dy * s,
+            zoom: (a.zoom.max(0.5).ln() + (b.zoom.max(0.5).ln() - a.zoom.max(0.5).ln()) * s)
+                .exp(),
+        };
+        cam.wrap(grid_size as u32);
+
+        // Step shader mode at midpoint (clean microscope filter switch)
+        let active = if u < 0.5 { a } else { b };
+        rcfg.mode = active.mode;
+        rcfg.contours_enabled = active.contours;
+        rcfg.contour_opacity = a.contour_opacity + (b.contour_opacity - a.contour_opacity) * s;
+        rcfg.bloom_strength = if rcfg.mode == RenderMode::Brightfield {
+            0.0
+        } else {
+            a.bloom + (b.bloom - a.bloom) * s
+        };
+        rcfg.exposure = a.exposure + (b.exposure - a.exposure) * s;
+        (cam, rcfg)
+    }
+}
 
 pub struct RenderVideoArgs {
     pub input: String,
@@ -27,21 +121,80 @@ pub struct RenderVideoArgs {
     pub width: u32,
     pub height: u32,
     pub supersample: bool,
+    pub cx: Option<f32>,
+    pub cy: Option<f32>,
     pub zoom_start: f32,
     pub zoom_end: f32,
     pub mode: RenderMode,
     pub contours: bool,
+    pub follow_roi: bool,
+    pub storyboard: Option<PathBuf>,
     pub crf: u32,
+    pub x264_preset: String,
 }
 
-/// Export an H.264 BT.709 MP4 video via `ffmpeg` using optional 2x supersampling.
+/// Smoothly refine tracked `(cx, cy)` toward the local density center-of-mass within `search_radius`
+/// world texels (toroidally wrapped) using the 256x256 GPU eval map.
+fn track_local_centroid(
+    eval_extractor: &mut EvalMapExtractor,
+    engine: &SimEngine,
+    cx: f32,
+    cy: f32,
+    search_radius: f32,
+) -> Result<(f32, f32)> {
+    let em = eval_extractor.extract(engine)?;
+    let g = engine.config().grid_size as f32;
+    let bin_world = g / (EVAL_MAP_SIZE as f32);
+    let r_bins = (search_radius / bin_world).ceil() as i32;
+    let cbx = ((cx / bin_world).floor() as i32).rem_euclid(EVAL_MAP_SIZE as i32);
+    let cby = ((cy / bin_world).floor() as i32).rem_euclid(EVAL_MAP_SIZE as i32);
+    let r2 = search_radius * search_radius;
+
+    let mut w_sum = 0.0f64;
+    let mut dx_sum = 0.0f64;
+    let mut dy_sum = 0.0f64;
+    for oy in -r_bins..=r_bins {
+        let by = (cby + oy).rem_euclid(EVAL_MAP_SIZE as i32) as usize;
+        for ox in -r_bins..=r_bins {
+            let bx = (cbx + ox).rem_euclid(EVAL_MAP_SIZE as i32) as usize;
+            let d = em.density[by * (EVAL_MAP_SIZE as usize) + bx];
+            if d <= 0.5 {
+                continue;
+            }
+            let wx = (bx as f32 + 0.5) * bin_world;
+            let wy = (by as f32 + 0.5) * bin_world;
+            let mut dx = wx - cx;
+            dx -= g * (dx / g).round();
+            let mut dy = wy - cy;
+            dy -= g * (dy / g).round();
+            if dx * dx + dy * dy <= r2 {
+                // Weight higher-density core bins slightly more strongly to lock onto organisms
+                let w = (d as f64) * (d as f64);
+                w_sum += w;
+                dx_sum += w * dx as f64;
+                dy_sum += w * dy as f64;
+            }
+        }
+    }
+
+    if w_sum > 1e-3 {
+        let nx = (cx + (dx_sum / w_sum) as f32).rem_euclid(g);
+        let ny = (cy + (dy_sum / w_sum) as f32).rem_euclid(g);
+        Ok((nx, ny))
+    } else {
+        Ok((cx, cy))
+    }
+}
+
+/// Export an H.264 BT.709 MP4 video via `ffmpeg` using optional 2x supersampling,
+/// multi-keyframe storyboard choreography, and optional ROI centroid tracking.
 pub fn export_video(args: RenderVideoArgs) -> Result<()> {
     let gpu = GpuContext::new_headless(args.gpu)?;
 
     let (mut engine, grid_size) = if args.input.ends_with(".flf") {
-        let meta = sim_core::read_checkpoint_meta(std::path::Path::new(&args.input))?;
+        let meta = read_checkpoint_meta(Path::new(&args.input))?;
         let mut engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), meta.config.clone())?;
-        load_checkpoint(&mut engine, std::path::Path::new(&args.input))?;
+        load_checkpoint(&mut engine, Path::new(&args.input))?;
         let g = engine.config().grid_size;
         (engine, g)
     } else {
@@ -49,6 +202,18 @@ pub fn export_video(args: RenderVideoArgs) -> Result<()> {
         let g = cfg.grid_size;
         let engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), cfg)?;
         (engine, g)
+    };
+
+    let storyboard: Option<Storyboard> = match &args.storyboard {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("Failed to read storyboard JSON at {:?}", path))?;
+            let mut sb: Storyboard = serde_json::from_str(&text)
+                .with_context(|| format!("Failed to parse storyboard JSON at {:?}", path))?;
+            sb.keyframes.sort_by(|a, b| a.t.total_cmp(&b.t));
+            Some(sb)
+        }
+        None => None,
     };
 
     if args.warmup_ticks > 0 {
@@ -69,6 +234,11 @@ pub fn export_video(args: RenderVideoArgs) -> Result<()> {
         args.width,
         args.height,
     )?;
+    let mut eval_extractor = if args.follow_roi {
+        Some(EvalMapExtractor::new(gpu.device.clone(), gpu.queue.clone())?)
+    } else {
+        None
+    };
 
     if let Some(parent) = args.output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -108,7 +278,7 @@ pub fn export_video(args: RenderVideoArgs) -> Result<()> {
             "-crf",
             &crf_arg,
             "-preset",
-            "medium",
+            &args.x264_preset,
             "-movflags",
             "+faststart",
         ])
@@ -122,11 +292,9 @@ pub fn export_video(args: RenderVideoArgs) -> Result<()> {
         .take()
         .context("Failed to open ffmpeg stdin pipe")?;
 
-    let mut render_cfg = RenderConfig::default();
-    render_cfg.mode = args.mode;
-    render_cfg.contours_enabled = args.contours;
-
-    let mut camera = CameraState::centered(grid_size);
+    let g_f32 = grid_size as f32;
+    let mut tracked_cx = args.cx.unwrap_or(g_f32 * 0.5).rem_euclid(g_f32);
+    let mut tracked_cy = args.cy.unwrap_or(g_f32 * 0.5).rem_euclid(g_f32);
     let t0 = Instant::now();
 
     for frame_idx in 0..args.frames {
@@ -135,14 +303,45 @@ pub fn export_video(args: RenderVideoArgs) -> Result<()> {
         } else {
             frame_idx as f32 / (args.frames - 1) as f32
         };
-        // Smooth log-space zoom interpolation (matches microscope feel)
-        let log_z0 = args.zoom_start.max(0.5).ln();
-        let log_z1 = args.zoom_end.max(0.5).ln();
-        camera.zoom = (log_z0 + (log_z1 - log_z0) * frac).exp();
 
         if frame_idx > 0 && args.ticks_per_frame > 0 {
             engine.step(args.ticks_per_frame);
             gpu.device.poll(wgpu::Maintain::Wait);
+        }
+
+        let (mut camera, render_cfg) = if let Some(sb) = &storyboard {
+            sb.sample(frac, g_f32)
+        } else {
+            let mut rcfg = RenderConfig::default();
+            rcfg.mode = args.mode;
+            rcfg.contours_enabled = args.contours;
+            if rcfg.mode == RenderMode::Brightfield {
+                rcfg.bloom_strength = 0.0;
+            }
+            let log_z0 = args.zoom_start.max(0.5).ln();
+            let log_z1 = args.zoom_end.max(0.5).ln();
+            let mut cam = CameraState {
+                cx: tracked_cx,
+                cy: tracked_cy,
+                zoom: (log_z0 + (log_z1 - log_z0) * frac).exp(),
+            };
+            cam.wrap(grid_size);
+            (cam, rcfg)
+        };
+
+        if let Some(ext) = eval_extractor.as_mut() {
+            let search_r = (g_f32 / camera.zoom.max(2.0) * 0.45).clamp(18.0, 96.0);
+            if let Ok((nx, ny)) = track_local_centroid(ext, &engine, tracked_cx, tracked_cy, search_r)
+            {
+                let mut dx = nx - tracked_cx;
+                dx -= g_f32 * (dx / g_f32).round();
+                let mut dy = ny - tracked_cy;
+                dy -= g_f32 * (dy / g_f32).round();
+                tracked_cx = (tracked_cx + 0.25 * dx).rem_euclid(g_f32);
+                tracked_cy = (tracked_cy + 0.25 * dy).rem_euclid(g_f32);
+            }
+            camera.cx = tracked_cx;
+            camera.cy = tracked_cy;
         }
 
         let res = engine.resources();
@@ -165,9 +364,174 @@ pub fn export_video(args: RenderVideoArgs) -> Result<()> {
         frames = args.frames,
         elapsed_s = t0.elapsed().as_secs_f32(),
         supersample = args.supersample,
+        follow_roi = args.follow_roi,
         "Exported MP4 video"
     );
     Ok(())
+}
+
+/// Extract a single organism specimen (positions + states + weights) around `(cx, cy, radius)`
+/// from a `.flf` checkpoint into a `.flsp` file.
+pub fn export_specimen_cli(
+    checkpoint: &Path,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    output: &Path,
+    gpu_index: usize,
+) -> Result<usize> {
+    let meta = read_checkpoint_meta(checkpoint)?;
+    let gpu = GpuContext::new_headless(gpu_index)?;
+    let mut engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), meta.config.clone())?;
+    load_checkpoint(&mut engine, checkpoint)?;
+
+    let g = engine.config().grid_size as f32;
+    let r = radius.clamp(4.0, g * 0.45);
+    let bbox_min = [(cx - r).rem_euclid(g), (cy - r).rem_euclid(g)];
+    let bbox_max = [(cx + r).rem_euclid(g), (cy + r).rem_euclid(g)];
+    let count = export_specimen(&engine, bbox_min, bbox_max, output)?;
+    info!(
+        checkpoint = ?checkpoint,
+        output = ?output,
+        cells = count,
+        cx,
+        cy,
+        radius = r,
+        "Exported organism specimen"
+    );
+    Ok(count)
+}
+
+pub struct BreedHeroArgs {
+    pub specimen: PathBuf,
+    pub base_config: String,
+    pub output_checkpoint: PathBuf,
+    pub preview_png: Option<PathBuf>,
+    pub gpu: usize,
+    pub grid_size: u32,
+    pub target_pop: u32,
+    pub copies: u32,
+    pub seed: Option<u64>,
+    pub warmup_ticks: u32,
+    pub genome_bank: Option<PathBuf>,
+}
+
+/// Build a constant-density Hero SimConfig scaled from `base` onto `grid_size` & `target_pop`.
+pub fn scale_config_to_hero(mut base: SimConfig, grid_size: u32, target_pop: u32) -> SimConfig {
+    let old_density = (base.target_pop as f32) / ((base.grid_size as f32) * (base.grid_size as f32));
+    let new_density = (target_pop as f32) / ((grid_size as f32) * (grid_size as f32));
+    let density_ratio = (new_density / old_density.max(1e-4)).clamp(0.25, 4.0);
+    // Keep physical cell diameter scaled cleanly when moving from 1M to 2M-3M dense hero
+    if density_ratio > 1.35 {
+        base.cell_diameter_texels = (base.cell_diameter_texels / density_ratio.sqrt()).clamp(0.5, 1.5);
+    }
+    base.preset_name = format!("{}_hero_{}", base.preset_name, grid_size);
+    base.grid_size = grid_size;
+    base.target_pop = target_pop;
+    base.max_cells = ((target_pop as f64) * 1.15).ceil() as u32;
+    base.max_cells = base.max_cells.clamp(target_pop + 8192, 4_194_304);
+    // Keep initial background lighter so transplanted specimens have room to bloom cleanly
+    base.initial_pop = (target_pop / 6).clamp(8_000, base.max_cells / 2);
+    if base.num_oases > 0 {
+        let scale_g = (grid_size as f32) / 512.0;
+        base.oasis_radius = (base.oasis_radius * scale_g).clamp(16.0, 140.0);
+        base.num_oases = (base.num_oases + 2).min(8);
+    }
+    base
+}
+
+/// Arrange `copies` transplant centers cleanly around `(grid/2, grid/2)` with primary copy dead-center.
+pub fn specimen_ring_centers(grid_size: u32, copies: u32) -> Vec<[f32; 2]> {
+    let g = grid_size as f32;
+    let half = g * 0.5;
+    let n = copies.clamp(1, 16) as usize;
+    let mut centers = Vec::with_capacity(n);
+    centers.push([half, half]);
+    if n > 1 {
+        let ring = n - 1;
+        let radius = g * 0.22;
+        for i in 0..ring {
+            let angle = (i as f32) * std::f32::consts::TAU / (ring as f32);
+            centers.push([
+                (half + radius * angle.cos()).rem_euclid(g),
+                (half + radius * angle.sin()).rem_euclid(g),
+            ]);
+        }
+    }
+    centers
+}
+
+/// Transplant a winning `.flsp` organism specimen into a fresh `1024²` Hero (`1M–3M`) world,
+/// optionally warm it up, and save a ready-to-render `.flf` checkpoint + preview PNG.
+pub fn breed_hero_cli(args: BreedHeroArgs) -> Result<usize> {
+    let base_cfg = if args.base_config.ends_with(".flf") {
+        read_checkpoint_meta(Path::new(&args.base_config))?.config
+    } else {
+        resolve_preset(&args.base_config, args.seed)?
+    };
+    let mut hero_cfg = scale_config_to_hero(base_cfg, args.grid_size, args.target_pop);
+    if let Some(s) = args.seed {
+        hero_cfg.seed = s;
+    }
+    hero_cfg.validate()?;
+
+    let gpu = GpuContext::new_headless(args.gpu)?;
+    let mut engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), hero_cfg.clone())?;
+
+    if let Some(bank_path) = &args.genome_bank {
+        let (_meta, genomes) = load_genome_bank(bank_path)?;
+        let seeded = seed_engine_from_genome_bank(&mut engine, &genomes)?;
+        info!(bank = ?bank_path, seeded, "Seeded hero background from genome bank");
+    }
+
+    let centers = specimen_ring_centers(hero_cfg.grid_size, args.copies);
+    let mut total_transplanted = 0usize;
+    for center in &centers {
+        total_transplanted += transplant_specimen(&mut engine, &args.specimen, *center)?;
+    }
+
+    if args.warmup_ticks > 0 {
+        let mut rem = args.warmup_ticks;
+        while rem > 0 {
+            let batch = rem.min(64);
+            engine.step(batch);
+            rem -= batch;
+        }
+        gpu.device.poll(wgpu::Maintain::Wait);
+    }
+
+    let mut render_hash = String::new();
+    if let Some(png_path) = &args.preview_png {
+        let mut renderer = SimRenderer::new(
+            gpu.device.clone(),
+            gpu.queue.clone(),
+            wgpu::TextureFormat::Rgba8Unorm,
+            1024,
+            1024,
+        )?;
+        render_hash = renderer.shader_hash();
+        let res = engine.resources();
+        let cam = CameraState {
+            cx: hero_cfg.grid_size as f32 * 0.5,
+            cy: hero_cfg.grid_size as f32 * 0.5,
+            zoom: 6.0,
+        };
+        let rcfg = RenderConfig::default();
+        renderer.save_png(&res, &cam, &rcfg, 1024, 1024, png_path)?;
+    }
+
+    save_checkpoint(&engine, &gpu.info.name, &render_hash, &args.output_checkpoint)?;
+    info!(
+        specimen = ?args.specimen,
+        output = ?args.output_checkpoint,
+        copies = centers.len(),
+        transplanted_cells = total_transplanted,
+        grid_size = hero_cfg.grid_size,
+        target_pop = hero_cfg.target_pop,
+        warmup_ticks = args.warmup_ticks,
+        "Bred specimen into Hero world checkpoint"
+    );
+    Ok(total_transplanted)
 }
 
 pub struct HeadlessRunArgs {

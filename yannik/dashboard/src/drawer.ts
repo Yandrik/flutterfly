@@ -23,6 +23,7 @@ export interface DrawerActions {
   loadJob(job: LoadJob): void;
   saveCheckpoint(name: string | undefined): void;
   refreshCheckpoints(): void;
+  enterCinema(): void;
 }
 
 type NumericKey<T> = { [K in keyof T]: T[K] extends number ? K : never }[keyof T];
@@ -172,6 +173,14 @@ export class Drawer {
       onInput: (quality) => stream.update({ quality }),
     });
 
+    const cinema = h(
+      "button",
+      { type: "button", class: "cinema-button", title: "Hide every overlay (K)" },
+      "Cinema Mode",
+      h("kbd", {}, "K"),
+    );
+    cinema.addEventListener("click", () => actions.enterCinema());
+
     root.append(
       this.section("GPU", false, this.gpuPills, this.gpuDetail),
       this.playback(),
@@ -190,6 +199,7 @@ export class Drawer {
       ),
       this.world(),
       this.checkpointSection(),
+      cinema,
       shortcuts(),
     );
     this.setLink("idle");
@@ -498,6 +508,7 @@ function shortcuts(): HTMLElement {
     [["A"], "Discovery Atlas or Live Microscope"],
     [["Tab"], "Toggle this drawer"],
     [["H"], "Toggle telemetry"],
+    [["K"], "Cinema mode: picture only"],
   ];
   return h(
     "details",

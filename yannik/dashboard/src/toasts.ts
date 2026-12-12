@@ -1,10 +1,11 @@
 import { h } from "./util";
 
-export type ToastKind = "ok" | "error" | "info";
+/** `hint` fades out by itself and is the only kind shown in cinema mode. */
+export type ToastKind = "ok" | "error" | "info" | "hint";
 
 const MAX_VISIBLE = 4;
-const LIFETIME_MS: Record<ToastKind, number> = { ok: 2600, info: 3200, error: 6500 };
-const ICON: Record<ToastKind, string> = { ok: "✓", info: "i", error: "!" };
+const LIFETIME_MS: Record<ToastKind, number> = { ok: 2600, info: 3200, error: 6500, hint: 2800 };
+const ICON: Record<ToastKind, string> = { ok: "✓", info: "i", error: "!", hint: "" };
 
 export class Toasts {
   private readonly live = new Map<string, { el: HTMLElement; timer: number }>();
@@ -23,7 +24,7 @@ export class Toasts {
     const el = h(
       "div",
       { class: `toast toast-${kind}`, role: kind === "error" ? "alert" : "status" },
-      h("span", { class: "toast-icon", "aria-hidden": "true" }, ICON[kind]),
+      ICON[kind] && h("span", { class: "toast-icon", "aria-hidden": "true" }, ICON[kind]),
       h("span", {}, message),
     );
     el.addEventListener("click", () => this.dismiss(key));
