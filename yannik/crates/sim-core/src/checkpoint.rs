@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::SimConfig;
 use crate::engine::{EngineState, SimEngine};
 use crate::genome::{GENOME_FORMAT_VERSION, WorldGenome};
-use crate::layout::{ALIVE_BIT, Cell, SimStats, fresh_cell_id};
+use crate::layout::{ALIVE_BIT, Cell, IDENTITY_WORDS, SimStats, fresh_cell_id};
 use crate::rnn::RnnShape;
 
 const _: () = assert!(
@@ -30,7 +30,7 @@ const CHECKPOINT_MAGIC: [u8; 4] = *b"FLF1";
 const SPECIMEN_MAGIC: [u8; 4] = *b"FLSP";
 /// Version 4 switched from per-cell i8 weight shards to a single shared `f32` `WorldGenome`.
 /// Legacy versions <= 3 belong to `yannik_singlecell/` and are rejected explicitly.
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 const ZSTD_LEVEL: i32 = 3;
 /// Upper bound on the JSON header, so a corrupt length cannot trigger a huge allocation.
 const MAX_META_LEN: u32 = 16 * 1024 * 1024;
@@ -101,6 +101,8 @@ pub struct SpecimenEntry {
     pub cell: Cell,
     /// Activations that do not fit into `cell`.
     pub hidden_ext: Vec<u32>,
+    /// The cell's `IDENTITY_WORDS` identity words.
+    pub identity: Vec<u32>,
 }
 
 /// JSON header of a `.flsp` specimen.
@@ -201,7 +203,7 @@ fn read_header<M: DeserializeOwned>(reader: &mut impl Read, magic: [u8; 4]) -> R
         serde_json::from_slice(&json).context("corrupt metadata JSON")?;
     ensure!(
         format_version == FORMAT_VERSION,
-        "unsupported format version {format_version} (expected {FORMAT_VERSION}; legacy single-cell files <= 3 are unsupported)"
+        "unsupported format version {format_version} (expected {FORMAT_VERSION}; files from before the identity vector, <= 4, are unsupported)"
     );
     serde_json::from_slice(&json).context("corrupt metadata JSON")
 }
@@ -360,6 +362,7 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
     let expected = [
         slots,
         weight_floats,
+        slots * IDENTITY_WORDS as usize,
         slots * shape.hidden_ext_words() as usize,
         fine,
         fine,
@@ -367,12 +370,12 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
         texels(config.grid_size / 8),
         slots,
     ];
-    let lengths = read_pod::<[u32; 8]>(body)?.map(|n| n as usize);
+    let lengths = read_pod::<[u32; 9]>(body)?.map(|n| n as usize);
     ensure!(
         lengths == expected,
         "section lengths {lengths:?} do not match the config (expected {expected:?})"
     );
-    let [cells, weights, hidden_ext, fine_a, fine_b, med, coarse, cell_ids] = lengths;
+    let [cells, weights, identity, hidden_ext, fine_a, fine_b, med, coarse, cell_ids] = lengths;
     let cells = read_pods(body, cells)?;
     let weights: Vec<f32> = read_pods(body, weights)?;
     let genome = WorldGenome {
@@ -388,6 +391,7 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
         stats,
         cells,
         genome,
+        identity: read_pods(body, identity)?,
         hidden_ext: read_pods(body, hidden_ext)?,
         fine_a: read_pods(body, fine_a)?,
         fine_b: read_pods(body, fine_b)?,
@@ -398,13 +402,14 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
 }
 
 /// Element count and raw bytes of every state array, in file and hash order.
-fn state_sections(state: &EngineState) -> [(usize, &[u8]); 8] {
+fn state_sections(state: &EngineState) -> [(usize, &[u8]); 9] {
     fn section<T: bytemuck::Pod>(values: &[T]) -> (usize, &[u8]) {
         (values.len(), bytemuck::cast_slice(values))
     }
     [
         section(&state.cells),
         section(&state.genome.weights),
+        section(&state.identity),
         section(&state.hidden_ext),
         section(&state.fine_a),
         section(&state.fine_b),
@@ -437,6 +442,10 @@ fn hidden_ext_of(state: &EngineState, slot: usize) -> Vec<u32> {
     let slots = state.cells.len();
     let rows = state.hidden_ext.chunks_exact(slots);
     rows.map(|row| row[slot]).collect()
+}
+
+fn identity_of(state: &EngineState, slot: usize) -> &[u32] {
+    &state.identity[slot * IDENTITY_WORDS as usize..][..IDENTITY_WORDS as usize]
 }
 
 fn set_hidden_ext(state: &mut EngineState, slot: usize, values: &[u32]) {
@@ -515,6 +524,7 @@ pub fn export_specimen(
             };
             body.write_all(bytemuck::bytes_of(&cell))?;
             body.write_all(bytemuck::cast_slice(&hidden_ext_of(&state, slot)))?;
+            body.write_all(bytemuck::cast_slice(identity_of(&state, slot)))?;
         }
         Ok(())
     })?;
@@ -540,6 +550,7 @@ fn load_specimen(path: &Path) -> Result<(SpecimenMeta, WorldGenome, Vec<Specimen
                     Ok(SpecimenEntry {
                         cell: read_pod(body)?,
                         hidden_ext: read_pods(body, shape.hidden_ext_words() as usize)?,
+                        identity: read_pods(body, IDENTITY_WORDS as usize)?,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -600,6 +611,8 @@ pub fn transplant_specimen(
             ..entry.cell
         };
         set_hidden_ext(&mut state, slot, &entry.hidden_ext);
+        state.identity[slot * IDENTITY_WORDS as usize..][..IDENTITY_WORDS as usize]
+            .copy_from_slice(&entry.identity);
         state.cell_ids[slot] = fresh_cell_id(state.tick, slot as u32);
         placed += 1;
     }

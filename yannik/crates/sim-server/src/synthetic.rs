@@ -360,6 +360,7 @@ fn upload_synthetic_cells(engine: &mut SimEngine, live_cells: &[Cell], tick: u32
         cells,
         genome: WorldGenome::zero(shape),
         hidden_ext: vec![0u32; slots * shape.hidden_ext_words() as usize],
+        identity: vec![0u32; slots * sim_core::layout::IDENTITY_WORDS as usize],
         fine_a: vec![[0.0; 4]; g * g],
         fine_b: vec![[0.0; 4]; g * g],
         med: vec![[0.0; 4]; m * m],

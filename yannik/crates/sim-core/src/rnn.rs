@@ -12,7 +12,9 @@
 
 use anyhow::{Context, Result, ensure};
 
-use crate::layout::{CELL_HIDDEN, RNN_INPUTS, RNN_OUTPUTS};
+use crate::layout::{
+    ADHESION_DIM, BEHAVIOR_OUTPUTS, CELL_HIDDEN, IDENTITY_DIM, RNN_INPUTS, RNN_OUTPUTS,
+};
 
 /// Largest supported network.
 pub const MAX_RNN_HIDDEN: u32 = 4096;
@@ -33,6 +35,12 @@ pub(crate) struct Offsets {
     pub(crate) b_leak: u32,
     pub(crate) w_out: u32,
     pub(crate) b_out: u32,
+    /// Identity-to-output gain map: `IDENTITY_DIM / 4` rows for each behaviour output.
+    pub(crate) id_gain: u32,
+    /// Identity-to-output bias map, same layout as `id_gain`.
+    pub(crate) id_bias: u32,
+    /// `ADHESION_DIM` rows of the identity adhesion matrix `A`.
+    pub(crate) adhesion: u32,
     pub(crate) total: u32,
 }
 
@@ -44,7 +52,7 @@ pub struct RnnShape {
 }
 
 impl Default for RnnShape {
-    /// Default developmental network shape: `32 -> 16 (dense) -> 24`.
+    /// Default developmental network shape: `RNN_INPUTS -> 16 (dense) -> RNN_OUTPUTS`.
     fn default() -> Self {
         Self {
             hidden: DEFAULT_RNN_HIDDEN,
@@ -141,13 +149,19 @@ impl RnnShape {
         let b_leak = b_h + self.groups();
         let w_out = b_leak + self.groups();
         let b_out = w_out + RNN_OUTPUTS * self.groups();
+        let id_gain = b_out + RNN_OUTPUTS / 4;
+        let id_bias = id_gain + BEHAVIOR_OUTPUTS * (IDENTITY_DIM / 4);
+        let adhesion = id_bias + BEHAVIOR_OUTPUTS * (IDENTITY_DIM / 4);
         Offsets {
             w_rec,
             b_h,
             b_leak,
             w_out,
             b_out,
-            total: b_out + RNN_OUTPUTS / 4,
+            id_gain,
+            id_bias,
+            adhesion,
+            total: adhesion + ADHESION_DIM,
         }
     }
 
@@ -300,6 +314,9 @@ fn sense_block(shape: RnnShape) -> String {
         ("B_LEAK", at.b_leak),
         ("W_OUT", at.w_out),
         ("B_OUT", at.b_out),
+        ("ID_GAIN", at.id_gain),
+        ("ID_BIAS", at.id_bias),
+        ("ADHESION", at.adhesion),
     ] {
         line(format!("const {name}: u32 = {value}u;"));
     }
@@ -628,16 +645,16 @@ mod tests {
         assert_eq!(RnnShape::new(16, 0).unwrap(), default);
         assert_eq!(
             (default.weight_vec4s(), default.hidden_ext_words()),
-            (302, 4)
+            (662, 4)
         );
-        assert_eq!(RnnShape::new(8, 0).unwrap().weight_vec4s(), 138);
+        assert_eq!(RnnShape::new(8, 0).unwrap().weight_vec4s(), 418);
         for (hidden, fan_in) in [(32, 32), (40, 32), (64, 32)] {
             assert_eq!(RnnShape::new(hidden, 0).unwrap().fan_in(), fan_in);
         }
         let dense = RnnShape::new(64, 64).unwrap();
-        assert_eq!((dense.fan_in(), dense.weight_vec4s()), (64, 1958));
+        assert_eq!((dense.fan_in(), dense.weight_vec4s()), (64, 2798));
         assert_eq!(dense.hidden_ext_words(), 28);
-        assert_eq!(RnnShape::new(64, 32).unwrap().weight_vec4s(), 1446);
+        assert_eq!(RnnShape::new(64, 32).unwrap().weight_vec4s(), 2286);
         let big = RnnShape::new(MAX_RNN_HIDDEN, 0).unwrap();
         assert_eq!((big.fan_in(), big.hidden_ext_words()), (32, 2044));
         assert!(big.looped() && !dense.looped());

@@ -87,21 +87,23 @@ cargo run --release -p sim-core --example bench -- --rnn 8,16,32,64,64/64   # co
 
 See [Separate archives](#separate-archives) for sweeping one size and viewing it.
 
-Networks above 64 neurons run a looped shader instead of the unrolled one and keep 2 bytes of state per neuron per cell (8 KiB per cell at 4096), so large sizes tick slower and take longer to start: on an RTX 4090, 1M cells take roughly 12 ms per tick at 256 neurons, 35 ms at 1024 and 125 ms at 4096 (fan-in 32).
+Networks above 64 neurons run a looped shader instead of the unrolled one and keep 2 bytes of state per neuron per cell (8 KiB per cell at 4096), so large sizes tick slower and take longer to start. On an RTX 4090, 1M cells take roughly 4.5 ms per tick at 16 neurons, 7 ms at 64, 16 ms at 256, 35 ms at 1024 and 125 ms at 4096 (fan-in 32; the last two were measured before tissue identity was added and are somewhat slower now).
 
 `--rnn-fan-in K` limits how many neurons each neuron listens to (a multiple of 4). The default, `0`, stands for 32, so networks of up to 32 neurons are fully connected. `--dense` connects everything at any size. Changing either restarts the world. Checkpoints remember their network; genome banks and specimens only fit worlds with the same one.
 
-Measured with the `search` preset (250k target population) on an RTX 4090:
+#### Tissue identity
 
-| Neurons | Bytes per cell | Steps/s |
-|---:|---:|---:|
-| 8 | 416 | ~1,380 |
-| 16 | 944 | ~1,120 |
-| 32 | 2,384 | ~620 |
-| 64 | 4,752 | ~340 |
-| 64 with `--dense` | 6,800 | ~260 |
+Every cell carries 16 persistent identity values (32 bytes) next to its fast network state. They start at zero, daughters inherit them, and only the cell's own network changes them, slowly. All cells still share one DNA, which
 
-Genomes are stored in two buffers of at most 2 GiB each, which limits the 1M preset to 48 neurons (40 with `--dense`).
+- reads the cell's identity, the average identity of its neighbours, and how well the cell fits in among them,
+- pushes the identity through 16 extra outputs (weak pushes inside `identity_deadzone` do nothing; `identity_rate` sets the speed),
+- has its 24 actuator outputs scaled and shifted by the identity (`y' = (1 + G z) y + B z`), so differentiated cells behave differently while undifferentiated ones run the plain network.
+
+The first four identity values also drive adhesion: cells move toward neighbourhoods their identity likes, as given by a 4 × 4 adhesion matrix in the DNA, scaled by `adhesion_strength` (`0` turns it off). This sorts mixed tissue into sharply bounded compartments. `identity_init_sigma` and `identity_init_dims` start a world with random tissue types for experiments; `identity_birth_sigma` is a tiny symmetry-breaking nudge at birth.
+
+By default a cell's colour shows its identity (grey while undifferentiated, one stable colour per tissue). **Physics → Cell colour → Activity** (`color_source = "activity"`) shows the momentary network activity instead, as before. **Tissue adhesion** and **Identity change rate** can be changed live in the same section.
+
+Checkpoints, specimens and genomes from before tissue identity no longer load.
 
 #### Field heatmap
 

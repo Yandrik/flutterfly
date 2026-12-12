@@ -22,7 +22,8 @@ struct SimUniforms {
     emit_strength: f32, turnover_rate: f32, homeo_beta: f32, homeo_kp: f32,
     epigenetic_asym_sigma: f32, lineage_drift_prob: f32, num_scan_blocks: u32, num_super_blocks: u32,
     quorum_km: f32, homeo_ki: f32, crowd_birth_inhibit: f32, energy_birth_weight: f32,
-    swirl_strength: f32, polarity_vel_align: f32, polarity_turn_rate: f32, pad_u3: f32,
+    swirl_strength: f32, polarity_vel_align: f32, polarity_turn_rate: f32, adhesion_strength: f32,
+    identity_rate: f32, identity_deadzone: f32, identity_birth_sigma: f32, color_source: u32,
 }
 
 // 64-byte cell slot, mirrors `Cell` in layout.rs.
@@ -74,11 +75,14 @@ fn wrap1(i: i32, n: i32) -> i32 {
 @group(0) @binding(3) var<storage, read_write> accum_fine: array<atomic<i32>>;
 @group(0) @binding(4) var<storage, read_write> accum_med: array<atomic<i32>>;
 @group(0) @binding(5) var<storage, read_write> accum_coarse: array<atomic<i32>>;
+// Persistent identity: 8 words of snorm16 pairs per cell, identity[slot * 8 + word].
+@group(0) @binding(6) var<storage, read> identity: array<u32>;
 
 const PLANE_FINE_DEMAND: u32 = 0u;
 const PLANE_FINE_DENS: u32 = 1u;
 const PLANE_FINE_MOM_X: u32 = 2u;
 const PLANE_FINE_MOM_Y: u32 = 3u;
+const PLANE_FINE_ID0: u32 = 9u;
 const PLANE_MED_DENS: u32 = 0u;
 const PLANE_COARSE_MOM_X: u32 = 2u;
 const PLANE_COARSE_MOM_Y: u32 = 3u;
@@ -182,6 +186,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     add_fine(PLANE_FINE_DENS, ff.idx, to_fixed(ff.w));
     if (abs(mom.x) >= DEPOSIT_EPS) { add_fine(PLANE_FINE_MOM_X, ff.idx, to_fixed(ff.w * mom.x)); }
     if (abs(mom.y) >= DEPOSIT_EPS) { add_fine(PLANE_FINE_MOM_Y, ff.idx, to_fixed(ff.w * mom.y)); }
+
+    // Identity-weighted density: what kind of cell is here, for identity-aware adhesion.
+    if (u.adhesion_strength != 0.0) {
+        let z = vec4<f32>(
+            unpack2x16snorm(identity[slot * 8u]), unpack2x16snorm(identity[slot * 8u + 1u]),
+        );
+        if (abs(z.x) >= DEPOSIT_EPS) { add_fine(PLANE_FINE_ID0, ff.idx, to_fixed(ff.w * z.x)); }
+        if (abs(z.y) >= DEPOSIT_EPS) { add_fine(PLANE_FINE_ID0 + 1u, ff.idx, to_fixed(ff.w * z.y)); }
+        if (abs(z.z) >= DEPOSIT_EPS) { add_fine(PLANE_FINE_ID0 + 2u, ff.idx, to_fixed(ff.w * z.z)); }
+        if (abs(z.w) >= DEPOSIT_EPS) { add_fine(PLANE_FINE_ID0 + 3u, ff.idx, to_fixed(ff.w * z.w)); }
+    }
 
     let fm = footprint(pos * 0.5, i32(u.med_size));
     add_med(PLANE_MED_DENS, fm.idx, to_fixed(fm.w));
