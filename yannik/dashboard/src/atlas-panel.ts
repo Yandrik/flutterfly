@@ -4,6 +4,7 @@ import { Segmented, Toggle } from "./controls";
 import { METRICS, isActive, rankValue, type ColorScale, type MetricKey } from "./metrics";
 import type { ArchiveEntry, ArchiveRoiSummary, CheckpointInfo, GpuInfo } from "./protocol";
 import { fmtCompact, fmtFixed, fmtInt, fmtSigned, h, loadPref, savePref, setText } from "./util";
+import { openViewer } from "./viewer";
 import { parseVlmVerdict, vlmPills, type VlmVerdict } from "./vlm";
 
 type SortKey = Exclude<MetricKey, "generation"> | "created_unix_ms";
@@ -490,12 +491,20 @@ export function picture(
   if (url) {
     const img = h("img", { src: mediaUrl(url), alt, decoding: "async", draggable: false });
     img.addEventListener("error", missing);
-    const href = mediaUrl(url);
-    frame.append(
-      link ? h("a", { href, target: "_blank", rel: "noopener", title: "Open full size" }, img) : img,
-    );
+    frame.append(link ? viewerLink(mediaUrl(url), img) : img);
   } else missing();
   return caption ? h("figure", {}, frame, h("figcaption", {}, caption)) : frame;
+}
+
+/** A plain click opens the viewer; a modified or middle click still opens the file in a tab. */
+function viewerLink(href: string, img: HTMLImageElement): HTMLElement {
+  const link = h("a", { class: "shot-link", href, title: "View larger" }, img);
+  link.addEventListener("click", (e) => {
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    openViewer(link, link.closest(".entry") ?? document);
+  });
+  return link;
 }
 
 const strip = (id: string, url: string): HTMLElement =>
