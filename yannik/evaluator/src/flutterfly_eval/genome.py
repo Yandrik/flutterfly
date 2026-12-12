@@ -1,7 +1,8 @@
 """Shared developmental DNA (`WorldGenome`) creation, JSON I/O, mutation, and whole-neuron crossover.
 
 Mirrors `crates/sim-core/src/genome.rs` and `crates/sim-core/src/rnn.rs` bit-for-bit in layout:
-`W_in`, `W_rec`, `b_h`, `b_leak`, `W_out`, `b_out` packed flat in `vec4<f32>` order.
+`W_in`, `W_rec`, `b_h`, `b_leak`, `W_out`, `b_out`, adhesion matrix, packed flat in `vec4<f32>`
+order.
 """
 
 from __future__ import annotations
@@ -15,9 +16,10 @@ from pathlib import Path
 
 import numpy as np
 
-GENOME_FORMAT_VERSION = 1
+GENOME_FORMAT_VERSION = 2
 RNN_INPUTS = 32
 RNN_OUTPUTS = 24
+ADHESION_DIM = 4
 DEFAULT_RNN_HIDDEN = 16
 DEFAULT_FAN_IN = 32
 MAX_RNN_HIDDEN = 4096
@@ -32,6 +34,7 @@ class RnnOffsets:
     b_leak: int
     w_out: int
     b_out: int
+    adhesion: int
     total: int
 
     @property
@@ -67,7 +70,8 @@ def compute_offsets(rnn_hidden: int, rnn_fan_in: int) -> RnnOffsets:
         b_leak=b_leak,
         w_out=w_out,
         b_out=b_out,
-        total=b_out + RNN_OUTPUTS // 4,
+        adhesion=b_out + RNN_OUTPUTS // 4,
+        total=b_out + RNN_OUTPUTS // 4 + ADHESION_DIM,
     )
 
 
@@ -160,6 +164,7 @@ class WorldGenome:
         init_sparsity: float = 0.20,
         init_leak_min: float = -1.2,
         init_leak_max: float = 1.2,
+        init_adhesion_std: float = 1.0,
     ) -> WorldGenome:
         h, k = resolve_shape(rnn_hidden, rnn_fan_in)
         off = compute_offsets(h, k)
@@ -182,7 +187,10 @@ class WorldGenome:
             lo_l, hi_l, size=(off.w_out - off.b_leak) * 4
         ).astype(np.float32)
         fill(off.w_out, off.b_out, base * init_out_gain, True)
-        fill(off.b_out, off.total, base * 0.5, False)
+        fill(off.b_out, off.adhesion, base * 0.5, False)
+        # Like sticks to like on average; the random cross terms need not be symmetric.
+        adhesion = 0.7 * np.eye(ADHESION_DIM) + rng.normal(0.0, 0.7, (ADHESION_DIM, ADHESION_DIM))
+        w[off.adhesion * 4 :] = (init_adhesion_std * adhesion).astype(np.float32).reshape(-1)
         return cls(h, k, w)
 
     def mutate(
@@ -266,9 +274,12 @@ def crossover_genomes(
     w_out_out[:, take_b] = w_out_b[:, take_b]
 
     # Output biases: coin flip per readout channel.
-    bo_lo, bo_hi = off.b_out * 4, off.total * 4
+    bo_lo, bo_hi = off.b_out * 4, off.adhesion * 4
     take_bo = rng.random(RNN_OUTPUTS) < 0.5
     out[bo_lo:bo_hi][take_bo] = wb[bo_lo:bo_hi][take_bo]
+    # The adhesion matrix only makes sense as a whole: take it from one parent.
+    if rng.random() < 0.5:
+        out[bo_hi:] = wb[bo_hi:]
     _ = w_in_a  # clarity
     return WorldGenome(h, k, out)
 

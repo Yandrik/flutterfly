@@ -19,10 +19,10 @@ from flutterfly_eval.genome import (
 
 def test_shape_and_offsets_match_rust_rnn():
     assert resolve_shape(16, 0) == (16, 16)
-    assert compute_offsets(16, 16).total == 302
-    assert compute_offsets(8, 8).total == 138
-    assert compute_offsets(64, 32).total == 1446
-    assert compute_offsets(64, 64).total == 1958
+    assert compute_offsets(16, 16).total == 306
+    assert compute_offsets(8, 8).total == 142
+    assert compute_offsets(64, 32).total == 1450
+    assert compute_offsets(64, 64).total == 1962
     with pytest.raises(ValueError):
         resolve_shape(12, 0)
     with pytest.raises(ValueError):
@@ -33,7 +33,7 @@ def test_random_save_load_and_mutation(tmp_path):
     rng = np.random.default_rng(123)
     g = WorldGenome.random(rng, DEFAULT_RNN_HIDDEN, 0)
     assert g.shape == (16, 16)
-    assert g.weights.size == 302 * 4
+    assert g.weights.size == 306 * 4
     path = tmp_path / "dna" / "genome.json"
     g.save(path)
     loaded = WorldGenome.load(path)

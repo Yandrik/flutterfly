@@ -24,7 +24,8 @@ struct SimUniforms {
     emit_strength: f32, turnover_rate: f32, homeo_beta: f32, homeo_kp: f32,
     epigenetic_asym_sigma: f32, lineage_drift_prob: f32, num_scan_blocks: u32, num_super_blocks: u32,
     quorum_km: f32, homeo_ki: f32, crowd_birth_inhibit: f32, energy_birth_weight: f32,
-    swirl_strength: f32, polarity_vel_align: f32, polarity_turn_rate: f32, pad_u3: f32,
+    swirl_strength: f32, polarity_vel_align: f32, polarity_turn_rate: f32, adhesion_strength: f32,
+    identity_rate: f32, identity_deadzone: f32, identity_birth_sigma: f32, color_source: u32,
 }
 
 // 64-byte cell slot, mirrors `Cell` in layout.rs.
@@ -90,6 +91,8 @@ struct Stats {
 @group(0) @binding(10) var<storage, read> accum_med: array<i32>;
 @group(0) @binding(11) var<storage, read> accum_coarse: array<i32>;
 @group(0) @binding(12) var<storage, read_write> stats: Stats;
+// Identity fields Z0..Z3, rebuilt from the cells every tick (written by prepare_fine only).
+@group(0) @binding(13) var ident_out: texture_storage_2d<rgba32float, write>;
 
 const MORPHOGEN_MAX: f32 = 50.0;
 // Accumulated amounts are per cell; dividing by texel area keeps every grid in per-fine-texel units.
@@ -106,6 +109,16 @@ fn fine_dens_at(x: i32, y: i32, n: i32) -> f32 {
     let base = u.grid_size * u.grid_size; // PLANE_FINE_DENS = 1
     let idx = u32(wrap1(y, n)) * u.grid_size + u32(wrap1(x, n));
     return f32(accum_fine[base + idx]) / FIXED_SCALE;
+}
+
+// Identity-weighted density planes 9..12 (PLANE_FINE_ID0).
+fn fine_ident_at(x: i32, y: i32, n: i32) -> vec4<f32> {
+    let area = u.grid_size * u.grid_size;
+    let idx = u32(wrap1(y, n)) * u.grid_size + u32(wrap1(x, n));
+    return vec4<f32>(vec4<i32>(
+        accum_fine[9u * area + idx], accum_fine[10u * area + idx],
+        accum_fine[11u * area + idx], accum_fine[12u * area + idx],
+    )) / FIXED_SCALE;
 }
 
 fn med_dens_at(x: i32, y: i32, m: i32) -> f32 {
@@ -132,6 +145,17 @@ fn prepare_fine(@builtin(global_invocation_id) gid: vec3<u32>) {
     let a = textureLoad(fine_a_in, c, 0);
     textureStore(fine_a_out, c, vec4<f32>(a.x, d_inst, a.z, a.w));
     textureStore(fine_b_out, c, textureLoad(fine_b_in, c, 0));
+
+    // Same zero-lag 3x3 smoothing for the identity fields.
+    var z = vec4<f32>(0.0);
+    if (u.adhesion_strength != 0.0) {
+        z = fine_ident_at(c.x, c.y, n) * 0.25
+            + (fine_ident_at(c.x - 1, c.y, n) + fine_ident_at(c.x + 1, c.y, n)
+                + fine_ident_at(c.x, c.y - 1, n) + fine_ident_at(c.x, c.y + 1, n)) * 0.125
+            + (fine_ident_at(c.x - 1, c.y - 1, n) + fine_ident_at(c.x + 1, c.y - 1, n)
+                + fine_ident_at(c.x - 1, c.y + 1, n) + fine_ident_at(c.x + 1, c.y + 1, n)) * 0.0625;
+    }
+    textureStore(ident_out, c, z);
 }
 
 // Pass 2.5b ([0] -> [1]): inject instantaneous zero-lag 5x5-smoothed medium density into med.x

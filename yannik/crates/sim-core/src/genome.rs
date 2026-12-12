@@ -2,7 +2,7 @@
 //! cell in a world.
 //!
 //! Weight layout mirrors `rnn::Offsets` in `vec4<f32>` order (`W_in`, `W_rec`, `b_h`, `b_leak`,
-//! `W_out`, `b_out`). Because every cell reads the same small uniform buffer (<= 32 KiB even at
+//! `W_out`, `b_out`, adhesion matrix). Because every cell reads the same small uniform buffer (<= 32 KiB even at
 //! 64 dense neurons), weights stay broadcast-cached on the GPU and evolve smoothly in `f32` in the
 //! outer search loop without quantization noise.
 
@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::write_atomic;
 use crate::config::SimConfig;
-use crate::layout::{RNN_OUTPUTS, pcg4d};
+use crate::layout::{GROWTH_OUTPUT, RNN_OUTPUTS, pcg4d};
 use crate::rnn::RnnShape;
 
-pub const GENOME_FORMAT_VERSION: u32 = 1;
+pub const GENOME_FORMAT_VERSION: u32 = 2;
 const GENOME_INIT_SALT: u32 = 0xD2A0_0001;
 const GENOME_MUT_SALT: u32 = 0xD2A0_0002;
 
@@ -71,6 +71,17 @@ impl WorldGenome {
             let r_val = pcg4d([seed_lo, seed_hi, idx, 0x10]);
             let r_mask = pcg4d([seed_lo, seed_hi, idx, 0x20]);
             let out = &mut weights[vec4_idx * 4..vec4_idx * 4 + 4];
+
+            if idx >= at.adhesion {
+                // Adhesion matrix: like sticks to like on average, with random cross terms that
+                // need not be symmetric (so one tissue can chase or wrap another).
+                let row = (idx - at.adhesion) as usize;
+                for lane in 0..4 {
+                    let like = if lane == row { 0.7 } else { 0.0 };
+                    out[lane] = cfg.init_adhesion_std * (like + 0.7 * triangular(r_val[lane]));
+                }
+                continue;
+            }
 
             if idx >= at.b_leak && idx < at.w_out {
                 // Multi-timescale leak biases spanning fast sensors to slow epigenetic memory.
@@ -157,6 +168,12 @@ impl WorldGenome {
         hasher.update(&self.rnn_fan_in.to_le_bytes());
         hasher.update(self.as_bytes());
         hasher.finalize().to_hex().to_string()
+    }
+
+    /// Bias of the growth-drive output: shifts every cell toward division or apoptosis.
+    pub fn growth_bias_mut(&mut self) -> &mut f32 {
+        let shape = self.shape().expect("genome has a valid shape");
+        &mut self.weights[(shape.offsets().b_out * 4 + GROWTH_OUTPUT) as usize]
     }
 
     /// Returns a deterministically mutated copy perturbing `fraction` of weights with `sigma`.

@@ -25,6 +25,7 @@ use crate::config::{InitMode, SimConfig};
 use crate::genome::WorldGenome;
 use crate::layout::{
     ALIVE_BIT, CELL_HIDDEN, COARSE_ACCUM_PLANES, Cell, DispatchIndirectArgs, FINE_ACCUM_PLANES,
+    IDENTITY_DIM, IDENTITY_WORDS,
     MED_ACCUM_PLANES, SCAN_BLOCK_SIZE, SCAN_THREADS, SimStats, SimUniforms, fresh_cell_id,
     hsv_to_rgb, pack_flags_color, pack2x16snorm, pcg4d, unpack2x16snorm,
 };
@@ -76,6 +77,8 @@ pub struct CellInspectInfo {
     pub cell: Cell,
     /// All `rnn_hidden` activations.
     pub hidden: Vec<f32>,
+    /// The `IDENTITY_DIM` persistent identity values.
+    pub identity: Vec<f32>,
     pub affinity: [f32; 3],
     pub target_density: f32,
     pub alive: bool,
@@ -95,6 +98,8 @@ pub struct EngineState {
     pub cells: Vec<Cell>,
     pub genome: WorldGenome,
     pub hidden_ext: Vec<u32>,
+    /// Persistent identity, `identity[slot * IDENTITY_WORDS + word]` (snorm16 pairs).
+    pub identity: Vec<u32>,
     pub fine_a: Vec<[f32; 4]>,
     pub fine_b: Vec<[f32; 4]>,
     pub med: Vec<[f32; 4]>,
@@ -184,19 +189,21 @@ impl Layouts {
                 "field_step",
                 &[Uniform, Tex, Tex, Tex, Tex, Out, Out, Out, Out, Ro],
             ),
-            demand: make("cell_uptake_demand", &[Uniform, Ro, Tex, Rw, Rw, Rw]),
+            demand: make("cell_uptake_demand", &[Uniform, Ro, Tex, Rw, Rw, Rw, Ro]),
             sense: make(
                 "cell_sense_rnn",
                 &[
                     Uniform, Ro, Rw, Tex, Tex, Tex, Tex, Rw, Rw, Rw, Rw, Rw, Rw, Rw, Ro, Ro,
                     // hidden_ext1..7, hidden_prev1..7
                     Rw, Rw, Rw, Rw, Rw, Rw, Rw, Ro, Ro, Ro, Ro, Ro, Ro, Ro,
+                    // identity, identity fields
+                    Rw, Tex,
                 ],
             ),
             resolve: make(
                 "field_resolve",
                 &[
-                    Uniform, Tex, Tex, Tex, Tex, Out, Out, Out, Out, Ro, Ro, Ro, Rw,
+                    Uniform, Tex, Tex, Tex, Tex, Out, Out, Out, Out, Ro, Ro, Ro, Rw, Out,
                 ],
             ),
             scan: make(
@@ -205,7 +212,7 @@ impl Layouts {
             ),
             apply: make(
                 "lifecycle_apply",
-                &[Uniform, Rw, Ro, Ro, Ro, Rw, Rw, Rw, Rw, Rw, Rw, Rw, Rw, Rw],
+                &[Uniform, Rw, Ro, Ro, Ro, Rw, Rw, Rw, Rw, Rw, Rw, Rw, Rw, Rw, Rw],
             ),
         }
     }
@@ -451,6 +458,11 @@ struct GpuState {
     stats: wgpu::Buffer,
     indirect: wgpu::Buffer,
     accum: [wgpu::Buffer; 3],
+    /// Persistent identity, `IDENTITY_WORDS` words per cell.
+    identity: wgpu::Buffer,
+    /// Identity fields Z0..Z3, rebuilt from the cells every tick (not part of the state).
+    #[allow(dead_code)] // owned here, used through the bind groups
+    ident_field: Grid,
     /// `[0]` is the authoritative post-tick side; `[1]` only lives within a tick.
     grids: [GridSet; 2],
     bind_groups: BindGroups,
@@ -520,6 +532,8 @@ impl GpuState {
             buffer("hidden_prev", size, scratch)
         });
         let cell_ids = buffer("cell_ids", slots * 4, state);
+        let identity = buffer("identity", slots * u64::from(IDENTITY_WORDS) * 4, state);
+        let ident_field = Grid::new(device, "ident_field", g);
         let stats = buffer("stats", STATS_SIZE, state);
         let indirect = buffer(
             "birth dispatch",
@@ -587,6 +601,7 @@ impl GpuState {
                 ][..],
                 &hidden_ext[1..].iter().map(buf).collect::<Vec<_>>(),
                 &hidden_prev[1..].iter().map(buf).collect::<Vec<_>>(),
+                &[buf(&identity), tex(&ident_field.view)],
             ]
             .concat(),
         );
@@ -611,6 +626,7 @@ impl GpuState {
                     accum_fine.clone(),
                     accum_med.clone(),
                     accum_coarse.clone(),
+                    buf(&identity),
                 ],
             ),
             prepare_01: bind(
@@ -625,6 +641,7 @@ impl GpuState {
                         accum_med.clone(),
                         accum_coarse.clone(),
                         buf(&stats),
+                        tex(&ident_field.view),
                     ],
                 ]
                 .concat(),
@@ -637,7 +654,13 @@ impl GpuState {
                     &[buf(&uniforms)],
                     &t1[..],
                     &t0[..],
-                    &[accum_fine, accum_med, accum_coarse, buf(&stats)],
+                    &[
+                        accum_fine,
+                        accum_med,
+                        accum_coarse,
+                        buf(&stats),
+                        tex(&ident_field.view),
+                    ],
                 ]
                 .concat(),
             ),
@@ -673,6 +696,7 @@ impl GpuState {
                     ]
                     .map(buf)[..],
                     &hidden_ext[1..].iter().map(buf).collect::<Vec<_>>(),
+                    &[buf(&identity)],
                 ]
                 .concat(),
             ),
@@ -684,6 +708,8 @@ impl GpuState {
             cells,
             hidden_ext,
             hidden_prev,
+            identity,
+            ident_field,
             cell_ids,
             stats,
             indirect,
@@ -1157,6 +1183,13 @@ impl SimEngine {
                 },
             );
         }
+        let mut identity = Vec::with_capacity(IDENTITY_DIM as usize);
+        let row = u64::from(slot_id) * u64::from(IDENTITY_WORDS) * 4;
+        self.read_buffer(&self.gpu.identity, row, u64::from(IDENTITY_WORDS) * 4, |bytes| {
+            for word in bytemuck::cast_slice::<u8, u32>(bytes) {
+                identity.extend(unpack2x16snorm(*word));
+            }
+        });
         let [ax, ay] = unpack2x16snorm(cell.traits_packed[0]);
         let [az, raw_mu] = unpack2x16snorm(cell.traits_packed[1]);
         let target_density = 0.15 + 0.85 * (0.5 * raw_mu + 0.5);
@@ -1164,6 +1197,7 @@ impl SimEngine {
             slot_id,
             cell,
             hidden,
+            identity,
             affinity: [ax, ay, az],
             target_density,
             alive: cell.flags_color & ALIVE_BIT != 0,
@@ -1174,8 +1208,13 @@ impl SimEngine {
     pub fn compute_state_hash(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&self.tick.to_le_bytes());
-        for buffer in [&self.gpu.stats, &self.gpu.cells, &self.gpu.world_weights]
-            .into_iter()
+        for buffer in [
+            &self.gpu.stats,
+            &self.gpu.cells,
+            &self.gpu.world_weights,
+            &self.gpu.identity,
+        ]
+        .into_iter()
             .chain(self.hidden_ext())
         {
             self.read_buffer(buffer, 0, buffer.size(), |bytes| {
@@ -1233,6 +1272,7 @@ impl SimEngine {
                 .iter()
                 .flat_map(|buffer| self.read_vec::<u32>(buffer))
                 .collect(),
+            identity: self.read_vec(&self.gpu.identity),
             fine_a,
             fine_b,
             med,
@@ -1258,6 +1298,7 @@ impl SimEngine {
         for (name, got, want) in [
             ("cells", state.cells.len(), slots),
             ("hidden_ext", state.hidden_ext.len(), slots * ext),
+            ("identity", state.identity.len(), slots * IDENTITY_WORDS as usize),
             ("fine_a", state.fine_a.len(), fine_a.texel_count()),
             ("fine_b", state.fine_b.len(), fine_b.texel_count()),
             ("med", state.med.len(), med.texel_count()),
@@ -1275,6 +1316,7 @@ impl SimEngine {
         self.queue
             .write_buffer(&self.gpu.world_weights, 0, state.genome.as_bytes());
         self.write_hidden_ext(&state.hidden_ext);
+        self.write_buffer(&self.gpu.identity, 0, bytemuck::cast_slice(&state.identity));
         self.write_grid(fine_a, &state.fine_a);
         self.write_grid(fine_b, &state.fine_b);
         self.write_grid(med, &state.med);
@@ -1406,6 +1448,11 @@ impl SimEngine {
             bytemuck::cast_slice(&initial_cells(cfg)),
         );
         self.write_hidden_ext(&initial_hidden_ext(cfg, self.shape));
+        self.write_buffer(
+            &self.gpu.identity,
+            0,
+            bytemuck::cast_slice(&initial_identity(cfg)),
+        );
         let ids: Vec<u32> = (0..cfg.max_cells)
             .map(|slot| fresh_cell_id(0, slot))
             .collect();
@@ -1473,6 +1520,7 @@ const STREAM_POSITION: u32 = 0x2000;
 const STREAM_BODY: u32 = 0x2001;
 const STREAM_TRAITS: u32 = 0x2002;
 const STREAM_HIDDEN: u32 = 0x2003;
+const STREAM_IDENTITY: u32 = 0x2004;
 const STREAM_CLUSTER: u32 = 0x2005;
 const STREAM_NUTRIENT: u32 = 0x2006;
 
@@ -1584,6 +1632,31 @@ fn initial_hidden_ext(cfg: &SimConfig, shape: RnnShape) -> Vec<u32> {
     ext
 }
 
+/// Identity of every slot: zero (undifferentiated) unless `identity_init_sigma` spreads the
+/// initial cells out.
+fn initial_identity(cfg: &SimConfig) -> Vec<u32> {
+    let mut identity = vec![0u32; cfg.max_cells as usize * IDENTITY_WORDS as usize];
+    if cfg.identity_init_sigma > 0.0 {
+        let rows = identity.chunks_exact_mut(IDENTITY_WORDS as usize);
+        for (slot, row) in (0..cfg.initial_pop).zip(rows) {
+            for (word, packed) in (0u32..).zip(row) {
+                let r = init_rand(cfg, slot, STREAM_IDENTITY + ((word / 2) << 16));
+                let i = (word % 2) as usize * 2;
+                let value = |lane: usize| {
+                    let dim = word * 2 + lane as u32;
+                    if dim < cfg.identity_init_dims {
+                        cfg.identity_init_sigma * triangular(r[i + lane])
+                    } else {
+                        0.0
+                    }
+                };
+                *packed = pack2x16snorm(value(0), value(1));
+            }
+        }
+    }
+    identity
+}
+
 /// `(E, D_fine, P_x, P_y)`: a gently rolling nutrient landscape, everything else empty.
 fn initial_fine_a(cfg: &SimConfig) -> Vec<[f32; 4]> {
     let n = cfg.grid_size;
@@ -1606,7 +1679,7 @@ mod tests {
     use super::*;
     use crate::config::SensorFrame;
     use crate::gpu::GpuContext;
-    use crate::layout::RNN_OUTPUTS;
+    use crate::layout::GROWTH_OUTPUT;
     use wgpu::naga;
 
     fn block<'a>(source: &'a str, name: &str) -> Option<&'a str> {
@@ -1734,15 +1807,15 @@ mod tests {
             ];
             let expected = if gpu.info.driver_info == "580.178.04" {
                 [
-                    "f64d85869e09649b01c3fb015622da4a10d7bc7cd726d09a2929b8ae20353dfc",
-                    "902b5a796b7fd2618989f5b61d75b365c7eb4106d0cbd359bdfcdd0a07286b7b",
+                    "f471d77250ac34431406363e40706bb3617f6ea2293b1b03dfe4fece5a5bbd23",
+                    "53c0bf8a3c78ad3c31169833025a39b56bbaa26925e41d1ce1c5c9c1ed12e999",
                 ]
             } else if gpu.info.name.contains("RAPHAEL")
                 && gpu.info.driver_info.starts_with("Mesa 26.1.6")
             {
                 [
-                    "b9e61e6a8fbd73b78c5f0ba9fbaecd3d883aca66fce44e7d03b88a478aafd61e",
-                    "9526d9b1681280f105dea95ffbd6e48d87716b5ac0c883849e479eb5c09e3165",
+                    "5bbc4822e4c411411116c9aa985bf8d66491d8b7d582a795a89918ade5f55d4b",
+                    "cec5b3891b1b3a930ac4ddabfe868dd35440b7e765bf9fc76d5cdd96e51bda6b",
                 ]
             } else {
                 eprintln!(
@@ -1790,9 +1863,7 @@ mod tests {
                 let in_floats = at.w_rec as usize * 4;
                 state.genome.weights[..in_floats].fill(0.0);
                 // Center the division readout bias so ~half of cells divide deterministically.
-                if let Some(last) = state.genome.weights.last_mut() {
-                    *last = 0.0;
-                }
+                *state.genome.growth_bias_mut() = 0.0;
                 sim.upload_state(&state).unwrap();
                 sim.step(1);
                 let after = sim.download_state();
@@ -1812,7 +1883,7 @@ mod tests {
                 let b_h = &w[at.b_h as usize * 4..at.b_leak as usize * 4];
                 let b_leak = &w[at.b_leak as usize * 4..at.w_out as usize * 4];
                 let w_out = &w[at.w_out as usize * 4..at.b_out as usize * 4];
-                let b_out = &w[at.b_out as usize * 4..at.total as usize * 4];
+                let b_out = &w[at.b_out as usize * 4..at.adhesion as usize * 4];
 
                 let mut dividing = 0;
                 for slot in 0..cfg.initial_pop as usize {
@@ -1841,7 +1912,7 @@ mod tests {
                     for (i, (a, b)) in hidden(&after, slot).iter().zip(&next).enumerate() {
                         assert!((a - b).abs() < 2e-4, "{shape}: cell {slot} h{i} {a} != {b}");
                     }
-                    let out_idx = RNN_OUTPUTS as usize - 1;
+                    let out_idx = GROWTH_OUTPUT as usize;
                     let readout: f32 = next
                         .iter()
                         .zip(&w_out[out_idx * n..])
@@ -1954,7 +2025,8 @@ mod tests {
         }
     }
 
-    /// Id, cell and remaining per-cell hidden words of everything alive, in a slot-independent order.
+    /// Id, cell and remaining per-cell hidden and identity words of everything alive, in a
+    /// slot-independent order.
     fn inhabitants(state: &EngineState) -> Vec<(u32, Cell, Vec<u32>)> {
         let slots = state.cells.len();
         let mut all: Vec<_> = (0..slots)
@@ -1963,10 +2035,11 @@ mod tests {
                 let ext = state.hidden_ext[slot.min(state.hidden_ext.len())..]
                     .iter()
                     .step_by(slots);
+                let identity = &state.identity[slot * IDENTITY_WORDS as usize..];
                 (
                     state.cell_ids[slot],
                     state.cells[slot],
-                    ext.copied().collect(),
+                    ext.chain(&identity[..IDENTITY_WORDS as usize]).copied().collect(),
                 )
             })
             .collect();
@@ -1995,6 +2068,10 @@ mod tests {
                     .hidden_ext
                     .chunks_exact_mut(slots)
                     .for_each(<[u32]>::reverse);
+                mirrored.identity = (state.identity.chunks_exact(IDENTITY_WORDS as usize).rev())
+                    .flatten()
+                    .copied()
+                    .collect();
                 let mut b = engine(&gpu, &cfg);
                 b.upload_state(&mirrored).unwrap();
 
@@ -2253,9 +2330,7 @@ mod tests {
             };
             let mut sim = engine(&gpu, &hot);
             let mut hot_genome = sim.genome().clone();
-            if let Some(last) = hot_genome.weights.last_mut() {
-                *last = 1.2;
-            }
+            *hot_genome.growth_bias_mut() = 1.2;
             sim.set_genome(hot_genome).unwrap();
             sim.step(700);
             let s = sim.read_stats();
@@ -2317,10 +2392,10 @@ mod tests {
         let shape = base.rnn_shape().unwrap();
 
         let mut all_pos = WorldGenome::zero(shape);
-        *all_pos.weights.last_mut().unwrap() = 3.0;
+        *all_pos.growth_bias_mut() = 3.0;
 
         let mut all_neg = WorldGenome::zero(shape);
-        *all_neg.weights.last_mut().unwrap() = -3.0;
+        *all_neg.growth_bias_mut() = -3.0;
 
         let random_bimodal = WorldGenome::from_seed(&base).unwrap();
         let null_genome = WorldGenome::zero(shape);

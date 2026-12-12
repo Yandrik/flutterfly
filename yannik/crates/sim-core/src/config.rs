@@ -44,6 +44,26 @@ impl SensorFrame {
     }
 }
 
+/// What a cell's live colour shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorSource {
+    /// The persistent identity vector: one stable colour per tissue.
+    #[default]
+    Identity,
+    /// The first hidden neurons: what the cell is doing right now.
+    Activity,
+}
+
+impl ColorSource {
+    pub fn as_u32(self) -> u32 {
+        match self {
+            Self::Identity => 0,
+            Self::Activity => 1,
+        }
+    }
+}
+
 /// Voronoi shading mode in `SimRenderer`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -229,6 +249,30 @@ pub struct SimConfig {
     pub init_leak_max: f32,
     /// Probability of mutating lineage hue tag slightly on division (0 = strict clonal ID).
     pub lineage_drift_prob: f32,
+
+    // --- Persistent cell identity & identity-aware adhesion ---
+    /// Strength of the passive force along the gradient of `z^T A Z`: `z` the cell's leading
+    /// identity values, `Z` the identity fields of its neighbours, `A` the genome's adhesion
+    /// matrix. `0.0` disables adhesion.
+    pub adhesion_strength: f32,
+    /// How fast a cell's network can move its own identity (identity units per time unit).
+    pub identity_rate: f32,
+    /// Network write outputs weaker than this leave the identity untouched, so it stays put
+    /// unless the cell is pushed firmly.
+    pub identity_deadzone: f32,
+    /// Random nudge added to a daughter's identity at birth (symmetry breaking only).
+    pub identity_birth_sigma: f32,
+    /// Spread of random identities given to the initial cells (`0.0` starts undifferentiated).
+    pub identity_init_sigma: f32,
+    /// How many identity values (from the first) the initial spread touches. The first
+    /// `ADHESION_DIM` are the ones adhesion reads, so `1` founds two tissue types, `4` sixteen.
+    pub identity_init_dims: u32,
+    /// Scale of the genome's random identity-to-output gain and bias map.
+    pub init_identity_gain: f32,
+    /// Scale of the genome's random adhesion matrix.
+    pub init_adhesion_std: f32,
+    /// What a cell's live colour shows (homeostatic turnover worlds only).
+    pub color_source: ColorSource,
 }
 
 impl Default for SimConfig {
@@ -323,6 +367,15 @@ impl SimConfig {
             init_leak_min: -1.2,
             init_leak_max: 1.2,
             lineage_drift_prob: 0.002,
+            adhesion_strength: 0.0,
+            identity_rate: 0.03,
+            identity_deadzone: 0.4,
+            identity_birth_sigma: 0.01,
+            identity_init_sigma: 0.0,
+            identity_init_dims: 4,
+            init_identity_gain: 1.0,
+            init_adhesion_std: 1.0,
+            color_source: ColorSource::Identity,
         }
     }
 
@@ -399,6 +452,7 @@ impl SimConfig {
         cfg.init_rec_gain = 1.25;
         cfg.init_out_gain = 1.15;
         cfg.init_sparsity = 0.20;
+        cfg.adhesion_strength = 0.8;
         cfg
     }
 
@@ -506,6 +560,24 @@ impl SimConfig {
             (1..=8).contains(&self.coarse_diff_passes),
             "coarse_diff_passes ({}) must be in [1, 8]",
             self.coarse_diff_passes
+        );
+        anyhow::ensure!(
+            self.identity_rate >= 0.0 && (0.0..1.0).contains(&self.identity_deadzone),
+            "identity_rate ({}) must be >= 0 and identity_deadzone ({}) in [0, 1)",
+            self.identity_rate,
+            self.identity_deadzone
+        );
+        anyhow::ensure!(
+            self.identity_birth_sigma >= 0.0 && self.identity_init_sigma >= 0.0,
+            "identity_birth_sigma ({}) and identity_init_sigma ({}) must be >= 0",
+            self.identity_birth_sigma,
+            self.identity_init_sigma
+        );
+        anyhow::ensure!(
+            self.identity_init_dims <= crate::layout::IDENTITY_DIM,
+            "identity_init_dims ({}) must be <= {}",
+            self.identity_init_dims,
+            crate::layout::IDENTITY_DIM
         );
         self.rnn_shape()?;
         Ok(())

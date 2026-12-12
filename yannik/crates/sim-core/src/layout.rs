@@ -8,9 +8,18 @@ use crate::config::{CameraState, RenderConfig, SimConfig};
 
 pub const RNN_INPUTS: u32 = 32;
 pub const RNN_OUTPUTS: u32 = 24;
+/// Network output that drives growth (division versus apoptosis).
+pub const GROWTH_OUTPUT: u32 = 23;
 /// Hidden activations stored inside `Cell`, which is also the smallest network. Larger networks
 /// keep the rest in a separate buffer; see `rnn::RnnShape` for the sizes that follow from it.
 pub const CELL_HIDDEN: u32 = 8;
+
+/// Persistent per-cell identity values in [-1, 1]: copied to daughters, changed only slowly by
+/// the cell's own network. Stored as snorm16 pairs, `IDENTITY_WORDS` words per cell.
+pub const IDENTITY_DIM: u32 = 16;
+pub const IDENTITY_WORDS: u32 = IDENTITY_DIM / 2;
+/// Leading identity values that cells deposit into the identity fields and adhere by.
+pub const ADHESION_DIM: u32 = 4;
 
 /// Fixed-point integer scaling factor for deterministic atomicAdd scatter.
 pub const FIXED_SCALE: f32 = 1024.0;
@@ -19,7 +28,7 @@ pub const FIXED_SCALE: f32 = 1024.0;
 pub const ALIVE_BIT: u32 = 0x0100_0000;
 
 /// Accumulator buffer plane counts (SoA plane layout inside i32 atomic buffers).
-pub const FINE_ACCUM_PLANES: u32 = 9;
+pub const FINE_ACCUM_PLANES: u32 = 13;
 pub const MED_ACCUM_PLANES: u32 = 4;
 pub const COARSE_ACCUM_PLANES: u32 = 4;
 
@@ -33,6 +42,8 @@ pub const PLANE_FINE_M1: u32 = 5;
 pub const PLANE_FINE_M2: u32 = 6;
 pub const PLANE_FINE_E_LYSIS: u32 = 7;
 pub const PLANE_FINE_D_CORPSE: u32 = 8;
+/// First of `ADHESION_DIM` planes of identity-weighted density (rebuilt every tick).
+pub const PLANE_FINE_ID0: u32 = 9;
 
 // Medium accumulator plane indices
 pub const PLANE_MED_DENS: u32 = 0;
@@ -245,10 +256,16 @@ pub struct SimUniforms {
     pub swirl_strength: f32,
     pub polarity_vel_align: f32,
     pub polarity_turn_rate: f32,
-    pub _pad_u3: f32,
+    pub adhesion_strength: f32,
+
+    // vec4 #19: identity dynamics & colouring
+    pub identity_rate: f32,
+    pub identity_deadzone: f32,
+    pub identity_birth_sigma: f32,
+    pub color_source: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<SimUniforms>() == 19 * 16);
+const _: () = assert!(std::mem::size_of::<SimUniforms>() == 20 * 16);
 
 impl SimUniforms {
     pub fn from_config(cfg: &SimConfig, tick: u32) -> Self {
@@ -352,7 +369,12 @@ impl SimUniforms {
             swirl_strength: cfg.swirl_strength,
             polarity_vel_align: cfg.polarity_vel_align,
             polarity_turn_rate: cfg.polarity_turn_rate,
-            _pad_u3: 0.0,
+            adhesion_strength: cfg.adhesion_strength,
+
+            identity_rate: cfg.identity_rate,
+            identity_deadzone: cfg.identity_deadzone,
+            identity_birth_sigma: cfg.identity_birth_sigma,
+            color_source: cfg.color_source.as_u32(),
         }
     }
 }
