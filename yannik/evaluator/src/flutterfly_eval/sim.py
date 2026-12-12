@@ -186,7 +186,7 @@ class SimServer:
         command = [
             self.binary, "run", "--preset", config_path, "--out-dir", out_dir, "--gpu", gpu,
             "--ticks", ticks, "--eval-interval", eval_interval, "--macro-interval", macro_interval,
-            "--keep-last-checkpoints", keep_checkpoints,
+            "--keep-last-checkpoints", keep_checkpoints, "--tail-checkpoints",
         ]  # fmt: skip
         if genome:
             command += ["--genome", genome]

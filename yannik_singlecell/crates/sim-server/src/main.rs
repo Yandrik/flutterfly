@@ -310,6 +310,11 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         keep_last_checkpoints: usize,
 
+        /// Only capture the final N planned evals, compressing in parallel with simulation.
+        /// Interrupted trials may have fewer or no checkpoints.
+        #[arg(long)]
+        tail_checkpoints: bool,
+
         /// Also save final 1x macro PNG preview.
         #[arg(long, default_value_t = false)]
         save_preview_png: bool,
@@ -829,6 +834,7 @@ async fn main() -> Result<()> {
             out_dir,
             save_checkpoint,
             keep_last_checkpoints,
+            tail_checkpoints,
             save_preview_png,
             genome_bank,
             export_genome_bank,
@@ -845,6 +851,7 @@ async fn main() -> Result<()> {
             out_dir,
             save_checkpoint,
             keep_last_checkpoints,
+            tail_checkpoints,
             save_preview_png,
             genome_bank,
             export_genome_bank,

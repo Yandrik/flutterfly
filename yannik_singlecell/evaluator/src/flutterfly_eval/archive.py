@@ -192,6 +192,7 @@ class Archive:
         self.min_seed_entries = min_seed_entries
         self.entries: list[ArchiveEntry] = []
         self.embeddings = np.zeros((0, 0), dtype=np.float32)
+        self._projected_count = -1
         self.total_evaluated = 0
         self.total_early_stopped = 0
         self.total_admitted = 0
@@ -425,8 +426,12 @@ class Archive:
 
     def save(self) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
-        for entry, (pc1, pc2) in zip(self.entries, pca_2d(self.embeddings), strict=True):
-            entry.pc1, entry.pc2 = float(pc1), float(pc2)
+        # Embeddings are append-only, including retired entries. A rejection or early stop
+        # updates archive statistics but leaves every point in the dashboard unchanged.
+        if len(self.entries) != self._projected_count:
+            for entry, (pc1, pc2) in zip(self.entries, pca_2d(self.embeddings), strict=True):
+                entry.pc1, entry.pc2 = float(pc1), float(pc2)
+            self._projected_count = len(self.entries)
         with _file_lock(self.directory / ".archive.lock"):
             self._merge_captions()
             tmp = self.npz_path.with_name(f".embeddings.{os.getpid()}.tmp.npz")
