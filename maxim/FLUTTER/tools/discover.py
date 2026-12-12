@@ -138,9 +138,14 @@ def candidate(base,index,archive,rng,seen,seed_policy='vary',exploration='wide')
     """
     if index==0:
         c=base.copy();parent=None;label='Baseline'
+    elif exploration=='genome':
+        c=base.copy()
+        parent=None
+        label='Genome only'
+        c['genome_seed']=rng.randrange(2147483648)
     else:
         parent=None
-        if exploration=='wide' and (index<=len(REGIMES) or rng.random()<.65):
+        if exploration in ('wide','both') and (index<=len(REGIMES) or rng.random()<.65):
             label,delta=REGIMES[(index-1)%len(REGIMES)]
             c=base|delta
             if index<=len(REGIMES):
@@ -154,7 +159,8 @@ def candidate(base,index,archive,rng,seen,seed_policy='vary',exploration='wide')
         else:
             if archive and rng.random()<.7:parent=rng.choice(sorted(archive.values(),key=lambda r:r['id']))
             c=mutate(parent['config'] if parent else base,rng);label='Archive variation' if parent else 'Template variation'
-        if seed_policy=='vary':c['seed']=rng.randrange(2147483648)
+        if exploration=='both':c['genome_seed']=rng.randrange(2147483648)
+        elif seed_policy=='vary':c['seed']=rng.randrange(2147483648)
     # Keep explicit genome allocation and inheritance policy fixed across trials.
     c.update(genome_groups=base.get('genome_groups',0),founder_mode=base.get('founder_mode',0),controller_mode=base.get('controller_mode',0))
     if c['controller_mode']!=0:
@@ -169,11 +175,12 @@ def candidate(base,index,archive,rng,seen,seed_policy='vary',exploration='wide')
         if c.get('controller_mode')!=0:ignore.update(('mutation_budget','mutation_rate','mutation_step','trait_mutation'))
         if not c.get('polar_signals'):ignore.update(('alignment_strength','polar_turn','polar_decay'))
         if not c.get('donation'):ignore.update(('reserve_diff','reserve_decay'))
-        return tuple(sorted((k,v) for k,v in c.items() if k not in ignore))
+        return tuple(sorted((k,tuple(v) if isinstance(v,list) else v) for k,v in c.items() if k not in ignore))
     # Guard against identical proposals, including fixed-seed searches.
     for _ in range(32):
         if key(c) not in seen:break
-        c=mutate(c,rng)
+        if exploration=='genome':c['genome_seed']=rng.randrange(2147483648)
+        else:c=mutate(c,rng)
     else:raise RuntimeError('Unable to generate a unique configuration')
     seen.add(key(c));return c,parent,label
 
@@ -330,14 +337,14 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--checkpoints',action='store_true',help='Keep exact world A per trial (large)')
     p.add_argument('--resume-search',type=Path,help='Extend a compatible completed search')
-    p.add_argument('--engine',type=Path,default=ROOT/'target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe');p.add_argument('--adapters',default='auto');p.add_argument('--trials',type=int,default=12);p.add_argument('--ticks',type=int,default=8000);p.add_argument('--every',type=int,default=250);p.add_argument('--seed',type=int,default=42);p.add_argument('--search-seed',type=int,default=701);p.add_argument('--seed-policy',choices=('vary','fixed'),default='vary');p.add_argument('--exploration',choices=('wide','focused'),default='wide');p.add_argument('--timeout',type=int,default=1800);p.add_argument('--base',type=Path);p.add_argument('--output',type=Path);p.add_argument('--grid',type=int);p.add_argument('--initial',type=int);p.add_argument('--capacity',type=int);a=p.parse_args()
+    p.add_argument('--engine',type=Path,default=ROOT/'target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe');p.add_argument('--adapters',default='auto');p.add_argument('--trials',type=int,default=12);p.add_argument('--ticks',type=int,default=8000);p.add_argument('--every',type=int,default=250);p.add_argument('--seed',type=int,default=42);p.add_argument('--search-seed',type=int,default=701);p.add_argument('--seed-policy',choices=('vary','fixed'),default='vary');p.add_argument('--exploration',choices=('wide','focused','genome','both'),default='wide');p.add_argument('--timeout',type=int,default=1800);p.add_argument('--base',type=Path);p.add_argument('--output',type=Path);p.add_argument('--grid',type=int);p.add_argument('--initial',type=int);p.add_argument('--capacity',type=int);a=p.parse_args()
     if not 1<=a.trials<=10000 or a.timeout<1 or a.every<1 or a.ticks//a.every<4:p.error('Require 1..10000 trials, positive timeout and at least four analysis intervals.')
     engine=str(a.engine.resolve(strict=True));listing=subprocess.run([engine,'--list-adapters'],cwd=ROOT,capture_output=True,text=True,check=True);found=launch.parse_adapters(listing.stdout+'\n'+listing.stderr)
     ids=[launch.choose_adapters(found)[0]] if a.adapters=='auto' else list(dict.fromkeys(int(v) for v in a.adapters.split(',')))
     for i in ids:launch.choose_adapters(found,f'{i},{i},{i}')
     base=launch.REFERENCE_TEMPLATE.copy()
     if a.base:
-        obj=json.loads(a.base.read_text(encoding='utf-8'));base.update({k:v for k,v in obj.items() if k in launch.DEFAULT})
+        obj=json.loads(a.base.read_text(encoding='utf-8'));base.update({k:v for k,v in obj.items() if k in launch.DEFAULT or k in ('genome_seed','spatial_seed','cohort_percent')})
     base.update({k:getattr(a,k) for k in ('grid','initial','capacity') if getattr(a,k) is not None});base.update(ticks=a.ticks,every=a.every,seed=a.seed,perturb='none',intervention_tick=0,target_mode=0,slot=0,affinity=0,chemotaxis=0,adapters=f'{ids[0]},{ids[0]},{ids[0]}');launch.validate(base,found)
     folder=(a.resume_search or a.output or ROOT/'discovery'/datetime.now().strftime('%Y%m%d-%H%M%S-%f')).resolve();rng=random.Random(a.search_seed);archive={};rows=[];seen=set();cancel=threading.Event()
     import hashlib

@@ -7,7 +7,7 @@ param(
     [ValidateRange(1,1000)][int]$Trials = 24,
     [ValidateRange(0,2147483647)][int]$SearchSeed = 701,
     [ValidateSet('vary','fixed')][string]$SeedPolicy = 'vary',
-    [ValidateSet('wide','focused')][string]$Exploration = 'wide',
+    [ValidateSet('wide','focused','genome','both')][string]$Exploration = 'wide',
     [ValidateRange(1,20)][int]$Repeat = 2,
     [ValidateSet('8','16','32','64')][int]$HiddenSize = 16,
     [string]$Adapters = '',
@@ -150,6 +150,11 @@ try {
     Run-Checked $pythonExe @('tests/run_reference.py')
     Run-Checked $cargoExe ($toolchain + @('test','--release','--target','x86_64-pc-windows-msvc','--target-dir','target'))
     Run-Checked $cargoExe ($toolchain + @('build','--release','--bin','flutter-wgpu','--target','x86_64-pc-windows-msvc','--target-dir','target'))
+    if (Test-Path -LiteralPath '..\..\yannik\crates\sim-core\Cargo.toml') {
+        Say 'Building pinned developmental Reference'
+        Run-Checked $pythonExe @('tools/prepare_reference.py')
+        Run-Checked $cargoExe ($toolchain + @('build','--locked','--manifest-path','reference/Cargo.toml','--target-dir','target/peer','--config','profile.dev.debug=0'))
+    }
     if ($SetupOnly) { Say 'Setup and source tests complete'; exit 0 }
     $engine = Join-Path $Root 'target\x86_64-pc-windows-msvc\release\flutter-wgpu.exe'
     if (-not (Test-Path -LiteralPath $engine)) { throw "Release executable missing: $engine" }

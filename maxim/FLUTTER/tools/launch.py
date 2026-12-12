@@ -72,9 +72,10 @@ def stop_process(proc):
 from config import SCHEMA, DEFAULT, TEMPLATE, REFERENCE_TEMPLATE, PRESETS, MORPHOLOGY, SPARSE_MORPHOLOGY, LEGACY_MORPHOLOGY, PEER_BASELINE, POLAR_BASELINE, STRUCTURAL_BASELINE
 
 from environments import catalog
+import developmental
 
 def validate(raw, found):
-    if not isinstance(raw,dict) or set(raw)-set(DEFAULT): raise ValueError('Unknown configuration field')
+    if not isinstance(raw,dict) or set(raw)-set(DEFAULT)-{'cohort_percent','genome_seed','spatial_seed'}: raise ValueError('Unknown configuration field')
     c=DEFAULT|raw
     for k,(typ,lo,hi,_,_) in SCHEMA.items():
         v=c[k]
@@ -82,6 +83,22 @@ def validate(raw, found):
             raise ValueError(f'{k}: expected {typ.__name__} between {lo} and {hi}')
         c[k]=typ(v)
     if type(c['record_snapshots']) is not bool:raise ValueError('record_snapshots must be boolean')
+    for key in ('genome_seed','spatial_seed'):
+        if key in c and (type(c[key]) is not int or not 0<=c[key]<=2147483647):raise ValueError('Invalid '+key)
+    k=c['genome_groups']
+    bank=k and c['controller_mode']==1
+    if k>c['initial']:raise ValueError('Each genome needs at least one founder')
+    if bank and c['immigration_period']:raise ValueError('Turn off immigration for a frozen bank')
+    if 'cohort_percent' in c:
+        values=c['cohort_percent']
+        if not bank or not isinstance(values,list) or len(values)!=k or any(type(x) is not int or not 1<=x<=100 for x in values) or sum(values)!=100:
+            raise ValueError('Custom cohorts require frozen inheritance and one positive integer percentage per cohort totaling 100')
+        sizes=[x*c['initial']//100 for x in values]
+        for i in sorted(range(k),key=lambda i:-(values[i]*c['initial']%100))[:c['initial']-sum(sizes)]:sizes[i]+=1
+        if not min(sizes):raise ValueError('A custom cohort would have no founders')
+    if c['target_mode']>=2:
+        if not bank or c['perturb']!='weight' or (c['target_mode']==2 and c['slot']>=k):
+            raise ValueError('Bank targets require a frozen group and a weight change. Cohort index starts at zero.')
     if c['genome_groups'] and c['founder_mode']:raise ValueError('Choose grouped genomes or legacy clonal initialization, not both')
     if c['medium_flow'] and not (c['native_fields'] and c['sensor_frame']==3 and c['cic']):
         raise ValueError('Medium field memory requires native fields, gradient motor and CIC')
@@ -100,6 +117,9 @@ def validate(raw, found):
 def engine_args(engine,c,ids,out):
     args=[engine,'--adapters',','.join(map(str,ids)),'--out',str(out),'--verify-weights','--perturb',c['perturb']]
     for k in SCHEMA: args.extend(['--'+k.replace('_','-'),str(c[k])])
+    for key in ('genome_seed','spatial_seed','cohort_percent'):
+        if key in c:
+            args.extend(['--'+key.replace('_','-'),','.join(map(str,c[key])) if key=='cohort_percent' else str(c[key])])
     return args
 
 class FrameStream:
@@ -266,7 +286,7 @@ class Manager:
     def start_universe(self,raw):
         if not isinstance(raw,dict):raise ValueError('Expected search configuration')
         trials=raw.get('trials',12);ticks=raw.get('ticks',20000);search_seed=raw.get('search_seed',701);seed_policy=raw.get('seed_policy','vary');exploration=raw.get('exploration','wide')
-        if type(search_seed) is not int or not 0<=search_seed<=2147483647 or seed_policy not in ('vary','fixed') or exploration not in ('wide','focused'):raise ValueError('Invalid search seed or exploration mode')
+        if type(search_seed) is not int or not 0<=search_seed<=2147483647 or seed_policy not in ('vary','fixed') or exploration not in ('wide','focused','genome','both'):raise ValueError('Invalid search seed or exploration mode')
         if type(trials) is not int or not 1<=trials<=1000 or type(ticks) is not int or not 1000<=ticks<=1000000:raise ValueError('Search requires 1–1000 trials and 1,000–1,000,000 ticks per trial')
         checkpoints=raw.get('checkpoints',False);resume_run=raw.get('resume_run')
         if type(checkpoints) is not bool:raise ValueError('checkpoints must be boolean')
@@ -320,7 +340,7 @@ class Manager:
             discover.write_archive(folder,rows,archive)
             champs=discover.representative_rows(archive)
             def compact(row):
-                item={k:row[k] for k in ('id','config','score','population','generation','background_coverage','dense_fraction','void_fraction_4','neighbor_retention_all','max_rim_track_span','search_regime','valid','status','error','archive_decision','nearest_distance') if k in row}
+                item={k:row[k] for k in ('id','config','score','population','generation','background_coverage','dense_fraction','void_fraction_4','neighbor_retention_all','max_rim_track_span','search_regime','state_hash','genome_hash','valid','status','error','archive_decision','nearest_distance') if k in row}
                 if row.get('checkpoint') and checkpoints:item['checkpoint_id']=f'universe/{folder.name}/trial-{row["id"]:04d}/world.flcp'
                 return item
             update(completed=len(rows),candidates=[compact(row) for row in champs],recent=[compact(row) for row in reversed(rows[-24:])],message=f'{len(rows)} / {trials} attempts · {len(archive)} niches · {sum(r["status"]=="failed" for r in rows)} failed')
@@ -374,9 +394,15 @@ class Manager:
         resume_id=raw.get('resume_checkpoint')
         if type(save_checkpoint) is not bool:raise ValueError('save_checkpoint must be boolean')
         config={k:v for k,v in raw.items() if k not in ('save_checkpoint','resume_checkpoint')}
-        c,ids=validate(config,self.found)
+        if config.get('model')=='developmental':
+            developmental.validate(config|dict(save_checkpoint=save_checkpoint))
+            c,ids=config,[0]
+        else:
+            c,ids=validate(config,self.found)
         resume_path=None;resume_tick=None
-        if resume_id is not None:
+        if resume_id is not None and c.get('model')=='developmental':
+            resume_path,resume_tick=developmental.resolve(self.root,resume_id,c)
+        elif resume_id is not None:
             resume_path,resume_tick=self.checkpoint_path(resume_id)
             if c['ticks'] and c['ticks']<resume_tick:raise ValueError('Run end tick is before the selected checkpoint')
             if c['perturb']!='none' and c['intervention_tick']<resume_tick:
@@ -398,7 +424,12 @@ class Manager:
     def execute(self,args,log,cancel,on_frame=None,stream=None):
         with self.lock:self.log=log
         with log.open('wb') as output:
-            proc=subprocess.Popen(args,cwd=ROOT,stdout=output,stderr=subprocess.STDOUT,env=(os.environ|{"FLUTTER_STREAM_TOKEN":stream.token}) if stream else None)
+            env=os.environ.copy()
+            for key in ('FLUTTER_ABLATION_CONFIG','FLUTTER_ABLATION_SHADERS','FLUTTER_REFERENCE_PORT'):env.pop(key,None)
+            if stream:
+                env["FLUTTER_STREAM_TOKEN"]=stream.token
+                if args[0]==str(developmental.EXE):env["FLUTTER_REFERENCE_PORT"]=str(stream.port)
+            proc=subprocess.Popen(args,cwd=ROOT,stdout=output,stderr=subprocess.STDOUT,env=env)
             try:
                 announced=False
                 while proc.poll() is None:
@@ -415,6 +446,9 @@ class Manager:
             finally:stop_process(proc)
     def worker(self,c,ids,folder,out,cancel,resume_path=None,resume_tick=None,save_checkpoint=False):
         try:
+            if c.get('model')=='developmental':
+                args=developmental.command(c|dict(save_checkpoint=save_checkpoint),out,resume_path)
+                return self.run_stream(args,folder,out,cancel)
             key=tuple(ids)
             # Validate actual ecological configuration as well as the adapter selection.
             key=key+tuple(c[k] for k in list(SCHEMA)[8:] if k not in ('intervention_tick','weight_index','target_mode'))
@@ -430,18 +464,26 @@ class Manager:
                 self.update(phase='validating',message=f'Running {SMOKE_TICKS}-tick no-op GPU validation')
                 smoke=folder/'smoke';smoke.mkdir()
                 sc=c|dict(grid=24,initial=64,capacity=128,slot=0,ticks=SMOKE_TICKS,every=24,perturb='none',intervention_tick=0,target_mode=0)
+                sc.pop('cohort_percent',None)
                 code=self.execute(engine_args(self.engine,sc,ids,smoke),folder/'smoke.log',cancel)
                 if cancel.is_set():self.update(phase='stopped',message='Stopped');return
                 if code!=0 or not smoke_ok(read_frame(smoke),SMOKE_TICKS):raise RuntimeError('No-op GPU validation failed; experiment not started. See log below.')
                 self.validated.add(key)
             self.update(phase='starting',message='Initializing neural cells')
-            stream=FrameStream()
-            with self.lock:self.stream=stream
-            args=engine_args(self.engine,c,ids,out)+['--stream-port',str(stream.port)]
+            args=engine_args(self.engine,c,ids,out)
+            if c['controller_mode']==1 and c['genome_groups']:
+                args+=['--bank-output',str(out/'bank.json')]
             if resume_path is not None:args+=['--resume',str(resume_path)]
             if save_checkpoint:args+=['--checkpoint',str(folder/'world.flcp')]
             if c['record_snapshots']:args+=['--record-snapshots']
             else:args+=['--analysis-min-ms','750']
+            self.run_stream(args,folder,out,cancel)
+        except Exception as e:self.update(phase='failed',message=str(e))
+    def run_stream(self,args,folder,out,cancel):
+        try:
+            stream=FrameStream()
+            with self.lock:self.stream=stream
+            if args[0]!=str(developmental.EXE):args+=['--stream-port',str(stream.port)]
             try:code=self.execute(args,folder/'simulation.log',cancel,out,stream)
             finally:stream.close()
             if cancel.is_set():self.update(phase='stopped',message='Stopped; last sample available for export')
@@ -471,9 +513,10 @@ class Handler(BaseHTTPRequestHandler):
             name,kind=assets[u.path];return self.reply((ROOT/'web'/name).read_bytes(),kind=kind)
         if u.path in ('/reference/peer-128.json','/reference/peer-512.json','/reference/peer-128-fixed-ambient.json'):
             return self.reply((ROOT/'web'/u.path.lstrip('/')).read_bytes(),kind='application/json; charset=utf-8')
-        if u.path=='/api/meta':return self.reply({'version':'0.20.0','environments':catalog(),'schema':{k:[v[0].__name__,*v[1:]] for k,v in SCHEMA.items()},'presets':[{'name':n,'description':d,'config':DEFAULT|p} for n,d,p in PRESETS],'initial':m.initial,'defaults':DEFAULT,'adapters':{i:v[2] for i,v in m.found.items()},'token':m.token,'architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4}})
+        if u.path=='/api/meta':return self.reply({'version':'0.21.0','reference_ready':developmental.EXE.is_file(),'environments':catalog(),'schema':{k:[v[0].__name__,*v[1:]] for k,v in SCHEMA.items()},'presets':[{'name':n,'description':d,'config':DEFAULT|p} for n,d,p in PRESETS],'initial':m.initial,'defaults':DEFAULT,'adapters':{i:v[2] for i,v in m.found.items()},'token':m.token,'architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4}})
         if u.path=='/api/universe':return self.reply(m.universe_status())
         if u.path=='/api/universe/searches':return self.reply(m.universe_searches())
+        if u.path=='/api/native-saves':return self.reply(sorted(developmental.saved_runs(m.root),key=lambda v:v['run'],reverse=True))
         if u.path=='/api/checkpoints':return self.reply(m.checkpoints())
         if u.path=='/api/universe/preview':
             q=parse_qs(u.query)
@@ -491,7 +534,7 @@ class Handler(BaseHTTPRequestHandler):
             if not out or parse_qs(u.query).get('run')!=[run]:return self.reply({'error':'No current run'},404)
             buf=io.BytesIO()
             with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as z:
-                for f in (out.parent/'config.json',out.parent/'recovery.json',out.parent/'simulation.log',out.parent/'smoke.log',out.parent/'restore-check.log',out/'latest.json',out/'performance.json'):
+                for f in (out.parent/'config.json',out.parent/'recovery.json',out.parent/'simulation.log',out.parent/'smoke.log',out.parent/'restore-check.log',out/'latest.json',out/'performance.json',out/'identity.json',out/'genome.json',out/'bank.json',out/'metrics.jsonl',out/'spatial.json'):
                     try:z.writestr(str(f.relative_to(out.parent)),f.read_bytes())
                     except OSError:pass
                 if stream and not (out/'latest.json').exists():
@@ -531,7 +574,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({'error':'Unauthorized local request'},403)
         try:
             n=int(self.headers.get('Content-Length','0'))
-            if not 0<=n<=16384 or self.headers.get('Content-Type','').split(';')[0]!='application/json':raise ValueError('Expected JSON ≤16 KiB')
+            if not 0<=n<=(131072 if self.path=='/api/start' else 16384) or self.headers.get('Content-Type','').split(';')[0]!='application/json':raise ValueError('Expected bounded JSON')
             raw=json.loads(self.rfile.read(n))
             if self.path=='/api/universe/start':return self.reply(m.start_universe(raw))
             if self.path=='/api/universe/stop':return self.reply(m.stop_universe())

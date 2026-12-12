@@ -60,7 +60,7 @@ class ManagerTest(unittest.TestCase):
             time.sleep(.05)
         self.fail(f'timed out waiting for {phase}: {self.m.status()}')
     def test_presets_and_validation(self):
-        m=self.req('/api/meta');self.assertEqual(len(m['presets']),len(launch.PRESETS));self.assertEqual(m['version'],'0.16.0')
+        m=self.req('/api/meta');self.assertEqual(len(m['presets']),len(launch.PRESETS));self.assertEqual(m['version'],'0.21.0')
         for asset in ('/app.js','/optics.js','/morphology.js','/style.css'):
             with urlopen(self.url+asset) as res:self.assertEqual(res.status,200);self.assertGreater(len(res.read()),100)
         for p in m['presets']:launch.validate(p['config'],FOUND)
@@ -78,7 +78,7 @@ class ManagerTest(unittest.TestCase):
         a=self.req('/api/start',dict(grid=16,initial=8,capacity=32,ticks=0,every=50,intervention_tick=2000,hidden_size=16,weight_index=8576));self.until('running')
         self.req('/api/pause',{});self.until('paused');self.req('/api/stop',{});self.until('stopped')
         self.assertTrue((Path(self.tmp.name)/a['run']/'out'/'stop.request').exists())
-        def fake(engine,folder,index,adapter,config,parent,timeout,cancel):
+        def fake(engine,folder,index,adapter,config,parent,timeout,cancel,checkpoint=False):
             trial=folder/f'trial-{index:04d}';trial.mkdir();(trial/'preview.png').write_bytes(b'PNG fixture')
             return dict(id=index,adapter=adapter,parent=parent,path=trial.name,config=config,valid=True,status='complete',score=.5+index*.1,descriptor=[index%8,1],population=30,generation=4,ticks_per_second=100,background_coverage=.4,dense_fraction=.3)
         with patch.object(discover,'run_trial',fake):

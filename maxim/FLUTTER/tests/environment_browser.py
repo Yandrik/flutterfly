@@ -20,11 +20,11 @@ def main():
                 # Run the shipped scripts against a fixture; no HTTP or GPU dependency.
                 meta={'version':'0.20.0','schema':{k:[v[0].__name__,*v[1:]] for k,v in launch.SCHEMA.items()},'presets':[{'name':n,'description':d,'config':launch.DEFAULT|v} for n,d,v in launch.PRESETS],'initial':m.initial,'defaults':launch.DEFAULT,'adapters':{0:'Mock GPU'},'token':'test','architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4},'environments':launch.catalog()}
                 fixture={'/api/meta':meta,'/api/checkpoints':[],'/api/universe/searches':[],'/api/status':m.status(),'/api/universe':m.universe_status()}
-                html=(ROOT/'web/index.html').read_text()
-                html=html.replace('<link rel="stylesheet" href="/style.css">','<style>'+(ROOT/'web/style.css').read_text()+'</style>')
+                html=(ROOT/'web/index.html').read_text(encoding='utf8')
+                html=html.replace('<link rel="stylesheet" href="/style.css">','<style>'+(ROOT/'web/style.css').read_text(encoding='utf8')+'</style>')
                 html=html.replace('<script src="/morphology.js" defer>', '<script>window.fetch=async(path)=>new Response(JSON.stringify(('+json.dumps(fixture)+')[path]||{}),{status:200,headers:{"Content-Type":"application/json"}});</script><script src="/morphology.js" defer>')
                 for name in ('morphology.js','optics.js','environments.js','app.js'):
-                    html=html.replace(f'<script src="/{name}" defer></script>','<script>'+(ROOT/'web'/name).read_text()+'</script>')
+                    html=html.replace(f'<script src="/{name}" defer></script>','<script>'+(ROOT/'web'/name).read_text(encoding='utf8')+'</script>')
                 page.set_content(html)
                 page.wait_for_function("document.querySelector('#c_seed') && !document.querySelector('#start').disabled")
                 assert page.locator('#environmentPreset').input_value()=='Reference ecology',page.locator('#error').inner_text()

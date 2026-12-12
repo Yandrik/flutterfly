@@ -5,6 +5,17 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
 import launch,discover
 
 class Checks(unittest.TestCase):
+    def test_genome_only_fixed_environment(self):
+        base=launch.REFERENCE_TEMPLATE|dict(genome_groups=2,controller_mode=1,cohort_percent=[25,75])
+        seen=set()
+        rng=random.Random(701)
+        worlds=[discover.candidate(base,i,{},rng,seen,'vary','genome')[0] for i in range(12)]
+        self.assertEqual(len({c.get('genome_seed',c['seed']) for c in worlds}),12)
+        for c in worlds:
+            self.assertEqual({k:v for k,v in c.items() if k!='genome_seed'},base)
+            launch.validate(c,{0:('DiscreteGpu','Vulkan','Mock')})
+        for patch in [dict(initial=1),dict(immigration_period=1),dict(cohort_percent=[0,100]),dict(cohort_percent=[40,55]),dict(cohort_percent=[1,99],initial=2)]:
+            with self.assertRaises(ValueError):launch.validate(base|patch,{0:('DiscreteGpu','Vulkan','Mock')})
     def test_transport_conservation(self):
         rng=random.Random(123)
         for _ in range(1000):

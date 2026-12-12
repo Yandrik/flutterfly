@@ -30,7 +30,7 @@ SCHEMA = {
     'reserve_decay': (int,2,1024,128,'Reserve decay divisor'),
     'intervention_tick': (int,0,2147483647,0,'Intervention tick'),
     'weight_index': (int,0,8593,0,'Neural parameter index'),
-    'target_mode': (int,0,1,0,'Target selection'),
+    'target_mode': (int,0,3,0,'Target selection'),
     'morphogen_scale': (int,0,3,0,'Multiscale signal transport'),
     'sensor_frame': (int,0,3,0,'Sensor / motor mode'),
     'brain_period': (int,1,8,1,'Neural evaluation interval'),

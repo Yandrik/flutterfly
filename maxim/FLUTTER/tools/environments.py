@@ -35,8 +35,8 @@ CATEGORIES = [
         profile('Inherited memory','Experimental daughter recurrent memory with small noise; prior short studies did not show consistent gains.',daughter_noise=8),
     ]),
     dict(id='genomes', name='Genome configuration', keys=['genome_groups','founder_mode'], independent=True, profiles=[
-        profile('Single genome','All founding cells share one complete genome and cohort color. Individual state remains independent.',genome_groups=1),
-        *[profile(f'{n} genomes · 1/{n} each',f'Balanced founding cohorts sharing {n} independently seeded genomes. Founder color identifies cohort.',genome_groups=n) for n in (2,4,8,16,32,64)],
+        profile('Single genome','All founders use one genome. Frozen inheritance stores one GPU record. Each cell has private memory.',genome_groups=1),
+        *[profile(f'{n} genomes · 1/{n} each',f'Balanced founding cohorts sharing {n} independently seeded genomes. Frozen mode keeps separate founder identities.',genome_groups=n) for n in (2,4,8,16,32,64)],
         profile('Legacy clonal founders','Historical single initial genome with separate founder labels.',founder_mode=1),
     ]),
     dict(id='fields', name='Fields & movement', keys=['medium_flow','signal_decay','signal_diff','native_fields','morphogen_scale','sensor_frame','brain_period','memory_percent','signal_cost','cic','smooth_transport','directional_signals','polar_signals','alignment_strength','polar_turn','polar_decay','niche_strength','pressure','affinity','chemotaxis','reach'], profiles=[

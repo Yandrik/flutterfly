@@ -4,24 +4,24 @@ import sys, os, json
 from playwright.sync_api import sync_playwright
 from browser_fixture import html_fixture
 root=Path(__file__).resolve().parents[1];sys.path.insert(0,str(root/'tools'));import launch
-meta={'schema':{k:[v[0].__name__,*v[1:]] for k,v in launch.SCHEMA.items()},'presets':[{'name':n,'description':d,'config':launch.DEFAULT|p} for n,d,p in launch.PRESETS],'initial':launch.TEMPLATE,'defaults':launch.DEFAULT,'adapters':{'0':'Mock GPU'},'token':'mock'}
+meta={'environments':launch.catalog(),'schema':{k:[v[0].__name__,*v[1:]] for k,v in launch.SCHEMA.items()},'presets':[{'name':n,'description':d,'config':launch.DEFAULT|p} for n,d,p in launch.PRESETS],'initial':launch.TEMPLATE|dict(ticks=0),'defaults':launch.DEFAULT,'adapters':{'0':'Mock GPU'},'token':'mock'}
 with sync_playwright() as p:
     b=p.chromium.launch(executable_path=os.environ.get('FLUTTER_CHROMIUM') or None,headless=True,args=['--no-sandbox','--disable-dev-shm-usage']);page=b.new_page(viewport={'width':1440,'height':1000});page.set_default_timeout(5000);errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
-    stub='<script>window.requestAnimationFrame=()=>0;window.fetch=async path=>({ok:true,json:async()=>path==="/api/meta"?'+json.dumps(meta)+':{phase:"idle",message:"Ready",run:null,has_frame:false}});</script>'
+    stub='<script>window.fetch=async path=>({ok:true,json:async()=>path==="/api/meta"?'+json.dumps(meta)+':{phase:"idle",message:"Ready",run:null,has_frame:false}});</script>'
     page.set_content(html_fixture(root).replace('<script>',stub+'<script>',1),wait_until='domcontentloaded',timeout=8000)
     page.wait_for_function("document.querySelector('#c_native_fields')?.value==='1'")
     assert page.locator('#preset optgroup').evaluate('(e)=>e.disabled&&e.hidden')
     assert page.locator('#c_ticks').input_value()=='0' and page.locator('#c_ticks').is_disabled()
-    page.locator('#worldSetup summary').click();page.select_option('#gridPreset','96');assert page.locator('#c_grid').input_value()=='96' and page.locator('#c_initial').input_value()=='3456' and page.locator('#c_capacity').input_value()=='6912'
-    page.check('#limitDuration');assert page.locator('#c_ticks').input_value()=='20000';page.uncheck('#limitDuration');assert page.locator('#c_ticks').input_value()=='0'
-    page.select_option('#preset','1');assert page.locator('#c_native_fields').input_value()=='1';assert page.locator('#c_sensor_frame').input_value()=='2';assert page.locator('#c_resource_decay').input_value()=='0'
-    page.select_option('#preset','0');assert page.locator('#c_native_fields').input_value()=='1';assert page.locator('#c_smooth_transport').is_disabled()
+    page.locator('#worldSetup > summary').click();page.select_option('#gridPreset','96');assert page.locator('#c_grid').input_value()=='96' and page.locator('#c_initial').input_value()=='3456' and page.locator('#c_capacity').input_value()=='6912'
+    page.locator('#limitDuration').evaluate('e=>e.closest("details").open=true');page.check('#limitDuration');assert page.locator('#c_ticks').input_value()=='20000';page.uncheck('#limitDuration');assert page.locator('#c_ticks').input_value()=='0'
+    page.select_option('#preset',str(next(i for i,p in enumerate(launch.PRESETS) if p[0].startswith('Structural fields'))));assert page.locator('#c_native_fields').input_value()=='1';assert page.locator('#c_sensor_frame').input_value()=='2';assert page.locator('#c_resource_decay').input_value()=='0'
+    page.select_option('#preset',str(next(i for i,p in enumerate(launch.PRESETS) if p[0]=='Morphology lab')));assert page.locator('#c_native_fields').input_value()=='1';assert page.locator('#c_smooth_transport').is_disabled()
     page.check('#archivePresets');assert not page.locator('#preset optgroup').evaluate('(e)=>e.disabled');page.uncheck('#archivePresets')
     page.locator('#appearance summary').click();assert page.locator('#bioGlow').is_visible()
     page.check('#worldBoundary');page.check('#followCell');page.click('#reset');assert not page.locator('#followCell').is_checked()
     page.locator('#worldSetup').evaluate('(e)=>e.open=true');page.select_option('#gridPreset','128');assert page.locator('#c_grid').input_value()=='128' and page.locator('#c_initial').input_value()=='6144' and page.locator('#c_capacity').input_value()=='12288';assert page.locator('#c_immigration_period').input_value()=='12'
     page.select_option('#gridPreset','192');assert page.locator('#c_capacity').input_value()=='27648'
-    page.select_option('#gridPreset','256');assert page.locator('#c_capacity').input_value()=='32768';assert 'limited to' in page.locator('#error').text_content()
+    page.select_option('#gridPreset','256');assert page.locator('#c_capacity').input_value()=='49152';assert 'limited to' not in page.locator('#error').text_content()
     page.select_option('#capacityPreset','0.25');assert page.locator('#c_capacity').input_value()=='16384'
     page.select_option('#initialPreset','0.25');assert page.locator('#c_initial').input_value()=='4096'
     page.select_option('#seedPreset','101');assert page.locator('#c_seed').input_value()=='101';page.click('#random');assert 0<=int(page.locator('#c_seed').input_value())<=2147483647
