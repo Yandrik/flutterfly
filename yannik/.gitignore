@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+*.flf
+*.flgb
+*.mp4
+*.png
+*.jpg
+*.jpeg
+/runs
+/checkpoints
+/dashboard/node_modules
+/dashboard/dist
+.DS_Store
