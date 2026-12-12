@@ -103,6 +103,32 @@ pub fn resolve_preset(name_or_path: &str, seed_override: Option<u64>) -> anyhow:
     Ok(cfg)
 }
 
+/// Command-line overrides for the size of the per-cell network.
+#[derive(clap::Args, Clone, Debug, Default)]
+pub struct NetworkArgs {
+    /// Hidden neurons per cell, a multiple of 8 (default: from the preset, normally 8).
+    #[arg(long)]
+    pub rnn_hidden: Option<u32>,
+
+    /// Hidden neurons each neuron listens to, a multiple of 4; 0 = automatic.
+    #[arg(long)]
+    pub rnn_fan_in: Option<u32>,
+}
+
+impl NetworkArgs {
+    pub fn apply(&self, mut cfg: SimConfig) -> anyhow::Result<SimConfig> {
+        if let Some(hidden) = self.rnn_hidden {
+            cfg.rnn_hidden = hidden;
+            cfg.rnn_fan_in = 0; // the preset's fan-in belongs to the preset's size
+        }
+        if let Some(fan_in) = self.rnn_fan_in {
+            cfg.rnn_fan_in = fan_in;
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
 /// Fast scan of `.flf` checkpoints in `dir` (reads only uncompressed headers).
 pub fn list_checkpoints(dir: &Path) -> Vec<CheckpointListEntry> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -194,6 +220,7 @@ pub enum ServerMessage {
         preset_name: String,
         seed: u64,
         grid_size: u32,
+        rnn_hidden: u32,
         tick: u32,
         pop: u32,
         target_pop: u32,
@@ -228,7 +255,7 @@ pub enum ServerMessage {
         age: f32,
         affinity: [f32; 3],
         target_density: f32,
-        hidden: [f32; 8],
+        hidden: Vec<f32>,
     },
 }
 
@@ -245,7 +272,7 @@ impl ServerMessage {
             age: info.cell.age,
             affinity: info.affinity,
             target_density: info.target_density,
-            hidden: info.hidden,
+            hidden: info.hidden.clone(),
         }
     }
 }
@@ -300,6 +327,8 @@ pub enum ClientMessage {
         checkpoint_id: Option<String>,
         config: Option<SimConfig>,
         genome_bank_id: Option<String>,
+        /// Neurons per cell of a `preset` world; defaults to the size the server was started with.
+        rnn_hidden: Option<u32>,
     },
     BreedSpecimen {
         checkpoint_id: String,

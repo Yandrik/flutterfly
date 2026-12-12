@@ -15,7 +15,7 @@ use sim_core::{
 };
 use tracing::{info, warn};
 
-use crate::protocol::resolve_preset;
+use crate::protocol::{NetworkArgs, resolve_preset};
 
 /// Single keyframe in a choreographed hero video `storyboard.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -536,6 +536,7 @@ pub fn breed_hero_cli(args: BreedHeroArgs) -> Result<usize> {
 
 pub struct HeadlessRunArgs {
     pub preset: String,
+    pub network: NetworkArgs,
     pub seed: Option<u64>,
     pub gpu: usize,
     pub ticks: u32,
@@ -555,7 +556,7 @@ pub struct HeadlessRunArgs {
 /// + periodic macro PNGs + rolling checkpoints + optional genome bank I/O (for Milestone 3).
 pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
     std::fs::create_dir_all(&args.out_dir)?;
-    let cfg = resolve_preset(&args.preset, args.seed)?;
+    let cfg = args.network.apply(resolve_preset(&args.preset, args.seed)?)?;
     let gpu = GpuContext::new_headless(args.gpu)?;
     let mut engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), cfg.clone())?;
 

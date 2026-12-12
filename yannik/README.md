@@ -76,6 +76,29 @@ Built-in presets:
 | `dense_2m` | `1024 × 1024` | `2,000,000` | Dense hero world (`cell_diameter_texels = 0.72`) |
 | `dense_3m` | `1024 × 1024` | `3,000,000` | Dense mega-world (`cell_diameter_texels = 0.58`) |
 
+#### Neurons per cell
+
+Every cell runs its own recurrent network with 8 hidden neurons by default. The dashboard has a slider for it under **World**, applied on the next launch. `serve` and `run` take `--rnn-hidden N` (a multiple of 8, up to 64); JSON presets and sweeps (`--set rnn_hidden=32`) use the same name:
+
+```sh
+./start_flutterfly.sh --rnn-hidden 32
+cargo run --release -p sim-core --example bench -- --rnn 8,16,32,64,64/32   # compare sizes
+```
+
+`--rnn-fan-in K` limits how many neurons each neuron listens to (a multiple of 4). The default, `0`, connects everything up to 64 neurons. Changing either restarts the world. Checkpoints remember their network; genome banks and specimens only fit worlds with the same one.
+
+Measured with the `search` preset (250k target population) on an RTX 4090:
+
+| Neurons | Bytes per cell | Steps/s |
+|---:|---:|---:|
+| 8 | 416 | ~1,380 |
+| 16 | 944 | ~1,120 |
+| 32 | 2,384 | ~620 |
+| 64, fan-in 32 | 4,752 | ~340 |
+| 64 | 6,800 | ~260 |
+
+Genomes are stored in two buffers of at most 2 GiB each, which limits the 1M preset to 40 neurons.
+
 ### 2. Native Desktop Viewer (`sim-viewer`)
 
 Interactive `winit` + `egui` desktop viewer with live physics sliders, click-to-inspect, and WGSL shader hot-reload:

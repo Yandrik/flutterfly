@@ -342,6 +342,10 @@ def test_search_space_custom_range_and_explicit_caps():
         ({"overrides": {"unknown_knob": 1}}, "unknown SimConfig field"),
         ({"overrides": {"seed": 123}}, "cannot be overridden"),
         ({"overrides": {"num_oases": 9}}, "num_oases"),
+        ({"overrides": {"rnn_hidden": 12}}, "rnn_hidden"),
+        ({"overrides": {"rnn_hidden": 72}}, "rnn_hidden"),
+        ({"overrides": {"rnn_fan_in": 6}}, "rnn_fan_in"),
+        ({"overrides": {"rnn_hidden": 16, "rnn_fan_in": 32}}, "cannot exceed"),
         ({"overrides": {"cell_diameter_texels": 0.0}}, "positive"),
         ({"overrides": {"init_mode": "chaos"}}, "init_mode"),
         ({"overrides": {"decay_morphogens": [0.1, 0.2]}}, "list of 8"),
@@ -350,6 +354,25 @@ def test_search_space_custom_range_and_explicit_caps():
 def test_search_space_validation(kwargs, match):
     with pytest.raises(ValueError, match=match):
         P.SearchSpace(**kwargs)
+
+
+def test_genomes_are_only_inherited_between_equal_networks():
+    config = P.propose_config(1, []).config
+    parents = [ArchiveEntry(f"exp-{i:05}", config=config) for i in range(8)]
+
+    def inheriting(**overrides: int) -> int:
+        space = P.SearchSpace(overrides=overrides)
+        proposals = [
+            P.propose_config(i, parents, explore_trials=0, explore_fraction=0.0, space=space)
+            for i in range(1, 41)
+        ]
+        assert all(p.parent_exp_id for p in proposals)
+        return sum(p.inherit_genomes for p in proposals)
+
+    # The parents predate configurable sizes, i.e. they have 8 fully connected neurons.
+    assert inheriting() == inheriting(rnn_hidden=8) == inheriting(rnn_fan_in=8) > 20
+    assert inheriting(rnn_hidden=32) == 0
+    assert inheriting(rnn_fan_in=4) == 0
 
 
 def test_parse_override():

@@ -58,7 +58,7 @@ export class Inspector {
         ["Heading", `${fmtFixed(heading, 0)}°`],
         ["Target density", fmtFixed(cell.target_density, 3)],
       ]),
-      bars("Hidden state", cell.hidden.map((v, i) => [`h${i}`, v])),
+      bars(`Hidden state (${cell.hidden.length} neurons)`, cell.hidden.map((v, i) => [`h${i}`, v])),
       bars("Affinity", cell.affinity.map((v, i) => [`M${i}`, v])),
     );
     this.place();

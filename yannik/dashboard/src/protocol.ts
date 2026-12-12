@@ -156,6 +156,8 @@ export interface Telemetry {
   preset_name: string;
   seed: number;
   grid_size: number;
+  /** Neurons per cell. */
+  rnn_hidden: number;
   tick: number;
   pop: number;
   target_pop: number;
@@ -209,6 +211,8 @@ export interface LoadJob {
   config?: Record<string, unknown>;
   /** Genome bank in the archive folder that seeds the founders of a `preset` or `config` world. */
   genome_bank_id?: string;
+  /** Neurons per cell of a `preset` world. */
+  rnn_hidden?: number;
 }
 
 /** Cuts an organism out of a checkpoint and transplants copies of it into a new, larger world. */

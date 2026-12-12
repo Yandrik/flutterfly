@@ -156,7 +156,7 @@ All fields live on a periodic 2D torus $\Omega = [0, G) \times [0, G)$ stored as
     - Reflection-invariant gradients (`10`): gradient magnitudes $|\nabla c_k|$ (`5`: `E`, `U`, `M_0`, `M_3`, `M_6`) and polarity projections $p_i \cdot \nabla c_k$ (`5`: same 5 channels across all 3 spatial tiers!).
     - Intrinsics (`4`): `energy_norm`, `age_norm`, `speed_norm`, `tanh(clamp(dE_dt, -10, 10))`.
   - **Toggle `sensor_frame`:** `"polarity"` (default — reflection-invariant, makes bilateral wing symmetry the natural default!) or `"cartesian"` (replaces `|∇c|, p·∇c` with raw `∂x, ∂y` to unlock `cells4.mp4`'s geometric/circuit/dripping universes).
-  - **Leaky `tanh` RNN (`const H: u32 = 8u`, optional `16u`):**
+  - **Leaky `tanh` RNN (`H = rnn_hidden`, `8` by default, up to `64`; recurrent fan-in `rnn_fan_in`):**
     $$z_t = \tanh\big(\text{clamp}(W_{\text{in}} x_t + W_{\text{rec}} h_{t-1} + b_h, -10.0, 10.0)\big)$$
     $$h_t = (1 - \alpha) \odot h_{t-1} + \alpha \odot z_t, \qquad \alpha = \sigma(b_{\text{leak}})$$
     *(A leaky `tanh` unit with self-weight $> 1$ is already bistable for persistent cell types and oscillatory for waves — no 3-gate GRU overhead needed.)*
@@ -178,6 +178,7 @@ All fields live on a periodic 2D torus $\Omega = [0, G) \times [0, G)$ stored as
   2. `"clonal"` — Sparse `5k–10k` random founders growing into clonal multi-cell colonies (enables kin selection immediately).
   3. `"genome_bank"` — Seeds founders from saved elite genomes (~1k genomes exported from top prior runs, or transplanted whole specimens with positions + states + weights) so evolution accumulates across search generations!
 - **GPU-Resident Thermostat:** A tiny 1-workgroup shader maintains an integer/float EMA of live count `N` strictly on GPU (zero wall-clock async readback!) to smoothly modulate nutrient oasis power $P_{\text{eff}} = P_0 \cdot \text{clamp}((N_{\text{target}} / \max(N, 1))^\gamma, 0.25, 4.0)$.
+- **Comparable Forks:** Every cell has a stable random id, hashed from parent to daughter, that keys all randomness of a birth; storage slots never do, because they come from one global free list and would let a single death re-roll births world-wide. `SimEngine::freeze_supply` pins the thermostat's current supply in both worlds at the fork, removing the other instant global coupling. A world at `max_cells` still allocates births globally (`SimStats::births_refused`), so such runs are not valid for local-perturbation experiments.
 - **Fixed-Slot Free-List Lifecycle (Deterministic, Zero Weight Double-Buffer):**
   1. `lifecycle_scan.wgsl` runs deterministic 3-pass Blelloch prefix sums over `dead_flag` (producing `free_list[0..n_free]`) and `birth_flag` (with the scan rotated by a per-tick hash `rot = pcg(seed, tick) % N_max` so low slots gain zero cap advantage!).
   2. `lifecycle_apply.wgsl` assigns accepted birth `k` (`k < n_free`) directly to `dst = free_list[k]`, performs the parent/daughter energy split *only* for accepted births (no refund pass needed!), initializes daughter state, and copies+mutates **only the daughter's `416 B` weights** into `weights[dst]`.
@@ -193,7 +194,7 @@ All fields live on a periodic 2D torus $\Omega = [0, G) \times [0, G)$ stored as
 | 3 | `cell_sense_rnn.wgsl` | `cells`, `weights`, `G, G/2, G/8` curr, `demand_i32` | `cells`, `emit_i32` (`G, G/2, G/8`), `dead_flag`, `birth_flag`, `stats_u32` | Bicubic `textureLoad` + `pcg4d` + clamped `i32` `atomicAdd` |
 | 4 | `field_resolve.wgsl` | `G, G/2, G/8` curr + `i32` deltas | `G, G/2, G/8` next + thermostat EMA | Exact `i32 -> f32` resolve; floored cell energy credits |
 | 5 | `lifecycle_scan.wgsl` | `dead_flag`, `birth_flag` | `free_list`, rotated `birth_idx`, `live_count` | Deterministic 3-pass Blelloch prefix sum |
-| 6 | `lifecycle_apply.wgsl` | `cells`, `weights`, `free_list`, `birth_idx` | `cells[dst]`, `weights[dst]` (daughters only!) | Stable fixed slots; `pcg4d(seed, tick, dst, w_idx)` mutation |
+| 6 | `lifecycle_apply.wgsl` | `cells`, `weights`, `free_list`, `birth_idx` | `cells[dst]`, `weights[dst]` (daughters only!) | Stable fixed slots; `pcg4d(seed, tick, parent_id, w_idx)` mutation |
 
 > **Day-1 Micro-Benchmark Gate:** Random 4-texel scatter atomics across `8` channels + bicubic texture taps may dominate sequential RNN reads by `2–4×`. Before optimizing higher layers, Milestone 1 benchmarks a stub of Passes 1–4 at `250k / 512²` and `1M / 1024²` on the actual 3-GPU machine to verify real `steps/s` and tune `H` / channel scatter packing if needed.
 

@@ -75,6 +75,12 @@ const DEFAULT_PHYSICS: Physics = {
   mutations_per_genome: 0.6,
 };
 
+/** Network sizes the engine accepts: multiples of 8 (crates/sim-core/src/rnn.rs). */
+const NEURON_STEP = 8;
+const MAX_NEURONS = 64;
+/** Genomes live in two GPU buffers of at most 2 GiB each. */
+const MAX_GENOME_BYTES = 2 * 2 ** 31;
+
 const RENDER_MODES = [
   ["stained_glass", "Stained Glass"],
   ["voronoi_dome", "Voronoi Dome"],
@@ -101,6 +107,19 @@ export class Drawer {
 
   private readonly preset = h("select", { id: "preset" });
   private readonly presetDetail = h("p", { class: "note" });
+  private readonly neurons = new Slider({
+    label: "Neurons per cell",
+    min: NEURON_STEP,
+    max: MAX_NEURONS,
+    step: NEURON_STEP,
+    value: NEURON_STEP,
+    format: String,
+    onInput: () => {
+      this.jobTouched = true;
+      this.paintNeurons();
+    },
+  });
+  private readonly neuronsDetail = h("p", { class: "note" });
   private readonly seed = h("input", { id: "seed", type: "number", min: 0, step: 1, value: "42" });
   private readonly checkpoint = h("select", { id: "checkpoint" });
   private readonly checkpointDetail = h("p", { class: "note" });
@@ -255,6 +274,7 @@ export class Drawer {
   adoptJob(): void {
     this.jobTouched = false;
     this.runningPreset = "";
+    this.neurons.release();
   }
 
   setTelemetry(t: Telemetry): void {
@@ -271,7 +291,7 @@ export class Drawer {
     this.sensor.sync(t.physics.sensor_frame);
     for (const [key, slider] of this.physicsSliders) slider.sync(t.physics[key]);
 
-    const job = `${t.preset_name}/${t.seed}`;
+    const job = `${t.preset_name}/${t.seed}/${t.rnn_hidden}`;
     if (!this.jobTouched && job !== this.runningPreset && this.presets.length) {
       this.runningPreset = job;
       const match = this.presets.find(
@@ -279,6 +299,7 @@ export class Drawer {
       );
       if (match) this.preset.value = match.id;
       this.seed.value = String(t.seed);
+      this.neurons.sync(t.rnn_hidden);
       this.paintPreset();
     }
   }
@@ -391,7 +412,11 @@ export class Drawer {
         this.seed.reportValidity();
         return;
       }
-      this.actions.loadJob({ preset: this.preset.value || undefined, seed });
+      this.actions.loadJob({
+        preset: this.preset.value || undefined,
+        seed,
+        rnn_hidden: this.neurons.current,
+      });
     });
     this.preset.addEventListener("change", () => {
       this.jobTouched = true;
@@ -406,6 +431,8 @@ export class Drawer {
       true,
       h("div", { class: "field" }, h("label", { for: "preset" }, "Preset"), this.preset),
       this.presetDetail,
+      this.neurons.el,
+      this.neuronsDetail,
       h(
         "div",
         { class: "field" },
@@ -474,6 +501,20 @@ export class Drawer {
       config
         ? `${num("grid_size")}² grid · ${fmtCompact(num("target_pop"))} target · ${fmtCompact(num("max_cells"))} max cells`
         : "",
+    );
+    this.paintNeurons();
+  }
+
+  /** Genome memory of the world that would be launched; the server has the last word on it. */
+  private paintNeurons(): void {
+    const n = this.neurons.current;
+    const cells = Number(this.presets.find((p) => p.id === this.preset.value)?.config["max_cells"]);
+    // One byte per weight: 24 inputs, n recurrent, 16 outputs, bias and leak per neuron; 16 output biases.
+    const bytes = cells * (n * (24 + n + 16 + 2) + 16);
+    const hint = bytes > MAX_GENOME_BYTES ? "Too large for this preset." : "Applies on launch.";
+    setText(
+      this.neuronsDetail,
+      Number.isFinite(bytes) ? `${(bytes / 1e9).toFixed(2)} GB of genomes. ${hint}` : "",
     );
   }
 

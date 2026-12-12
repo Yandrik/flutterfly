@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sim_core::config::{CameraState, RenderConfig, RenderMode, SimConfig};
 use sim_core::layout::{
-    ALIVE_BIT, Cell, WEIGHT_WORDS, hsv_to_rgb, pack_flags_color, pack2x16snorm, pcg4d,
+    ALIVE_BIT, Cell, fresh_cell_id, hsv_to_rgb, pack_flags_color, pack2x16snorm, pcg4d,
 };
 use sim_core::{
     EngineState, EvalMapExtractor, GpuContext, SimEngine, SimRenderer, SimStats, load_checkpoint,
@@ -335,7 +335,8 @@ fn upload_synthetic_cells(engine: &mut SimEngine, live_cells: &[Cell], tick: u32
     let slots = cfg.max_cells as usize;
     let lo_slots = engine.weights_half_slots() as usize;
     let hi_slots = slots - lo_slots;
-    let words = WEIGHT_WORDS as usize;
+    let shape = engine.rnn_shape();
+    let words = shape.weight_words() as usize;
     let g = cfg.grid_size as usize;
     let m = g / 2;
     let c = g / 8;
@@ -345,6 +346,7 @@ fn upload_synthetic_cells(engine: &mut SimEngine, live_cells: &[Cell], tick: u32
     cells[..n].copy_from_slice(&live_cells[..n]);
 
     let state = EngineState {
+        shape,
         tick,
         stats: SimStats {
             live_count: n as u32,
@@ -356,10 +358,12 @@ fn upload_synthetic_cells(engine: &mut SimEngine, live_cells: &[Cell], tick: u32
         cells,
         weights_lo: vec![0u32; lo_slots * words],
         weights_hi: vec![0u32; hi_slots * words],
+        hidden_ext: vec![0u32; slots * shape.hidden_ext_words() as usize],
         fine_a: vec![[0.0; 4]; g * g],
         fine_b: vec![[0.0; 4]; g * g],
         med: vec![[0.0; 4]; m * m],
         coarse: vec![[0.0; 4]; c * c],
+        cell_ids: (0..cfg.max_cells).map(|slot| fresh_cell_id(tick, slot)).collect(),
     };
     engine.upload_state(&state)?;
     Ok(())

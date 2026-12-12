@@ -32,7 +32,19 @@ _INIT_MODES = ("uniform", "clonal", "genome_bank")
 _SENSOR_FRAMES = ("polarity", "cartesian")
 _STRUCTURAL_FIELDS = frozenset({"grid_size", "target_pop", "max_cells", "initial_pop"})
 _MANAGED_FIELDS = frozenset({"preset_name", "seed"})
-_INT_FIELDS = frozenset({"grid_size", "max_cells", "target_pop", "initial_pop", "num_oases"})
+_INT_FIELDS = frozenset(
+    {
+        "grid_size",
+        "max_cells",
+        "target_pop",
+        "initial_pop",
+        "num_oases",
+        "rnn_hidden",
+        "rnn_fan_in",
+    }
+)
+#: Largest `rnn_hidden` (`MAX_RNN_HIDDEN` in crates/sim-core/src/rnn.rs).
+MAX_RNN_HIDDEN = 64
 _FLOAT_FIELDS = frozenset(
     {
         "cell_diameter_texels",
@@ -218,6 +230,14 @@ def validate_sim_override(key: str, value: object) -> object:
             raise ValueError(f"{key} must be in 1..{SIM_MAX_CELLS}, got {value}")
         if key == "num_oases" and not 0 <= value <= 8:
             raise ValueError(f"num_oases must be in 0..8, got {value}")
+        if key == "rnn_hidden" and (not 8 <= value <= MAX_RNN_HIDDEN or value % 8):
+            raise ValueError(
+                f"rnn_hidden must be a multiple of 8 in 8..{MAX_RNN_HIDDEN}, got {value}"
+            )
+        if key == "rnn_fan_in" and (not 0 <= value <= MAX_RNN_HIDDEN or value % 4):
+            raise ValueError(
+                f"rnn_fan_in must be 0 (automatic) or a multiple of 4 up to rnn_hidden, got {value}"
+            )
         return value
     if key == "decay_morphogens":
         if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or len(value) != 8:
@@ -240,6 +260,12 @@ def validate_sim_override(key: str, value: object) -> object:
     if key in _POSITIVE_FLOAT_FIELDS and number <= 0.0:
         raise ValueError(f"{key} must be positive, got {value!r}")
     return number
+
+
+def network_shape(config: Mapping[str, object]) -> tuple[int, int]:
+    """Resolved `(rnn_hidden, rnn_fan_in)`; genomes only fit worlds with the same shape."""
+    hidden = int(config.get("rnn_hidden", 8))
+    return hidden, int(config.get("rnn_fan_in", 0)) or min(hidden, 64 if hidden <= 64 else 32)
 
 
 def parse_override(text: str) -> tuple[str, object]:
@@ -301,6 +327,9 @@ class SearchSpace:
             if key in _STRUCTURAL_FIELDS:
                 raise ValueError(f"set {key} directly on SearchSpace rather than in overrides")
             cleaned[key] = validate_sim_override(key, value)
+        hidden, fan_in = network_shape(cleaned)
+        if fan_in > hidden:
+            raise ValueError(f"rnn_fan_in ({fan_in}) cannot exceed rnn_hidden ({hidden})")
         object.__setattr__(self, "overrides", cleaned)
 
     @property
@@ -462,7 +491,8 @@ def propose_config(
     parent = select_parent(active, rng)
     raw = mutate(parent.config, rng, space=space)
     generation = parent.generation + 1
-    inherit = rng.random() < 0.7
+    # Evaluate the draw first: it must not depend on the parent, or resumed sweeps would diverge.
+    inherit = rng.random() < 0.7 and network_shape(raw) == network_shape(parent.config)
     name = f"g{generation}_{raw['init_mode']}_{raw['sensor_frame']}"
     config = finalize_config(raw, name=name, seed=seed, genome_seeded=inherit, space=space)
     return Proposal(exp_id, generation, parent.exp_id, config, inherit)

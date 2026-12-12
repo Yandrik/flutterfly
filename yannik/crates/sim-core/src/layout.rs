@@ -7,14 +7,11 @@ use crate::config::{CameraState, RenderConfig, SimConfig};
 // ============================================================================
 
 pub const RNN_INPUTS: u32 = 24;
-pub const RNN_HIDDEN: u32 = 8;
 pub const RNN_OUTPUTS: u32 = 16;
+/// Hidden activations stored inside `Cell`, which is also the smallest network. Larger networks
+/// keep the rest in a separate buffer; see `rnn::RnnShape` for the sizes that follow from it.
+pub const CELL_HIDDEN: u32 = 8;
 
-/// Packed int8 weight words per cell:
-/// W_in (8*24=192B = 48 u32) + W_rec (8*8=64B = 16 u32) + b_h (2 u32)
-/// + b_leak (2 u32) + W_out (16*8=128B = 32 u32) + b_out (4 u32) = 104 u32 = 416 B.
-pub const WEIGHT_WORDS: u32 = 104;
-pub const WEIGHT_BYTES: u32 = WEIGHT_WORDS * 4;
 pub const WEIGHT_SCALE: f32 = 4.0;
 
 /// Fixed-point integer scaling factor for deterministic atomicAdd scatter.
@@ -65,7 +62,7 @@ pub struct Cell {
     pub polarity: [f32; 2],
     pub energy: f32,
     pub age: f32,
-    /// 8 signed snorm16 hidden activations h_t packed via pack2x16snorm.
+    /// First 8 signed snorm16 hidden activations h_t packed via pack2x16snorm.
     pub hidden_packed: [u32; 4],
     /// [0]: (affinity.x, affinity.y), [1]: (affinity.z, target_density_mu) via pack2x16snorm.
     pub traits_packed: [u32; 2],
@@ -107,6 +104,13 @@ pub struct SimStats {
 }
 
 const _: () = assert!(std::mem::size_of::<SimStats>() == 48);
+
+impl SimStats {
+    /// Divisions that failed this tick because every slot was taken.
+    pub fn births_refused(&self) -> u32 {
+        self.birth_requests - self.births_accepted
+    }
+}
 
 /// Indirect compute dispatch arguments `{ x, y, z }` written by `lifecycle_scan.wgsl`.
 #[repr(C)]
@@ -445,6 +449,15 @@ pub fn pcg4d(mut v: [u32; 4]) -> [u32; 4] {
     v[2] = v[2].wrapping_add(v[0].wrapping_mul(v[1]));
     v[3] = v[3].wrapping_add(v[1].wrapping_mul(v[2]));
     v
+}
+
+/// Random identity for a cell that is placed in `slot` at `tick` instead of being born there.
+///
+/// Ids key the randomness of a cell's divisions and are inherited (hashed) from parent to daughter
+/// on the GPU. Ids of different cells may collide, which is harmless: the two only share their
+/// mutation rolls if they also divide in the same tick.
+pub fn fresh_cell_id(tick: u32, slot: u32) -> u32 {
+    pcg4d([slot, tick, 0x00CE_111D, 0])[0]
 }
 
 /// Pack two f32 values in [-1, 1] into a u32 matching WGSL `pack2x16snorm`.

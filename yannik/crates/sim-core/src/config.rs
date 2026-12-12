@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::rnn::RnnShape;
+
 /// Cell initialization strategy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,6 +85,13 @@ pub struct SimConfig {
 
     pub init_mode: InitMode,
     pub sensor_frame: SensorFrame,
+
+    // --- Per-cell network (changing either restarts the world) ---
+    /// Hidden neurons per cell: a multiple of 8, from 8 to `MAX_RNN_HIDDEN`.
+    pub rnn_hidden: u32,
+    /// Hidden neurons each neuron listens to: a multiple of 4 up to `rnn_hidden` (fully connected),
+    /// or 0 to choose automatically (fully connected up to 64 neurons, 32 above).
+    pub rnn_fan_in: u32,
 
     // --- Field diffusion & decay (3 persistent f32 grids: G, G/2, G/8) ---
     /// Per-tick 9-tap blur blend factor [0..1] for fine grid (E, D, P, M0..M2, D_corpse).
@@ -213,6 +222,9 @@ impl SimConfig {
             init_mode: InitMode::Uniform,
             sensor_frame: SensorFrame::Polarity,
 
+            rnn_hidden: 8,
+            rnn_fan_in: 0,
+
             diff_fine: 0.35,
             diff_med: 0.55,
             diff_coarse: 0.85,
@@ -341,7 +353,13 @@ impl SimConfig {
             "num_oases ({}) must be <= 8",
             self.num_oases
         );
+        self.rnn_shape()?;
         Ok(())
+    }
+
+    /// Resolved network shape, or why the configured one is invalid.
+    pub fn rnn_shape(&self) -> anyhow::Result<RnnShape> {
+        RnnShape::new(self.rnn_hidden, self.rnn_fan_in)
     }
 }
 

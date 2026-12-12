@@ -510,14 +510,16 @@ impl ViewerState {
                     ));
                     ui.monospace(format!("Target U: {:.3}", info.target_density));
                     ui.separator();
-                    ui.label("Hidden state h[0..8]:");
-                    for (i, h) in info.hidden.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.monospace(format!("h{i}: {:+.2}", h));
-                            let frac = (h * 0.5 + 0.5).clamp(0.0, 1.0);
-                            ui.add(egui::ProgressBar::new(frac).desired_width(110.0));
-                        });
-                    }
+                    ui.label(format!("Hidden state ({} neurons):", info.hidden.len()));
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        for (i, h) in info.hidden.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.monospace(format!("h{i:<2}: {:+.2}", h));
+                                let frac = (h * 0.5 + 0.5).clamp(0.0, 1.0);
+                                ui.add(egui::ProgressBar::new(frac).desired_width(110.0));
+                            });
+                        }
+                    });
                 });
             if !open {
                 self.inspected = None;

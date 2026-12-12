@@ -213,6 +213,50 @@ fn render_verification_snaps(
     Ok(())
 }
 
+/// Cost of the network size alone: 250k cells that neither divide nor die, so every size does the
+/// same work, followed by a normal evolving world.
+fn bench_network_sizes(gpu: &GpuContext, sizes: &str) -> Result<()> {
+    println!("\n=== Network sizes (250k cells @ 512x512) ===");
+    println!("  neurons fan-in  bytes/cell | fixed population | evolving world");
+    for size in sizes.split(',') {
+        let (hidden, fan_in) = size.split_once('/').unwrap_or((size, "0"));
+        let evolving = SimConfig {
+            rnn_hidden: hidden.trim().parse()?,
+            rnn_fan_in: fan_in.trim().parse()?,
+            ..SimConfig::search_default()
+        };
+        let fixed = SimConfig {
+            initial_pop: 250_000,
+            divide_threshold: 1e6,
+            cost_basal: 0.0,
+            cost_move: 0.0,
+            cost_emit: 0.0,
+            affinity_bias: -100.0,
+            ..evolving.clone()
+        };
+        let shape = evolving.rnn_shape()?;
+        print!(
+            "  {:7} {:6} {:11} |",
+            shape.hidden(),
+            shape.fan_in(),
+            shape.weight_words() * 4
+        );
+        for cfg in [fixed, evolving] {
+            let mut engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), cfg)?;
+            engine.step(200);
+            engine.read_stats();
+            let start = Instant::now();
+            engine.step(400);
+            let stats = engine.read_stats();
+            let ms = start.elapsed().as_secs_f64() * 1000.0 / 400.0;
+            anyhow::ensure!(stats.non_finite_count == 0, "non-finite values");
+            print!(" {ms:6.3} ms {:6.0}/s live {:6} |", 1000.0 / ms, stats.live_count);
+        }
+        println!();
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let gpu_idx: usize = args
@@ -247,6 +291,11 @@ fn main() -> Result<()> {
     }
 
     let gpu = GpuContext::new_headless(gpu_idx)?;
+
+    // `--rnn 8,32,64,64/32`: only compare network sizes (`neurons` or `neurons/fan-in`).
+    if let Some(sizes) = args.iter().position(|a| a == "--rnn").and_then(|i| args.get(i + 1)) {
+        return bench_network_sizes(&gpu, sizes);
+    }
 
     // 1. Determinism gate
     verify_determinism(&gpu, SimConfig::search_default(), 200)?;

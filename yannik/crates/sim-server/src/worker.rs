@@ -16,6 +16,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{error, info, warn};
 
 use crate::protocol::{
+    NetworkArgs,
     ClientMessage, GpuWorkerSummary, PhysicsSnapshot, RenderStyleSnapshot, ServerMessage,
     resolve_preset,
 };
@@ -208,6 +209,11 @@ fn run_worker_thread(
         "GPU worker ready"
     );
 
+    // Presets are launched by name with the network size this server was started with.
+    let network = NetworkArgs {
+        rnn_hidden: Some(config.rnn_hidden),
+        rnn_fan_in: Some(config.rnn_fan_in),
+    };
     let mut camera = CameraState::centered(config.grid_size);
     let mut render_cfg = RenderConfig::default();
     let mut paused = false;
@@ -273,6 +279,7 @@ fn run_worker_thread(
                         &checkpoints_dir,
                         &archive_dir,
                         &mut force_render,
+                        &network,
                     );
                     if let (Some(tx), Some(resp)) = (reply_tx, reply) {
                         let _ = tx.send(resp);
@@ -405,6 +412,7 @@ fn run_worker_thread(
                 preset_name: config.preset_name.clone(),
                 seed: config.seed,
                 grid_size: config.grid_size,
+                rnn_hidden: config.rnn_hidden,
                 tick: engine.tick(),
                 pop: last_stats.live_count,
                 target_pop: config.target_pop,
@@ -472,6 +480,7 @@ fn handle_client_command(
     checkpoints_dir: &Path,
     archive_dir: &Path,
     force_render: &mut bool,
+    network: &NetworkArgs,
 ) -> Option<ServerMessage> {
     match msg {
         ClientMessage::FrameAck { .. } => None,
@@ -605,6 +614,7 @@ fn handle_client_command(
             checkpoint_id,
             config: inline_cfg,
             genome_bank_id,
+            rnn_hidden,
         } => {
             if let Some(ckpt_id) = checkpoint_id.filter(|s| !s.is_empty()) {
                 // Sanitize filename to prevent path traversal
@@ -644,7 +654,15 @@ fn handle_client_command(
                     cfg.validate().map(|_| cfg)
                 } else {
                     let preset_name = preset.unwrap_or_else(|| "search".to_string());
-                    resolve_preset(&preset_name, seed)
+                    let network = match rnn_hidden {
+                        // The server's fan-in was chosen for the server's size.
+                        Some(hidden) if network.rnn_hidden != Some(hidden) => &NetworkArgs {
+                            rnn_hidden,
+                            rnn_fan_in: None,
+                        },
+                        _ => network,
+                    };
+                    resolve_preset(&preset_name, seed).and_then(|cfg| network.apply(cfg))
                 };
                 match target_cfg_res.and_then(|cfg| engine.reset(cfg.clone()).map(|_| cfg)) {
                     Ok(cfg) => {
@@ -658,7 +676,8 @@ fn handle_client_command(
                                     {
                                         Ok(n) => bank_note = format!(" + {n} bank cells"),
                                         Err(e) => {
-                                            warn!("Failed loading genome bank {:?}: {e}", bank_path)
+                                            warn!("Failed loading genome bank {:?}: {e}", bank_path);
+                                            bank_note = format!(" without genome bank: {e}");
                                         }
                                     }
                                 }
@@ -670,8 +689,11 @@ fn handle_client_command(
                         Some(ServerMessage::Status {
                             ok: true,
                             message: format!(
-                                "Launched '{}' (seed {}, G={}){bank_note}",
-                                config.preset_name, config.seed, config.grid_size
+                                "Launched '{}' (seed {}, G={}, {} neurons){bank_note}",
+                                config.preset_name,
+                                config.seed,
+                                config.grid_size,
+                                config.rnn_hidden
                             ),
                         })
                     }

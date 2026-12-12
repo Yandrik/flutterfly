@@ -28,7 +28,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
 
 use crate::protocol::{
-    ClientMessage, ServerMessage, builtin_presets, list_checkpoints, pack_binary_frame,
+    ClientMessage, NetworkArgs, ServerMessage, builtin_presets, list_checkpoints, pack_binary_frame,
     resolve_preset,
 };
 use crate::synthetic::{generate_synthetic_suite, render_crops_batch};
@@ -83,6 +83,9 @@ enum Commands {
         /// Initial preset (`search`, `clonal`, `hero_1m`, `dense_2m`, or JSON path).
         #[arg(long, default_value = "search")]
         preset: String,
+
+        #[command(flatten)]
+        network: NetworkArgs,
 
         /// Base random seed (each GPU worker adds its gpu_id if multiple GPUs are started).
         #[arg(long, default_value_t = 42)]
@@ -271,6 +274,9 @@ enum Commands {
         /// Preset name or JSON config path.
         #[arg(long, default_value = "search")]
         preset: String,
+
+        #[command(flatten)]
+        network: NetworkArgs,
 
         /// Optional seed override.
         #[arg(long)]
@@ -814,6 +820,7 @@ async fn main() -> Result<()> {
         }
         Commands::Run {
             preset,
+            network,
             seed,
             gpu,
             ticks,
@@ -829,6 +836,7 @@ async fn main() -> Result<()> {
             early_stop_pop_frac,
         } => run_headless_trial(HeadlessRunArgs {
             preset,
+            network,
             seed,
             gpu,
             ticks,
@@ -861,6 +869,7 @@ async fn main() -> Result<()> {
             gpus,
             bind,
             preset,
+            network,
             seed,
             target_sps,
             checkpoints_dir,
@@ -871,7 +880,10 @@ async fn main() -> Result<()> {
             let gpu_indices = parse_gpu_indices(&gpus)?;
             let mut workers = HashMap::new();
             for &gpu_id in &gpu_indices {
-                let cfg = resolve_preset(&preset, Some(seed.wrapping_add(gpu_id as u64)))?;
+                let cfg = network.apply(resolve_preset(
+                    &preset,
+                    Some(seed.wrapping_add(gpu_id as u64)),
+                )?)?;
                 let handle = Arc::new(GpuWorkerHandle::spawn(
                     gpu_id,
                     cfg,

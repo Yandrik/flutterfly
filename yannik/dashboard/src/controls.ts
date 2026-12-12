@@ -25,6 +25,11 @@ abstract class Control<T> {
     this.paint();
   }
 
+  /** Lets the next server value win even right after a local edit. */
+  release(): void {
+    this.heldUntil = 0;
+  }
+
   /** Applies a user edit (pointer, keyboard shortcut) and reports it. */
   commit(value: T): void {
     this.heldUntil = performance.now() + HOLD_MS;
