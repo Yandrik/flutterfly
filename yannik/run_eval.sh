@@ -13,9 +13,28 @@ fi
 echo "Building sim-server..."
 cargo build --release -p sim-server
 
+# The locked torch wheel is CUDA-only and embeds on the CPU on an AMD card, so such a machine gets
+# the ROCm build instead. FLUTTERFLY_TORCH=rocm|locked overrides the detection.
+ROCM_INDEX="${FLUTTERFLY_ROCM_INDEX:-https://download.pytorch.org/whl/rocm7.14}"
+TORCH_BUILD="${FLUTTERFLY_TORCH:-auto}"
+if [[ "$TORCH_BUILD" == auto ]]; then
+  if ! nvidia-smi -L >/dev/null 2>&1 && [[ -e /dev/kfd ]]; then TORCH_BUILD=rocm; else TORCH_BUILD=locked; fi
+fi
+UV_RUN=(uv run --project evaluator)
+if [[ "$TORCH_BUILD" == rocm ]]; then
+  PY=evaluator/.venv/bin/python
+  if ! { [[ -x "$PY" ]] && "$PY" -c 'import sys, torch; sys.exit(not torch.version.hip)' 2>/dev/null; }; then
+    echo "Installing the ROCm build of torch from ${ROCM_INDEX} (large, once)..."
+    uv sync --project evaluator
+    uv pip install --python "$PY" --index-url "$ROCM_INDEX" "torch==2.15.0" torchvision
+  fi
+  # A sync would put the locked CUDA wheel back.
+  UV_RUN+=(--no-sync)
+fi
+
 echo "Starting sweep (archive=${ARCHIVE_DIR}, checkpoints=${CHECKPOINTS_DIR})..."
 # Trials are numbered per archive, so sweeps running side by side need separate work folders too.
-exec uv run --project evaluator flutterfly-eval sweep \
+exec "${UV_RUN[@]}" flutterfly-eval sweep \
   --archive-dir "$ARCHIVE_DIR" \
   --checkpoints-dir "$CHECKPOINTS_DIR" \
   --work-dir "/dev/shm/flutterfly_work$SUFFIX" \

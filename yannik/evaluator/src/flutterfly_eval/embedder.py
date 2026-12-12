@@ -50,6 +50,13 @@ def pick_device(requested: str = "auto") -> str:
         return "cuda"
     if torch.backends.mps.is_available():
         return "mps"
+    build = "ROCm" if getattr(torch.version, "hip", None) else "CUDA" if torch.version.cuda else "CPU"
+    log.warning(
+        "No GPU for torch %s (%s build): embedding on the CPU, which is slow. An AMD card needs "
+        "the ROCm build, which ../run_eval.sh installs",
+        torch.__version__,
+        build,
+    )
     return "cpu"
 
 

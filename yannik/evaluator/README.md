@@ -18,6 +18,15 @@ uv run flutterfly-eval report --output ../archive/report.html
 `--checkpoints-dir` to `../checkpoints`. `sim-server serve` reads the same two directories when it
 is started from the parent directory.
 
+## AMD GPUs
+
+`uv.lock` pins the PyPI wheel of torch, which is CUDA-only: on an AMD card the embedder falls back
+to the CPU and logs a warning. `../run_eval.sh` detects this (no `nvidia-smi`, `/dev/kfd` present),
+installs the ROCm build into `.venv` once and then runs with `--no-sync`. A plain `uv run` or
+`uv sync` puts the CUDA wheel back, so on such a machine use `uv run --no-sync ...` for the other
+commands. `FLUTTERFLY_TORCH=rocm|locked` overrides the detection and `FLUTTERFLY_ROCM_INDEX` the
+wheel index.
+
 ## One trial
 
 1. `search_space.py` proposes a `SimConfig`: Sobol exploration first, then mutations of archive elites.
