@@ -1,8 +1,10 @@
-import { Segmented, Slider, Toggle, fillSelect } from "./controls";
+import { Segmented, Select, Slider, Toggle, fillSelect } from "./controls";
+import { FIELD_OPTIONS } from "./field";
 import type { LinkState } from "./connection";
 import type {
   CheckpointInfo,
   ClientMessage,
+  FieldView,
   GpuInfo,
   LoadJob,
   Physics,
@@ -64,6 +66,10 @@ const DEFAULT_STYLE: RenderStyle = {
   bokeh_gamma: 1.85,
   seam_strength: 0.85,
   macro_gain: 0.95,
+  field_view: "off",
+  field_opacity: 0.55,
+  field_auto_range: true,
+  field_range: 1,
 };
 const DEFAULT_PHYSICS: Physics = {
   sensor_frame: "polarity",
@@ -93,6 +99,14 @@ const RENDER_MODES = [
 export class Drawer {
   readonly mode: Segmented<RenderMode>;
   readonly contours: Toggle;
+  private readonly field: Select<FieldView>;
+  private readonly fieldOpacity: Slider;
+  private readonly fieldAuto: Toggle;
+  private readonly fieldRange: Slider;
+  /** Settings that only matter while a field is shown. */
+  private readonly fieldOptions = h("div", { class: "subgroup" });
+  /** Field that `toggleField` brings back. */
+  private lastField: FieldView = "m0";
   readonly steps: Slider;
   private paused = false;
   private pausedHeldUntil = 0;
@@ -176,6 +190,40 @@ export class Drawer {
     this.contours = new Toggle("Field contours", DEFAULT_STYLE.contours_enabled, (on) =>
       this.setStyle({ contours_enabled: on }),
     );
+    this.field = new Select("Field heatmap", FIELD_OPTIONS, DEFAULT_STYLE.field_view, (field_view) => {
+      this.paintField();
+      this.setStyle({ field_view });
+    });
+    this.fieldOpacity = new Slider({
+      label: "Field opacity",
+      min: 0,
+      max: 1,
+      step: 0.01,
+      value: DEFAULT_STYLE.field_opacity,
+      onInput: (field_opacity) => this.setStyle({ field_opacity }),
+    });
+    this.fieldAuto = new Toggle("Auto range", DEFAULT_STYLE.field_auto_range, (field_auto_range) => {
+      this.paintField();
+      this.setStyle({ field_auto_range });
+    });
+    this.fieldRange = new Slider({
+      label: "Field range",
+      min: -2,
+      max: 2.5,
+      step: 0.01,
+      value: DEFAULT_STYLE.field_range,
+      format: (v) => fmtFixed(v, v < 1 ? 3 : v < 10 ? 2 : 1),
+      toPosition: (v) => Math.log10(Math.max(v, 0.01)),
+      fromPosition: (p) => 10 ** p,
+      onInput: (field_range) => this.setStyle({ field_range }),
+    });
+    this.fieldOptions.append(
+      this.fieldOpacity.el,
+      this.fieldAuto.el,
+      this.fieldRange.el,
+      h("p", { class: "note" }, "Turn off Auto range to hold the scale and compare over time. Contours are hidden while a field is shown."),
+    );
+    this.paintField();
     this.sensor = new Segmented<SensorFrame>(
       "Sensor frame",
       [
@@ -291,6 +339,11 @@ export class Drawer {
     this.mode.sync(t.render_style.mode);
     this.contours.sync(t.render_style.contours_enabled);
     for (const [key, slider] of this.styleSliders) slider.sync(t.render_style[key]);
+    this.field.sync(t.render_style.field_view);
+    this.fieldOpacity.sync(t.render_style.field_opacity);
+    this.fieldAuto.sync(t.render_style.field_auto_range);
+    this.fieldRange.sync(t.render_style.field_range);
+    this.paintField();
     this.sensor.sync(t.physics.sensor_frame);
     for (const [key, slider] of this.physicsSliders) slider.sync(t.physics[key]);
 
@@ -342,6 +395,11 @@ export class Drawer {
     this.pausedHeldUntil = performance.now() + 900;
     this.paintPlay();
     this.actions.send({ type: "sim_control", paused: this.paused });
+  }
+
+  /** Shows the last field again, or hides the current one. */
+  toggleField(): void {
+    this.field.commit(this.field.current === "off" ? this.lastField : "off");
   }
 
   stepOnce(): void {
@@ -399,6 +457,8 @@ export class Drawer {
       "Visualization",
       true,
       this.mode.el,
+      this.field.el,
+      this.fieldOptions,
       this.contours.el,
       ...CONTOUR_SPECS.map(slider),
       ...STYLE_SPECS.map(slider),
@@ -485,6 +545,13 @@ export class Drawer {
 
   // --- Painting and sending ---------------------------------------------------------------------
 
+  private paintField(): void {
+    const field = this.field.current;
+    if (field !== "off") this.lastField = field;
+    this.fieldOptions.hidden = field === "off";
+    this.fieldRange.disabled = this.fieldAuto.current;
+  }
+
   private setStyle(patch: Partial<RenderStyle>): void {
     Object.assign(this.stylePatch, patch);
     this.pushStyle();
@@ -554,6 +621,7 @@ function shortcuts(): HTMLElement {
     [["[", "]"], "Halve or double steps/s"],
     [["M"], "Next render mode"],
     [["C"], "Toggle contours"],
+    [["F"], "Toggle field heatmap"],
     [["A"], "Discovery Atlas or Live Microscope"],
     [["Tab"], "Toggle this drawer"],
     [["H"], "Toggle telemetry"],

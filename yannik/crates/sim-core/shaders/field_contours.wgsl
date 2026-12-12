@@ -1,5 +1,8 @@
-// Anti-aliased isocontours of log(|field| + eps) for up to four channels.
-// Output: premultiplied linear line colour (rgb) and coverage (a).
+// World-field overlays.
+//   fs_main  : anti-aliased isocontours of log(|field| + eps) for up to four channels.
+//              Output: premultiplied linear line colour (rgb) and coverage (a).
+//   fs_heat  : heatmap of the single field `u.field_view`. Output: display-linear colour.
+//   fs_value : raw value of that field, read back on the CPU to pick the colour range.
 
 // Mirrors Rust `FrameUniforms` (layout::RenderUniforms + renderer-private tail).
 // This block must stay identical in all render shaders (checked by a unit test).
@@ -37,9 +40,10 @@ struct FrameUniforms {
     // Internal pixels per output pixel (1 = native, 2 = supersampled). Keeps seams, contour
     // lines and macro splats the same size in the final image.
     px_scale: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    // Field heatmap: 0 = off, else 1 + channel (see `FieldView` in config.rs).
+    field_view: u32,
+    field_range: f32,
+    field_opacity: f32,
 };
 // end FrameUniforms
 
@@ -102,6 +106,10 @@ fn sample_bicubic(tex: texture_2d<f32>, world: vec2<f32>, channel: u32) -> Field
     return s;
 }
 
+// Channels 0..8 are E, M0..M7 (also used by `contour_channels`).
+const CH_DENSITY: u32 = 9u;
+const CH_CORPSE: u32 = 10u;
+
 fn sample_channel(ch: u32, world: vec2<f32>) -> FieldSample {
     if (ch == 0u) {
         return sample_bicubic(fine_a_tex, world, 0u);
@@ -109,6 +117,10 @@ fn sample_channel(ch: u32, world: vec2<f32>) -> FieldSample {
         return sample_bicubic(fine_b_tex, world, ch - 1u);
     } else if (ch <= 6u) {
         return sample_bicubic(med_tex, world, ch - 3u);
+    } else if (ch == CH_DENSITY) {
+        return sample_bicubic(fine_a_tex, world, 1u);
+    } else if (ch == CH_CORPSE) {
+        return sample_bicubic(fine_b_tex, world, 3u);
     }
     return sample_bicubic(coarse_tex, world, min(ch - 7u, 1u));
 }
@@ -130,6 +142,14 @@ fn line_alpha(s: FieldSample, world_per_px: f32) -> f32 {
     return coverage * crowding * plateau;
 }
 
+fn world_per_pixel() -> f32 {
+    return u.world_size / (min(u.viewport.x, u.viewport.y) * max(u.zoom, 1e-3));
+}
+
+fn world_at(frag: vec2<f32>) -> vec2<f32> {
+    return u.cam + (frag - 0.5 * u.viewport) * world_per_pixel();
+}
+
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     var palette = array<vec3<f32>, 4>(
@@ -138,9 +158,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         vec3<f32>(0.18, 0.90, 0.85), // cyan-teal
         vec3<f32>(0.86, 0.28, 0.92), // magenta-violet
     );
-    let world_per_internal_px = u.world_size
-        / (min(u.viewport.x, u.viewport.y) * max(u.zoom, 1e-3));
-    let world = u.cam + (frag.xy - 0.5 * u.viewport) * world_per_internal_px;
+    let world_per_internal_px = world_per_pixel();
+    let world = world_at(frag.xy);
 
     var acc = vec4<f32>(0.0);
     for (var slot = 0u; slot < 4u; slot++) {
@@ -153,4 +172,56 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         acc = src + acc * (1.0 - a);
     }
     return acc;
+}
+
+// --- Heatmap -------------------------------------------------------------------------------------
+
+const MODE_BRIGHTFIELD: u32 = 2u;
+
+// Colour stops in sRGB, interpolated in sRGB like the CSS gradient of the dashboard legend.
+// Keep the stops and HEAT_CURVE in sync with dashboard/src/field.ts.
+const DARK_ZERO: vec3<f32> = vec3<f32>(0.027, 0.035, 0.051);
+const LIGHT_ZERO: vec3<f32> = vec3<f32>(0.941, 0.949, 0.929);
+// Values are compressed as asinh(HEAT_CURVE * v / range) / asinh(HEAT_CURVE): typical field
+// values are 10-20x below the peaks and would be invisible on a linear scale.
+const HEAT_CURVE: f32 = 20.0;
+
+fn ramp(zero: vec3<f32>, middle: vec3<f32>, end: vec3<f32>, t: f32) -> vec3<f32> {
+    return select(mix(middle, end, 2.0 * t - 1.0), mix(zero, middle, 2.0 * t), t < 0.5);
+}
+
+fn heat_srgb(value: f32, is_signed: bool) -> vec3<f32> {
+    let x = HEAT_CURVE * value / max(u.field_range, 1e-6);
+    let t = clamp(asinh(x) / asinh(HEAT_CURVE), -1.0, 1.0);
+    if (u.render_mode == MODE_BRIGHTFIELD) {
+        if (!is_signed) {
+            return ramp(LIGHT_ZERO, vec3<f32>(0.365, 0.710, 0.561), vec3<f32>(0.035, 0.278, 0.212), max(t, 0.0));
+        } else if (t < 0.0) {
+            return ramp(LIGHT_ZERO, vec3<f32>(0.451, 0.663, 0.902), vec3<f32>(0.055, 0.227, 0.541), -t);
+        }
+        return ramp(LIGHT_ZERO, vec3<f32>(0.929, 0.627, 0.384), vec3<f32>(0.557, 0.196, 0.016), t);
+    }
+    if (!is_signed) {
+        return ramp(DARK_ZERO, vec3<f32>(0.106, 0.525, 0.400), vec3<f32>(0.914, 0.976, 0.678), max(t, 0.0));
+    } else if (t < 0.0) {
+        return ramp(DARK_ZERO, vec3<f32>(0.129, 0.420, 0.816), vec3<f32>(0.647, 0.863, 1.000), -t);
+    }
+    return ramp(DARK_ZERO, vec3<f32>(0.808, 0.365, 0.078), vec3<f32>(1.000, 0.851, 0.557), t);
+}
+
+fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
+    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+}
+
+@fragment
+fn fs_heat(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let ch = u.field_view - 1u;
+    let is_signed = ch >= 1u && ch <= 8u; // only the morphogens M0..M7 can be negative
+    let value = sample_channel(ch, world_at(frag.xy)).value;
+    return vec4<f32>(srgb_decode(heat_srgb(value, is_signed)), 1.0);
+}
+
+@fragment
+fn fs_value(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(sample_channel(u.field_view - 1u, world_at(frag.xy)).value, 0.0, 0.0, 1.0);
 }

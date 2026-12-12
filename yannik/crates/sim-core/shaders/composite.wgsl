@@ -1,4 +1,5 @@
-// Final composite: LOD crossfade + bloom + contours -> exposure -> ACES -> output encoding.
+// Final composite: LOD crossfade + bloom + contours -> exposure -> ACES -> field heatmap -> output
+// encoding.
 //   fs_linear      : *Srgb targets (hardware encodes)
 //   fs_srgb        : non-sRGB targets (shader encodes)
 //   fs_srgb_box2x  : fs_srgb at half the internal resolution with a linear-light 2x2 box filter
@@ -39,9 +40,10 @@ struct FrameUniforms {
     // Internal pixels per output pixel (1 = native, 2 = supersampled). Keeps seams, contour
     // lines and macro splats the same size in the final image.
     px_scale: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    // Field heatmap: 0 = off, else 1 + channel (see `FieldView` in config.rs).
+    field_view: u32,
+    field_range: f32,
+    field_opacity: f32,
 };
 // end FrameUniforms
 
@@ -49,7 +51,7 @@ struct FrameUniforms {
 @group(0) @binding(1) var linear_sampler: sampler;
 @group(0) @binding(2) var macro_hdr_tex: texture_2d<f32>;
 @group(0) @binding(3) var voronoi_hdr_tex: texture_2d<f32>;
-@group(0) @binding(4) var contour_tex: texture_2d<f32>;
+@group(0) @binding(4) var contour_tex: texture_2d<f32>; // holds the heatmap while it is on
 @group(0) @binding(5) var bloom_tex: texture_2d<f32>;
 
 const MODE_BRIGHTFIELD: u32 = 2u;
@@ -88,8 +90,24 @@ fn macro_coverage(weight: f32) -> f32 {
     return (1.0 - exp(-1.6 * weight)) * (1.0 + 0.10 * log(1.0 + weight)) / max(weight, 1e-4);
 }
 
+// Share of their saturation that cells keep under the field heatmap, so that both stay readable.
+const FIELD_CELL_SATURATION: f32 = 0.35;
+
 // Display-linear colour of one internal pixel.
 fn shade(pixel: vec2<i32>) -> vec3<f32> {
+    let picture = shade_cells(pixel);
+    if (u.field_view == 0u) {
+        return picture;
+    }
+    // Blended after tone mapping, so the colours match the legend.
+    let p = clamp(pixel, vec2<i32>(0), vec2<i32>(u.viewport) - 1);
+    let heat = textureLoad(contour_tex, p, 0).rgb;
+    let grey = vec3<f32>(dot(picture, vec3<f32>(0.2126, 0.7152, 0.0722)));
+    let cells = mix(grey, picture, FIELD_CELL_SATURATION);
+    return mix(cells, heat, clamp(u.field_opacity, 0.0, 1.0));
+}
+
+fn shade_cells(pixel: vec2<i32>) -> vec3<f32> {
     let p = clamp(pixel, vec2<i32>(0), vec2<i32>(u.viewport) - 1);
     let brightfield = u.render_mode == MODE_BRIGHTFIELD;
 

@@ -7,9 +7,9 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use sim_core::config::{
-    CameraState, InitMode, RenderConfig, RenderMode, SensorFrame, SimConfig,
+    CameraState, FieldView, InitMode, RenderConfig, RenderMode, SensorFrame, SimConfig,
 };
-use sim_core::{CellInspectInfo, GpuContext, SimEngine, SimRenderer, SimStats};
+use sim_core::{CellInspectInfo, FieldAutoRange, GpuContext, SimEngine, SimRenderer, SimStats};
 use tracing::{error, info, warn};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -91,6 +91,9 @@ struct ViewerState {
     config: SimConfig,
     camera: CameraState,
     render_cfg: RenderConfig,
+    field_auto_range: FieldAutoRange,
+    /// Field that the F key brings back.
+    last_field: FieldView,
 
     paused: bool,
     step_once: bool,
@@ -200,6 +203,8 @@ impl ViewerState {
             config,
             camera,
             render_cfg: RenderConfig::default(),
+            field_auto_range: FieldAutoRange::default(),
+            last_field: FieldView::M0,
             paused: false,
             step_once: false,
             target_steps_per_sec: 64.0,
@@ -684,6 +689,32 @@ impl ViewerState {
                                             .text("Contour freq"),
                                     );
                                 }
+                                egui::ComboBox::from_label("Field heatmap")
+                                    .selected_text(self.render_cfg.field_view.label())
+                                    .show_ui(ui, |ui| {
+                                        for field in FieldView::ALL {
+                                            ui.selectable_value(
+                                                &mut self.render_cfg.field_view,
+                                                field,
+                                                field.label(),
+                                            );
+                                        }
+                                    });
+                                if self.render_cfg.field_view != FieldView::Off {
+                                    self.last_field = self.render_cfg.field_view;
+                                    ui.add(
+                                        egui::Slider::new(&mut self.render_cfg.field_opacity, 0.0..=1.0)
+                                            .text("Field opacity"),
+                                    );
+                                    ui.checkbox(&mut self.render_cfg.field_auto_range, "Auto range");
+                                    ui.add_enabled(
+                                        !self.render_cfg.field_auto_range,
+                                        egui::Slider::new(&mut self.render_cfg.field_range, 0.01..=300.0)
+                                            .logarithmic(true)
+                                            .text("Field range"),
+                                    );
+                                    ui.small("Blue negative, dark zero, orange positive. Green: never negative.");
+                                }
                             });
 
                         egui::CollapsingHeader::new("Physics, Polarity & Lenia")
@@ -825,7 +856,7 @@ impl ViewerState {
                             });
 
                         ui.separator();
-                        ui.small("Drag: pan | Wheel: zoom | R-click: inspect | Space: pause | Tab: UI | F5: reload WGSL");
+                        ui.small("Drag: pan | Wheel: zoom | R-click: inspect | F: field | Space: pause | Tab: UI | F5: reload WGSL");
                     });
                 });
         }
@@ -928,6 +959,12 @@ impl ViewerState {
         // Zero-copy render of simulation directly to swapchain
         {
             let resources = self.engine.resources();
+            if let Err(e) =
+                self.field_auto_range
+                    .update(&self.renderer, &resources, &mut self.render_cfg)
+            {
+                warn!("Field range error: {e}");
+            }
             self.renderer.render_to_view(
                 &mut encoder,
                 &target_view,
@@ -1076,6 +1113,12 @@ impl ApplicationHandler for ViewerApp {
                         }
                         KeyCode::KeyC => {
                             state.render_cfg.contours_enabled = !state.render_cfg.contours_enabled;
+                        }
+                        KeyCode::KeyF => {
+                            state.render_cfg.field_view = match state.render_cfg.field_view {
+                                FieldView::Off => state.last_field,
+                                _ => FieldView::Off,
+                            };
                         }
                         KeyCode::KeyB => {
                             state.render_cfg.bloom_strength =

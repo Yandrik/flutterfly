@@ -13,11 +13,11 @@ pub use checkpoint::{
     seed_engine_from_genome_bank, transplant_specimen,
 };
 pub use config::{
-    CameraState, InitMode, RenderConfig, RenderMode, SensorFrame, SimConfig,
+    CameraState, FieldView, InitMode, RenderConfig, RenderMode, SensorFrame, SimConfig,
 };
 pub use engine::{CellInspectInfo, EngineState, SimEngine, SimResources};
 pub use eval_map::{EVAL_MAP_SIZE, EvalMap, EvalMapExtractor, Tier0Metrics};
 pub use gpu::{GpuAdapterInfo, GpuContext};
 pub use layout::{Cell, RenderUniforms, SimStats, SimUniforms};
-pub use renderer::{RenderError, SimRenderer};
+pub use renderer::{FieldAutoRange, RenderError, SimRenderer};
 pub use rnn::{MAX_RNN_HIDDEN, RnnShape};

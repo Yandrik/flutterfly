@@ -5,6 +5,7 @@ import { Atlas } from "./atlas";
 import { CameraLink } from "./camera";
 import { Connection, type LinkState } from "./connection";
 import { Drawer } from "./drawer";
+import { FieldLegend } from "./field";
 import { Hud } from "./hud";
 import { Inspector } from "./inspector";
 import type {
@@ -67,6 +68,7 @@ let resumedAt = -Infinity;
 
 const toasts = new Toasts(byId("toasts"));
 const hud = new Hud(byId("hud"), byId("scale"));
+const fieldLegend = new FieldLegend(byId("field-legend"));
 const inspector = new Inspector(byId("inspector"));
 
 const connection = new Connection({
@@ -234,6 +236,7 @@ function onMessage(msg: ServerMessage): void {
       if (camera.onTelemetry(msg.camera, msg.grid_size)) stage.cameraChanged();
       hud.setTelemetry(msg);
       drawer.setTelemetry(msg);
+      fieldLegend.update(msg.render_style);
       break;
     case "status":
       toasts.show(msg.ok ? "ok" : "error", msg.message);
@@ -485,6 +488,9 @@ window.addEventListener("keydown", (e) => {
           break;
         case "c":
           drawer.contours.commit(!drawer.contours.current);
+          break;
+        case "f":
+          drawer.toggleField();
           break;
         case "m":
           drawer.mode.cycle();

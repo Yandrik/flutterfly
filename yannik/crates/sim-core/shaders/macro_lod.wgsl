@@ -37,9 +37,10 @@ struct FrameUniforms {
     // Internal pixels per output pixel (1 = native, 2 = supersampled). Keeps seams, contour
     // lines and macro splats the same size in the final image.
     px_scale: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    // Field heatmap: 0 = off, else 1 + channel (see `FieldView` in config.rs).
+    field_view: u32,
+    field_range: f32,
+    field_opacity: f32,
 };
 // end FrameUniforms
 

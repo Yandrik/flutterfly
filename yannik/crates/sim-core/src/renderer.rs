@@ -1,6 +1,7 @@
 //! Zero-copy WebGPU visualisation of `SimEngine` state (spec.md section 5).
 //!
-//! Pass order: macro splats and/or Voronoi G-buffer + shading -> bloom -> contours -> composite.
+//! Pass order: macro splats and/or Voronoi G-buffer + shading -> bloom -> contours or field heatmap
+//! -> composite.
 //! Passes whose contribution is zero (LOD crossfade weight, disabled bloom/contours) are skipped.
 //!
 //! Screen convention: world +x is right, world +y is down, the camera sits at the viewport centre
@@ -8,13 +9,14 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
-use crate::config::{CameraState, RenderConfig, RenderMode};
+use crate::config::{CameraState, FieldView, RenderConfig, RenderMode};
 use crate::engine::SimResources;
 use crate::layout::{Cell, RenderUniforms};
 
@@ -34,6 +36,10 @@ const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Samples per axis, spread over the whole world, behind `measure_field_range`.
+const RANGE_SAMPLES: u32 = 128;
+const RANGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 
 /// Passes weighted at or below this are skipped (`BLEND_EPS` in bloom.wgsl / composite.wgsl).
 const BLEND_EPS: f32 = 0.001;
@@ -69,7 +75,9 @@ struct FrameUniforms {
     base: RenderUniforms,
     /// Internal pixels per output pixel (2 when supersampling).
     px_scale: f32,
-    _pad: [f32; 3],
+    field_view: u32,
+    field_range: f32,
+    field_opacity: f32,
 }
 
 const _: () = assert!(std::mem::size_of::<FrameUniforms>() == 8 * 16);
@@ -181,6 +189,8 @@ struct Pipelines {
     bloom_blur_h: wgpu::RenderPipeline,
     bloom_blur_v: wgpu::RenderPipeline,
     contours: wgpu::RenderPipeline,
+    field_heat: wgpu::RenderPipeline,
+    field_value: wgpu::RenderPipeline,
     /// Writes the caller's `target_format`.
     composite_target: wgpu::RenderPipeline,
     /// Writes `OFFSCREEN_FORMAT` at internal resolution.
@@ -289,6 +299,14 @@ impl Pipelines {
             bloom_blur_h: pipeline(BLOOM, "blur_h", &layouts.blur, &hdr, None),
             bloom_blur_v: pipeline(BLOOM, "blur_v", &layouts.blur, &hdr, None),
             contours: pipeline(FIELD_CONTOURS, "fs_main", &layouts.contours, &hdr, None),
+            field_heat: pipeline(FIELD_CONTOURS, "fs_heat", &layouts.contours, &hdr, None),
+            field_value: pipeline(
+                FIELD_CONTOURS,
+                "fs_value",
+                &layouts.contours,
+                &[opaque(RANGE_FORMAT)],
+                None,
+            ),
             composite_target: pipeline(
                 COMPOSITE,
                 target_entry,
@@ -324,6 +342,7 @@ struct Targets {
     voronoi_id: wgpu::TextureView,
     voronoi_depth: wgpu::TextureView,
     voronoi_hdr: wgpu::TextureView,
+    /// Contour lines, or the heatmap while a field is shown.
     contour: wgpu::TextureView,
     bloom_a: wgpu::TextureView,
     bloom_b: wgpu::TextureView,
@@ -483,7 +502,8 @@ impl SimRenderer {
         if px >= targets.width || py >= targets.height {
             return None;
         }
-        let frame = frame_uniforms(resources, camera, render_cfg, targets, 1);
+        let size = (targets.width, targets.height);
+        let frame = frame_uniforms(resources, camera, render_cfg, size, 1);
         let uniforms = self.upload_uniforms(&frame);
         let cells = self.cells_bind_group(&uniforms, resources);
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -527,6 +547,69 @@ impl SimRenderer {
             .inspect_err(|err| tracing::warn!("cell pick readback failed: {err}"))
             .ok()?;
         id.checked_sub(1)
+    }
+
+    /// Magnitude of `field` that suits the end of the colour scale: its 99th percentile over the
+    /// whole world, but at least a tenth of the peak, for worlds that are mostly empty.
+    /// `None` if the field is zero everywhere (or `Off`).
+    pub fn measure_field_range(
+        &self,
+        resources: &SimResources<'_>,
+        field: FieldView,
+    ) -> Result<Option<f32>> {
+        if field == FieldView::Off {
+            return Ok(None);
+        }
+        let n = RANGE_SAMPLES;
+        let camera = CameraState::centered(resources.config.grid_size);
+        let cfg = RenderConfig { field_view: field, ..RenderConfig::default() };
+        let uniforms = self.upload_uniforms(&frame_uniforms(resources, &camera, &cfg, (n, n), 1));
+        let usage = wgpu::TextureUsages::COPY_SRC;
+        let target = create_target(&self.device, "field range", n, n, RANGE_FORMAT, usage);
+        let bytes_per_row = padded_bytes_per_row(n); // R32Float and RGBA8 texels are both 4 bytes
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("field range staging"),
+            size: u64::from(bytes_per_row) * u64::from(n),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.create_encoder("field range");
+        fullscreen(
+            &mut encoder,
+            "field_value",
+            &target.create_view(&Default::default()),
+            &self.pipelines.field_value,
+            &self.fields_bind_group(&uniforms, resources),
+        );
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: None,
+                },
+            },
+            target.size(),
+        );
+        self.queue.submit([encoder.finish()]);
+
+        let mut magnitudes: Vec<f32> = self.read_buffer(&staging, |bytes| {
+            bytes
+                .chunks_exact(bytes_per_row as usize)
+                .flat_map(|row| row[..n as usize * 4].chunks_exact(4))
+                .map(|texel| bytemuck::pod_read_unaligned::<f32>(texel).abs())
+                .filter(|v| v.is_finite())
+                .collect()
+        })?;
+        if magnitudes.is_empty() {
+            return Ok(None);
+        }
+        magnitudes.sort_unstable_by(f32::total_cmp);
+        let peak = magnitudes[magnitudes.len() - 1];
+        let p99 = magnitudes[(magnitudes.len() - 1) * 99 / 100];
+        Ok(Some(p99.max(0.1 * peak)).filter(|range| *range > 1e-6))
     }
 
     /// Render at `width * height` and write an sRGB PNG.
@@ -716,6 +799,25 @@ impl SimRenderer {
         self.bind_group("cells", &self.layouts.cells, uniforms, &[(1, cells)])
     }
 
+    fn fields_bind_group(
+        &self,
+        uniforms: &wgpu::Buffer,
+        resources: &SimResources<'_>,
+    ) -> wgpu::BindGroup {
+        use wgpu::BindingResource::TextureView;
+        self.bind_group(
+            "world fields",
+            &self.layouts.contours,
+            uniforms,
+            &[
+                (1, TextureView(resources.fine_a_view)),
+                (2, TextureView(resources.fine_b_view)),
+                (3, TextureView(resources.med_view)),
+                (4, TextureView(resources.coarse_view)),
+            ],
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_frame(
         &self,
@@ -730,7 +832,8 @@ impl SimRenderer {
         use wgpu::BindingResource::{Sampler, TextureView};
 
         let px_scale = if matches!(output, Output::OffscreenBox2x) { 2 } else { 1 };
-        let frame = frame_uniforms(resources, camera, render_cfg, targets, px_scale);
+        let size = (targets.width, targets.height);
+        let frame = frame_uniforms(resources, camera, render_cfg, size, px_scale);
         let uniforms = self.upload_uniforms(&frame);
         let cells = self.cells_bind_group(&uniforms, resources);
 
@@ -782,20 +885,16 @@ impl SimRenderer {
             fullscreen(encoder, "bloom_blur_v", a, &p.bloom_blur_v, &blur(b));
         }
 
-        if render_cfg.contours_enabled {
-            let group = self.bind_group(
-                "field_contours",
-                &self.layouts.contours,
-                &uniforms,
-                &[
-                    (1, TextureView(resources.fine_a_view)),
-                    (2, TextureView(resources.fine_b_view)),
-                    (3, TextureView(resources.med_view)),
-                    (4, TextureView(resources.coarse_view)),
-                ],
-            );
-            let view = &targets.contour;
-            fullscreen(encoder, "field_contours", view, &self.pipelines.contours, &group);
+        let overlay = if frame.field_view != 0 {
+            Some(("field_heat", &self.pipelines.field_heat))
+        } else if render_cfg.contours_enabled {
+            Some(("field_contours", &self.pipelines.contours))
+        } else {
+            None
+        };
+        if let Some((label, pipeline)) = overlay {
+            let group = self.fields_bind_group(&uniforms, resources);
+            fullscreen(encoder, label, &targets.contour, pipeline, &group);
         }
 
         let group = self.bind_group(
@@ -850,19 +949,64 @@ fn frame_uniforms(
     resources: &SimResources<'_>,
     camera: &CameraState,
     render_cfg: &RenderConfig,
-    targets: &Targets,
+    (width, height): (u32, u32),
     px_scale: u32,
 ) -> FrameUniforms {
+    let mut base = RenderUniforms::from_state(resources.config, camera, render_cfg, width, height);
+    if render_cfg.field_view != FieldView::Off {
+        base.contours_enabled = 0; // the heatmap takes their place
+    }
     FrameUniforms {
-        base: RenderUniforms::from_state(
-            resources.config,
-            camera,
-            render_cfg,
-            targets.width,
-            targets.height,
-        ),
+        base,
         px_scale: px_scale as f32,
-        _pad: [0.0; 3],
+        field_view: render_cfg.field_view.as_u32(),
+        field_range: render_cfg.field_range,
+        field_opacity: render_cfg.field_opacity,
+    }
+}
+
+/// Keeps `RenderConfig::field_range` at the level of the shown field while `field_auto_range` is on.
+#[derive(Default)]
+pub struct FieldAutoRange {
+    last: Option<(FieldView, Instant)>,
+}
+
+impl FieldAutoRange {
+    const PERIOD: Duration = Duration::from_millis(500);
+    /// Share of the (logarithmic) distance to a new measurement covered per period.
+    const SMOOTHING: f32 = 0.35;
+
+    /// Call before rendering a frame; measures at most twice a second.
+    pub fn update(
+        &mut self,
+        renderer: &SimRenderer,
+        resources: &SimResources<'_>,
+        render_cfg: &mut RenderConfig,
+    ) -> Result<()> {
+        let field = render_cfg.field_view;
+        if field == FieldView::Off || !render_cfg.field_auto_range {
+            self.last = None;
+            return Ok(());
+        }
+        let following = match self.last {
+            Some((last_field, at)) if last_field == field => {
+                if at.elapsed() < Self::PERIOD {
+                    return Ok(());
+                }
+                true
+            }
+            _ => false,
+        };
+        self.last = Some((field, Instant::now()));
+        if let Some(measured) = renderer.measure_field_range(resources, field)? {
+            let current = render_cfg.field_range.max(1e-6);
+            render_cfg.field_range = if following {
+                current * (measured / current).powf(Self::SMOOTHING)
+            } else {
+                measured
+            };
+        }
+        Ok(())
     }
 }
 
@@ -1042,7 +1186,7 @@ mod tests {
                     n,
                     n,
                     wgpu::TextureFormat::Rgba32Float,
-                    wgpu::TextureUsages::TEXTURE_BINDING,
+                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 )
             });
             let views = fields.each_ref().map(|t| t.create_view(&Default::default()));
@@ -1062,6 +1206,23 @@ mod tests {
                 med_texture: &self.fields[2],
                 coarse_texture: &self.fields[3],
             }
+        }
+
+        /// Overwrites field texture `index` with `texel(x, y)`.
+        fn fill(&self, index: usize, texel: impl Fn(u32, u32) -> [f32; 4]) {
+            let texture = &self.fields[index];
+            let n = texture.width();
+            let data: Vec<[f32; 4]> = (0..n * n).map(|i| texel(i % n, i / n)).collect();
+            self.gpu.queue.write_texture(
+                texture.as_image_copy(),
+                bytemuck::cast_slice(&data),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(n * 16),
+                    rows_per_image: None,
+                },
+                texture.size(),
+            );
         }
 
         fn renderer(&self, format: wgpu::TextureFormat, w: u32, h: u32) -> SimRenderer {
@@ -1159,6 +1320,75 @@ mod tests {
             }
         }
         assert!(renderer.render_to_rgba8(&res, &CameraState::default(), &RenderConfig::default(), 0, 8).is_err());
+    }
+
+    #[test]
+    fn field_range_reads_the_right_channel() {
+        let Some(world) = World::new() else { return };
+        let res = world.resources();
+        let renderer = world.renderer(wgpu::TextureFormat::Rgba8Unorm, 64, 64);
+        for field in FieldView::ALL {
+            assert_eq!(renderer.measure_field_range(&res, field).unwrap(), None, "{field:?}");
+        }
+        world.fill(0, |_, _| [1.0, 2.0, 91.0, 92.0]); // E, D_fine, momentum
+        world.fill(1, |_, _| [3.0, -4.0, 5.0, 6.0]); // M0, M1, M2, corpses
+        world.fill(2, |_, _| [93.0, 7.0, -8.0, 9.0]); // D_med, M3, M4, M5
+        world.fill(3, |_, _| [10.0, -11.0, 94.0, 95.0]); // M6, M7, momentum
+        use FieldView::*;
+        for (field, expected) in [
+            (Energy, 1.0), (Density, 2.0), (M0, 3.0), (M1, 4.0), (M2, 5.0), (Corpse, 6.0),
+            (M3, 7.0), (M4, 8.0), (M5, 9.0), (M6, 10.0), (M7, 11.0),
+        ] {
+            let range = renderer.measure_field_range(&res, field).unwrap().unwrap();
+            assert!((range - expected).abs() < 1e-4, "{field:?}: {range}");
+        }
+        assert_eq!(renderer.measure_field_range(&res, Off).unwrap(), None);
+
+        // A lone spot covering under 1 % of the world still sets the scale.
+        world.fill(1, |x, y| [if x < 5 && y < 5 { 10.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
+        let range = renderer.measure_field_range(&res, M0).unwrap().unwrap();
+        assert!((0.9..1.1).contains(&range), "{range}");
+    }
+
+    #[test]
+    fn heatmap_shows_sign_wraps_and_mutes_the_cells() {
+        let Some(world) = World::new() else { return };
+        let res = world.resources();
+        let mut renderer = world.renderer(wgpu::TextureFormat::Rgba8Unorm, 64, 64);
+        let camera = CameraState::centered(G);
+        let off = renderer
+            .render_to_rgba8(&res, &camera, &RenderConfig::default(), 64, 64)
+            .unwrap();
+
+        // M0: positive in the left half, negative in the right half.
+        world.fill(1, |x, _| [if x < G / 2 { 2.0 } else { -2.0 }, 0.0, 0.0, 0.0]);
+        let cfg = |field_view, field_opacity| RenderConfig {
+            field_view,
+            field_opacity,
+            field_range: 2.0,
+            contours_enabled: false,
+            ..RenderConfig::default()
+        };
+        let mut render = |cfg: &RenderConfig, camera: &CameraState| {
+            renderer.render_to_rgba8(&res, camera, cfg, 64, 64).unwrap()
+        };
+        let image = render(&cfg(FieldView::M0, 1.0), &camera);
+        assert_eq!(pixel(&image, 64, 16, 8), [255, 217, 142, 255]);
+        assert_eq!(pixel(&image, 64, 48, 8), [165, 220, 255, 255]);
+        // Centred on the seam, the halves swap sides.
+        let seam = CameraState { cx: 0.0, cy: 32.0, zoom: 1.0 };
+        let wrapped = render(&cfg(FieldView::M0, 1.0), &seam);
+        assert_eq!(pixel(&wrapped, 64, 16, 8), [165, 220, 255, 255]);
+        assert_eq!(pixel(&wrapped, 64, 48, 8), [255, 217, 142, 255]);
+        // Contour settings do not matter while a field is shown.
+        let with_contours = RenderConfig { contours_enabled: true, ..cfg(FieldView::M0, 1.0) };
+        assert_eq!(render(&with_contours, &camera), image);
+
+        // At zero opacity only the desaturated green cell is left.
+        let [r0, g0, b0, _] = pixel(&off, 64, 32, 32);
+        let [r, g, b, _] = pixel(&render(&cfg(FieldView::M0, 0.0), &camera), 64, 32, 32);
+        assert!(g > r && g > b, "keeps its hue: {:?}", [r, g, b]);
+        assert!(g - r.max(b) < g0 - r0.max(b0), "{:?} vs {:?}", [r, g, b], [r0, g0, b0]);
     }
 
     #[test]

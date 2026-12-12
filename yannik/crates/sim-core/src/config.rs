@@ -363,6 +363,65 @@ impl SimConfig {
     }
 }
 
+/// World field shown as a heatmap by `SimRenderer`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldView {
+    #[default]
+    Off,
+    /// Nutrient E.
+    Energy,
+    M0,
+    M1,
+    M2,
+    M3,
+    M4,
+    M5,
+    M6,
+    M7,
+    Density,
+    Corpse,
+}
+
+impl FieldView {
+    pub const ALL: [Self; 12] = [
+        Self::Off,
+        Self::Energy,
+        Self::M0,
+        Self::M1,
+        Self::M2,
+        Self::M3,
+        Self::M4,
+        Self::M5,
+        Self::M6,
+        Self::M7,
+        Self::Density,
+        Self::Corpse,
+    ];
+
+    /// 0 = off, otherwise 1 + the channel index in field_contours.wgsl.
+    pub fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Energy => "Food",
+            Self::M0 => "M0 (short range)",
+            Self::M1 => "M1 (short range)",
+            Self::M2 => "M2 (short range)",
+            Self::M3 => "M3 (medium range)",
+            Self::M4 => "M4 (medium range)",
+            Self::M5 => "M5 (medium range)",
+            Self::M6 => "M6 (long range)",
+            Self::M7 => "M7 (long range)",
+            Self::Density => "Cell density",
+            Self::Corpse => "Corpses",
+        }
+    }
+}
+
 /// Interactive camera state over the toroidal world [0, G) x [0, G).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -435,6 +494,14 @@ pub struct RenderConfig {
     pub contour_channels: [u32; 4],
     /// Macro LOD additive splat intensity for zoom < 4x.
     pub macro_gain: f32,
+    /// Field shown as a heatmap over desaturated cells; hides the contours while it is on.
+    pub field_view: FieldView,
+    /// Heatmap opacity: 0 = cells only, 1 = field only.
+    pub field_opacity: f32,
+    /// Let `FieldAutoRange` keep `field_range` at the level of the shown field.
+    pub field_auto_range: bool,
+    /// Field magnitude at the end of the colour scale.
+    pub field_range: f32,
 }
 
 impl Default for RenderConfig {
@@ -455,6 +522,10 @@ impl Default for RenderConfig {
             // Coarse M7 (outer olive), Coarse M6 (mid blue), Med M3 (cyan), Fine M0 (tight magenta)
             contour_channels: [8, 7, 4, 1],
             macro_gain: 0.95,
+            field_view: FieldView::Off,
+            field_opacity: 0.55,
+            field_auto_range: true,
+            field_range: 1.0,
         }
     }
 }

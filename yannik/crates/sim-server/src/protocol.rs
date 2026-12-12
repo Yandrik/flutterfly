@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sim_core::config::{CameraState, RenderConfig, RenderMode, SensorFrame, SimConfig};
+use sim_core::config::{CameraState, FieldView, RenderConfig, RenderMode, SensorFrame, SimConfig};
 use sim_core::{CellInspectInfo, CheckpointMeta, read_checkpoint_meta};
 
 /// 4-byte little-endian magic `"FLFR"` (`0x52464C46`).
@@ -173,6 +173,11 @@ pub struct RenderStyleSnapshot {
     pub bokeh_gamma: f32,
     pub seam_strength: f32,
     pub macro_gain: f32,
+    pub field_view: FieldView,
+    pub field_opacity: f32,
+    pub field_auto_range: bool,
+    /// Field magnitude at the end of the heatmap's colour scale.
+    pub field_range: f32,
 }
 
 impl From<&RenderConfig> for RenderStyleSnapshot {
@@ -188,6 +193,10 @@ impl From<&RenderConfig> for RenderStyleSnapshot {
             bokeh_gamma: r.bokeh_gamma,
             seam_strength: r.seam_strength,
             macro_gain: r.macro_gain,
+            field_view: r.field_view,
+            field_opacity: r.field_opacity,
+            field_auto_range: r.field_auto_range,
+            field_range: r.field_range,
         }
     }
 }
@@ -320,6 +329,10 @@ pub enum ClientMessage {
         bokeh_gamma: Option<f32>,
         seam_strength: Option<f32>,
         macro_gain: Option<f32>,
+        field_view: Option<FieldView>,
+        field_opacity: Option<f32>,
+        field_auto_range: Option<bool>,
+        field_range: Option<f32>,
     },
     UpdatePhysics {
         sensor_frame: Option<SensorFrame>,

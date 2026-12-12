@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use jpeg_encoder::{ColorType, Encoder};
 use sim_core::config::{CameraState, RenderConfig, SimConfig};
 use sim_core::{
-    CellInspectInfo, EvalMapExtractor, GpuContext, SimEngine, SimRenderer, SimStats,
+    CellInspectInfo, EvalMapExtractor, FieldAutoRange, GpuContext, SimEngine, SimRenderer, SimStats,
     export_specimen, load_checkpoint, load_genome_bank, save_checkpoint,
     seed_engine_from_genome_bank, transplant_specimen,
 };
@@ -217,6 +217,7 @@ fn run_worker_thread(
     };
     let mut camera = CameraState::centered(config.grid_size);
     let mut render_cfg = RenderConfig::default();
+    let mut field_auto_range = FieldAutoRange::default();
     let mut paused = false;
     let mut step_once = false;
 
@@ -334,6 +335,9 @@ fn run_worker_thread(
             let quality = pinned_quality.unwrap_or(adaptive_quality).clamp(70, 96);
 
             let res = engine.resources();
+            if let Err(e) = field_auto_range.update(&renderer, &res, &mut render_cfg) {
+                warn!(gpu = gpu_id, "Field range error: {e}");
+            }
             match renderer.render_to_rgba8(
                 &res,
                 &camera,
@@ -543,6 +547,10 @@ fn handle_client_command(
             bokeh_gamma,
             seam_strength,
             macro_gain,
+            field_view,
+            field_opacity,
+            field_auto_range,
+            field_range,
         } => {
             if let Some(v) = mode {
                 render_cfg.mode = v;
@@ -573,6 +581,18 @@ fn handle_client_command(
             }
             if let Some(v) = macro_gain {
                 render_cfg.macro_gain = v.clamp(0.05, 6.0);
+            }
+            if let Some(v) = field_view {
+                render_cfg.field_view = v;
+            }
+            if let Some(v) = field_opacity {
+                render_cfg.field_opacity = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = field_auto_range {
+                render_cfg.field_auto_range = v;
+            }
+            if let Some(v) = field_range {
+                render_cfg.field_range = v.clamp(0.001, 500.0);
             }
             *force_render = true;
             None

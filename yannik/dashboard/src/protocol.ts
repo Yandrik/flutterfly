@@ -2,6 +2,20 @@
 
 export type RenderMode = "stained_glass" | "voronoi_dome" | "brightfield";
 export type SensorFrame = "polarity" | "cartesian";
+/** World field shown as a heatmap: food, morphogens M0..M7, cell density or corpses. */
+export type FieldView =
+  | "off"
+  | "energy"
+  | "m0"
+  | "m1"
+  | "m2"
+  | "m3"
+  | "m4"
+  | "m5"
+  | "m6"
+  | "m7"
+  | "density"
+  | "corpse";
 
 export interface Camera {
   cx: number;
@@ -20,6 +34,11 @@ export interface RenderStyle {
   bokeh_gamma: number;
   seam_strength: number;
   macro_gain: number;
+  field_view: FieldView;
+  field_opacity: number;
+  field_auto_range: boolean;
+  /** Field magnitude at the end of the heatmap's colour scale. */
+  field_range: number;
 }
 
 export interface Physics {

@@ -152,6 +152,30 @@ export class Segmented<T extends string | number> extends Control<T> {
   }
 }
 
+/** Dropdown for choices that are too many for `Segmented`. */
+export class Select<T extends string> extends Control<T> {
+  readonly el: HTMLElement;
+  private readonly select: HTMLSelectElement;
+
+  constructor(
+    label: string,
+    options: readonly (readonly [value: T, label: string])[],
+    value: T,
+    onChange: (v: T) => void,
+  ) {
+    super(value, onChange);
+    const id = `select-${nextId++}`;
+    this.select = h("select", { id }, ...options.map(([v, text]) => h("option", { value: v }, text)));
+    this.select.addEventListener("change", () => this.commit(this.select.value as T));
+    this.el = h("div", { class: "field" }, h("label", { for: id }, label), this.select);
+    this.paint();
+  }
+
+  protected paint(): void {
+    this.select.value = this.value;
+  }
+}
+
 /** Replaces a select's options, keeping the selection when it still exists. */
 export function fillSelect(
   select: HTMLSelectElement,

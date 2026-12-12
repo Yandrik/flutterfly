@@ -101,6 +101,12 @@ Measured with the `search` preset (250k target population) on an RTX 4090:
 
 Genomes are stored in two buffers of at most 2 GiB each, which limits the 1M preset to 48 neurons (40 with `--dense`).
 
+#### Field heatmap
+
+**Visualization → Field heatmap** (or `F`) shows one world field over the cells, which keep 35 % of their colour saturation: food, one of the eight signals M0–M7, cell density or corpses. Signals are blue where negative, dark at zero and orange where positive; the other fields run from dark to light green. Contours are hidden meanwhile.
+
+The legend gives the values. The scale is compressed (`asinh`), because typical values are far below the peaks, and by default its range follows the 99th percentile of the field over the whole world. Turn off **Auto range** to hold the scale and compare over time. Like the other view settings, it applies to everyone watching that GPU.
+
 ### 2. Native Desktop Viewer (`sim-viewer`)
 
 Interactive `winit` + `egui` desktop viewer with live physics sliders, click-to-inspect, and WGSL shader hot-reload:

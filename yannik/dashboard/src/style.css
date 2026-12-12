@@ -64,7 +64,7 @@ h2, h3, p, dl, dd { margin: 0; }
   color: var(--ink);
 }
 
-#hud, #scale, #inspector, #drawer, #drawer-toggle, .toast {
+#hud, #scale, #field-legend, #inspector, #drawer, #drawer-toggle, .toast {
   background: var(--panel);
   border: 1px solid var(--line);
   backdrop-filter: blur(16px) saturate(1.2);
@@ -81,7 +81,7 @@ h2, h3, p, dl, dd { margin: 0; }
   border-radius: var(--radius);
   pointer-events: none;
 }
-.hud-hidden #hud, .hud-hidden #scale { display: none; }
+.hud-hidden :is(#hud, #scale, #field-legend) { display: none; }
 #hud header { display: flex; gap: 9px; align-items: baseline; }
 #hud header > div { min-width: 0; }
 #hud header strong {
@@ -150,6 +150,22 @@ h2, h3, p, dl, dd { margin: 0; }
   border-width: 0 1.5px 1.5px;
 }
 
+#field-legend {
+  position: fixed;
+  left: 14px;
+  bottom: 56px;
+  width: 260px;
+  padding: 9px 12px;
+  border-radius: var(--radius);
+  pointer-events: none;
+}
+#field-legend[hidden] { display: none; }
+#field-legend header { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+#field-legend .note { font-size: 12px; color: var(--ink-3); }
+.legend-bar { height: 9px; margin: 7px 0 4px; border-radius: 2px; box-shadow: 0 0 0 1px var(--line-strong); }
+.legend-ticks { display: flex; justify-content: space-between; font: 11px var(--mono); color: var(--ink-2); }
+.legend-ticks [hidden] { display: none; }
+
 /* --- Drawer ------------------------------------------------------------------------------ */
 
 #drawer {
@@ -207,6 +223,8 @@ h2, h3, p, dl, dd { margin: 0; }
 #drawer .note { color: var(--ink-3); font-size: 12px; overflow-wrap: anywhere; }
 #drawer .note:empty { display: none; }
 
+.subgroup { display: grid; gap: 10px; padding-left: 10px; border-left: 2px solid var(--line-strong); }
+.subgroup[hidden] { display: none; }
 .row { display: flex; gap: 8px; }
 .row > * { flex: 1 1 0; min-width: 0; }
 .field { display: grid; gap: 5px; }
@@ -392,7 +410,7 @@ kbd {
 /* --- Cinema mode -------------------------------------------------------------------------- */
 
 .cinema-button { display: flex; align-items: center; justify-content: center; gap: 9px; width: 100%; margin-top: 18px; }
-.cinema-mode :is(#modes, #notice, #hud, #scale, #inspector, #drawer, #drawer-toggle, #specimen),
+.cinema-mode :is(#modes, #notice, #hud, #scale, #field-legend, #inspector, #drawer, #drawer-toggle, #specimen),
 .cinema-mode .toast:not(.toast-hint) { display: none; }
 .toast-hint { padding: 7px 14px; color: var(--ink-2); animation: hint 2.8s ease-in forwards; }
 @keyframes hint { 0%, 60% { opacity: 1; } 100% { opacity: 0; } }
