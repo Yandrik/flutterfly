@@ -2,6 +2,8 @@
 **/*.rs.bk
 *.flf
 *.flgb
+*.flsp
+*.flm
 *.mp4
 *.png
 *.jpg

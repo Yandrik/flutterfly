@@ -1,0 +1,634 @@
+mod protocol;
+mod video;
+mod worker;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use clap::{Parser, Subcommand, ValueEnum};
+use futures_util::{SinkExt, StreamExt};
+use sim_core::GpuContext;
+use sim_core::config::RenderMode;
+use tokio::sync::oneshot;
+use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
+use tracing::{info, warn};
+
+use crate::protocol::{
+    ClientMessage, ServerMessage, builtin_presets, list_checkpoints, pack_binary_frame,
+    resolve_preset,
+};
+use crate::video::{HeadlessRunArgs, RenderVideoArgs, export_video, run_headless_trial};
+use crate::worker::{GpuWorkerHandle, WorkerCommand};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "sim-server",
+    about = "Flutterfly multi-GPU WebGPU server, headless runner, and supersampled video exporter"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliRenderMode {
+    StainedGlass,
+    VoronoiDome,
+    Brightfield,
+}
+
+impl From<CliRenderMode> for RenderMode {
+    fn from(m: CliRenderMode) -> Self {
+        match m {
+            CliRenderMode::StainedGlass => RenderMode::StainedGlass,
+            CliRenderMode::VoronoiDome => RenderMode::VoronoiDome,
+            CliRenderMode::Brightfield => RenderMode::Brightfield,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// List detected hardware WebGPU/Vulkan adapters.
+    ListGpus,
+
+    /// Run multi-GPU live simulation + ACK-gated WebSocket streaming server.
+    Serve {
+        /// Comma-separated GPU indices (e.g. `0,1,2`) or `auto` for all discrete GPUs.
+        #[arg(long, default_value = "auto")]
+        gpus: String,
+
+        /// HTTP/WebSocket bind address (use 0.0.0.0:8080 for LAN/Tailscale).
+        #[arg(long, default_value = "0.0.0.0:8080")]
+        bind: SocketAddr,
+
+        /// Initial preset (`search`, `clonal`, `hero_1m`, `dense_2m`, or JSON path).
+        #[arg(long, default_value = "search")]
+        preset: String,
+
+        /// Base random seed (each GPU worker adds its gpu_id if multiple GPUs are started).
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+
+        /// Default target simulation steps/sec per worker.
+        #[arg(long, default_value_t = 64.0)]
+        target_sps: f32,
+
+        /// Directory for saving & listing `.flf` checkpoints.
+        #[arg(long, default_value = "./checkpoints")]
+        checkpoints_dir: PathBuf,
+
+        /// Static web dashboard build directory (`dashboard/dist`).
+        #[arg(long)]
+        dashboard_dir: Option<PathBuf>,
+    },
+
+    /// Export a 2x supersampled H.264 BT.709 MP4 video via ffmpeg.
+    Render {
+        /// Preset name, JSON config path, or `.flf` checkpoint path.
+        #[arg(long, default_value = "clonal")]
+        input: String,
+
+        /// Optional seed override (ignored when loading a `.flf` checkpoint).
+        #[arg(long)]
+        seed: Option<u64>,
+
+        /// Output `.mp4` path.
+        #[arg(long)]
+        output: PathBuf,
+
+        /// Hardware GPU index.
+        #[arg(long, default_value_t = 0)]
+        gpu: usize,
+
+        /// Warmup ticks before frame 0.
+        #[arg(long, default_value_t = 1000)]
+        warmup_ticks: u32,
+
+        /// Number of output video frames.
+        #[arg(long, default_value_t = 180)]
+        frames: u32,
+
+        /// Simulation ticks advanced between consecutive video frames.
+        #[arg(long, default_value_t = 4)]
+        ticks_per_frame: u32,
+
+        /// Output video framerate.
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
+
+        /// Output video width.
+        #[arg(long, default_value_t = 1080)]
+        width: u32,
+
+        /// Output video height.
+        #[arg(long, default_value_t = 1080)]
+        height: u32,
+
+        /// Disable 2x supersampling (default: enabled).
+        #[arg(long, default_value_t = false)]
+        no_supersample: bool,
+
+        /// Starting zoom factor.
+        #[arg(long, default_value_t = 1.0)]
+        zoom_start: f32,
+
+        /// Ending zoom factor.
+        #[arg(long, default_value_t = 12.0)]
+        zoom_end: f32,
+
+        /// Shading mode.
+        #[arg(long, value_enum, default_value_t = CliRenderMode::StainedGlass)]
+        mode: CliRenderMode,
+
+        /// Disable log-field contours.
+        #[arg(long, default_value_t = false)]
+        no_contours: bool,
+
+        /// libx264 CRF quality (lower = higher quality).
+        #[arg(long, default_value_t = 16)]
+        crf: u32,
+    },
+
+    /// Run a headless seeded trial and dump 256x256 `.flm` eval maps + `metrics.jsonl`.
+    Run {
+        /// Preset name or JSON config path.
+        #[arg(long, default_value = "search")]
+        preset: String,
+
+        /// Optional seed override.
+        #[arg(long)]
+        seed: Option<u64>,
+
+        /// Hardware GPU index.
+        #[arg(long, default_value_t = 0)]
+        gpu: usize,
+
+        /// Total ticks to simulate.
+        #[arg(long, default_value_t = 2000)]
+        ticks: u32,
+
+        /// Dump a 256x256 `.flm` eval map every N ticks.
+        #[arg(long, default_value_t = 200)]
+        eval_interval: u32,
+
+        /// Output directory (e.g. `/dev/shm/run_001`).
+        #[arg(long)]
+        out_dir: PathBuf,
+
+        /// Also save final `.flf` checkpoint.
+        #[arg(long, default_value_t = false)]
+        save_checkpoint: bool,
+
+        /// Also save final 1x macro PNG preview.
+        #[arg(long, default_value_t = false)]
+        save_preview_png: bool,
+    },
+}
+
+struct AppState {
+    workers: HashMap<usize, Arc<GpuWorkerHandle>>,
+    gpu_order: Vec<usize>,
+    checkpoints_dir: PathBuf,
+}
+
+fn parse_gpu_indices(spec: &str) -> Result<Vec<usize>> {
+    let adapters = GpuContext::list_adapters();
+    anyhow::ensure!(!adapters.is_empty(), "No WebGPU/Vulkan adapters found");
+
+    if spec.eq_ignore_ascii_case("auto") {
+        let discrete: Vec<usize> = adapters
+            .iter()
+            .filter(|a| a.device_type == "DiscreteGpu")
+            .map(|a| a.index)
+            .collect();
+        if !discrete.is_empty() {
+            return Ok(discrete);
+        }
+        return Ok(vec![0]);
+    }
+
+    let mut out = Vec::new();
+    for tok in spec.split(',') {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idx: usize = trimmed
+            .parse()
+            .with_context(|| format!("Invalid GPU index '{trimmed}'"))?;
+        anyhow::ensure!(
+            idx < adapters.len(),
+            "Requested GPU {idx}, but only {} adapter(s) detected: {:?}",
+            adapters.len(),
+            adapters
+                .iter()
+                .map(|a| format!("[{}] {}", a.index, a.name))
+                .collect::<Vec<_>>()
+        );
+        if !out.contains(&idx) {
+            out.push(idx);
+        }
+    }
+    anyhow::ensure!(!out.is_empty(), "At least one GPU index must be specified");
+    Ok(out)
+}
+
+fn detect_dashboard_dir(explicit: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p);
+    }
+    let candidates = [
+        PathBuf::from("dashboard/dist"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dashboard/dist"),
+    ];
+    candidates.into_iter().find(|p| p.join("index.html").is_file())
+}
+
+async fn api_gpus(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let list: Vec<_> = state
+        .gpu_order
+        .iter()
+        .filter_map(|id| state.workers.get(id).map(|w| w.summary()))
+        .collect();
+    axum::Json(list)
+}
+
+async fn api_presets() -> impl IntoResponse {
+    axum::Json(builtin_presets())
+}
+
+async fn api_checkpoints(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let dir = state.checkpoints_dir.clone();
+    let list = tokio::task::spawn_blocking(move || list_checkpoints(&dir))
+        .await
+        .unwrap_or_default();
+    axum::Json(list)
+}
+
+async fn api_eval_map(
+    Path(gpu_id): Path<usize>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let Some(worker) = state.workers.get(&gpu_id) else {
+        return (StatusCode::NOT_FOUND, format!("Unknown GPU worker {gpu_id}")).into_response();
+    };
+    let (tx, rx) = oneshot::channel();
+    if worker
+        .cmd_tx
+        .send(WorkerCommand::ExtractEvalMap { reply_tx: tx })
+        .is_err()
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, "GPU worker offline").into_response();
+    }
+    match rx.await {
+        Ok(Ok(bytes)) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            )],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Eval map channel closed").into_response(),
+    }
+}
+
+async fn ws_gpu(
+    Path(gpu_id): Path<usize>,
+    State(state): State<Arc<AppState>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let Some(worker) = state.workers.get(&gpu_id).cloned() else {
+        return (StatusCode::NOT_FOUND, format!("Unknown GPU worker {gpu_id}")).into_response();
+    };
+    ws.on_upgrade(move |socket| handle_ws_session(socket, worker))
+}
+
+/// Manages one browser client's bidirectional WebSocket session with strict ACK backpressure
+/// (max 2 frames in flight per spec.md Section 6).
+async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let mut frame_rx = worker.frame_tx.subscribe();
+    let mut telemetry_rx = worker.telemetry_tx.subscribe();
+
+    worker.active_viewers.fetch_add(1, Ordering::Relaxed);
+    worker.ready_viewers.fetch_add(1, Ordering::Relaxed);
+    let _ = worker.cmd_tx.send(WorkerCommand::ForceFrame);
+    let mut is_ready_counted = true;
+
+    // Immediately send latest telemetry snapshot on connect so UI populates without delay.
+    if let Some(msg) = worker.latest_telemetry() {
+        if let Ok(text) = serde_json::to_string(&msg) {
+            let _ = ws_tx.send(Message::Text(text.into())).await;
+        }
+    }
+
+    let mut next_seq: u32 = 1;
+    let mut last_sent_seq: u32 = 0;
+    let mut last_acked_seq: u32 = 0;
+    let mut last_send_time = Instant::now();
+    let mut stall_check = tokio::time::interval(Duration::from_millis(500));
+
+    loop {
+        tokio::select! {
+            // 1. Incoming JSON commands & frame ACKs from browser
+            incoming = ws_rx.next() => {
+                let Some(Ok(msg)) = incoming else {
+                    break;
+                };
+                match msg {
+                    Message::Text(text) => {
+                        match serde_json::from_str::<ClientMessage>(&text) {
+                            Ok(ClientMessage::FrameAck { seq }) => {
+                                if seq > last_acked_seq {
+                                    last_acked_seq = seq;
+                                }
+                                let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
+                                if in_flight < 2 && !is_ready_counted {
+                                    worker.ready_viewers.fetch_add(1, Ordering::Relaxed);
+                                    is_ready_counted = true;
+                                }
+                            }
+                            Ok(cmd) => {
+                                let needs_reply = matches!(
+                                    cmd,
+                                    ClientMessage::LoadJob { .. }
+                                        | ClientMessage::SaveCheckpoint { .. }
+                                        | ClientMessage::InspectPixel { .. }
+                                );
+                                if needs_reply {
+                                    let (reply_tx, reply_rx) = oneshot::channel();
+                                    let _ = worker.cmd_tx.send(WorkerCommand::Client {
+                                        msg: cmd,
+                                        reply_tx: Some(reply_tx),
+                                    });
+                                    if let Ok(resp) = reply_rx.await {
+                                        if let Ok(json) = serde_json::to_string(&resp) {
+                                            if ws_tx.send(Message::Text(json.into())).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let _ = worker.cmd_tx.send(WorkerCommand::Client {
+                                        msg: cmd,
+                                        reply_tx: None,
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                let err_msg = ServerMessage::Status {
+                                    ok: false,
+                                    message: format!("Invalid command JSON: {e}"),
+                                };
+                                if let Ok(json) = serde_json::to_string(&err_msg) {
+                                    let _ = ws_tx.send(Message::Text(json.into())).await;
+                                }
+                            }
+                        }
+                    }
+                    Message::Close(_) => break,
+                    Message::Ping(payload) => {
+                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // 2. Outgoing Channel 2 binary JPEG frames (strict max 2 in flight!)
+            frame_res = frame_rx.recv() => {
+                match frame_res {
+                    Ok(frame) => {
+                        let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
+                        if in_flight >= 2 {
+                            continue;
+                        }
+                        let seq = next_seq;
+                        next_seq = next_seq.wrapping_add(1).max(1);
+                        let payload = pack_binary_frame(
+                            frame.tick,
+                            seq,
+                            frame.width,
+                            frame.height,
+                            &frame.jpeg,
+                        );
+                        if ws_tx.send(Message::Binary(Bytes::from(payload))).await.is_err() {
+                            break;
+                        }
+                        last_sent_seq = seq;
+                        last_send_time = Instant::now();
+                        if last_sent_seq.saturating_sub(last_acked_seq) >= 2 && is_ready_counted {
+                            worker.ready_viewers.fetch_sub(1, Ordering::Relaxed);
+                            is_ready_counted = false;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+
+            // 3. Outgoing Channel 1 JSON telemetry
+            tele_res = telemetry_rx.recv() => {
+                match tele_res {
+                    Ok(msg) => {
+                        if let Ok(json) = serde_json::to_string(&msg) {
+                            if ws_tx.send(Message::Text(json.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+
+            // 4. Safety recovery if a browser tab throttled background JS timers and dropped an ACK.
+            _ = stall_check.tick() => {
+                let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
+                if in_flight >= 2 && last_send_time.elapsed() > Duration::from_secs(3) {
+                    last_acked_seq = last_sent_seq.saturating_sub(1);
+                    if !is_ready_counted {
+                        worker.ready_viewers.fetch_add(1, Ordering::Relaxed);
+                        is_ready_counted = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if is_ready_counted {
+        worker.ready_viewers.fetch_sub(1, Ordering::Relaxed);
+    }
+    worker.active_viewers.fetch_sub(1, Ordering::Relaxed);
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,naga=warn,wgpu_core=warn,wgpu_hal=warn")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::ListGpus => {
+            for info in GpuContext::list_adapters() {
+                println!(
+                    "[{}] {} ({}, {}, driver {}) max_storage={} MiB",
+                    info.index,
+                    info.name,
+                    info.backend,
+                    info.device_type,
+                    info.driver_info,
+                    info.max_storage_buffer_binding_size / (1024 * 1024),
+                );
+            }
+            Ok(())
+        }
+        Commands::Render {
+            input,
+            seed,
+            output,
+            gpu,
+            warmup_ticks,
+            frames,
+            ticks_per_frame,
+            fps,
+            width,
+            height,
+            no_supersample,
+            zoom_start,
+            zoom_end,
+            mode,
+            no_contours,
+            crf,
+        } => {
+            export_video(RenderVideoArgs {
+                input,
+                seed,
+                output,
+                gpu,
+                warmup_ticks,
+                frames,
+                ticks_per_frame,
+                fps,
+                width,
+                height,
+                supersample: !no_supersample,
+                zoom_start,
+                zoom_end,
+                mode: mode.into(),
+                contours: !no_contours,
+                crf,
+            })
+        }
+        Commands::Run {
+            preset,
+            seed,
+            gpu,
+            ticks,
+            eval_interval,
+            out_dir,
+            save_checkpoint,
+            save_preview_png,
+        } => run_headless_trial(HeadlessRunArgs {
+            preset,
+            seed,
+            gpu,
+            ticks,
+            eval_interval,
+            out_dir,
+            save_checkpoint,
+            save_preview_png,
+        }),
+        Commands::Serve {
+            gpus,
+            bind,
+            preset,
+            seed,
+            target_sps,
+            checkpoints_dir,
+            dashboard_dir,
+        } => {
+            std::fs::create_dir_all(&checkpoints_dir)?;
+            let gpu_indices = parse_gpu_indices(&gpus)?;
+            let mut workers = HashMap::new();
+            for &gpu_id in &gpu_indices {
+                let cfg = resolve_preset(&preset, Some(seed.wrapping_add(gpu_id as u64)))?;
+                let handle = Arc::new(GpuWorkerHandle::spawn(
+                    gpu_id,
+                    cfg,
+                    checkpoints_dir.clone(),
+                    target_sps,
+                )?);
+                workers.insert(gpu_id, handle);
+            }
+
+            let state = Arc::new(AppState {
+                workers,
+                gpu_order: gpu_indices.clone(),
+                checkpoints_dir,
+            });
+
+            let mut app = Router::new()
+                .route("/api/gpus", get(api_gpus))
+                .route("/api/presets", get(api_presets))
+                .route("/api/checkpoints", get(api_checkpoints))
+                .route("/api/gpu/{id}/eval-map", get(api_eval_map))
+                .route("/ws/gpu/{id}", get(ws_gpu))
+                .layer(CorsLayer::permissive())
+                .with_state(state.clone());
+
+            if let Some(dist_dir) = detect_dashboard_dir(dashboard_dir) {
+                info!(dir = ?dist_dir, "Serving static dashboard UI");
+                let index_html = dist_dir.join("index.html");
+                let serve_dir = ServeDir::new(&dist_dir).fallback(ServeFile::new(index_html));
+                app = app.fallback_service(serve_dir);
+            } else {
+                warn!("No dashboard/dist directory found — serving API/WebSocket endpoints only");
+            }
+
+            let listener = tokio::net::TcpListener::bind(bind)
+                .await
+                .with_context(|| format!("Failed to bind HTTP/WS server on {bind}"))?;
+            info!(
+                addr = %bind,
+                gpus = ?gpu_indices,
+                "Flutterfly sim-server listening"
+            );
+
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = tokio::signal::ctrl_c().await;
+                    info!("Received Ctrl-C, shutting down GPU workers");
+                    for worker in state.workers.values() {
+                        let _ = worker.cmd_tx.send(WorkerCommand::Shutdown);
+                    }
+                })
+                .await?;
+
+            Ok(())
+        }
+    }
+}
