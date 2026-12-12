@@ -5,7 +5,7 @@
 // Field order mirrors `SimUniforms` in layout.rs.
 struct SimUniforms {
     grid_size: u32, med_size: u32, coarse_size: u32, max_cells: u32,
-    weights_half_slots: u32, tick: u32, seed_lo: u32, seed_hi: u32,
+    coarse_diff_passes: u32, tick: u32, seed_lo: u32, seed_hi: u32,
     target_pop: u32, sensor_frame: u32, num_oases: u32, birth_rotation: u32,
     cell_diameter_texels: f32, dt: f32, diff_fine: f32, diff_med: f32,
     diff_coarse: f32, decay_energy: f32, decay_density: f32, decay_momentum: f32,
@@ -591,7 +591,6 @@ fn update_cell(slot: u32) {
     let gain = credit * eta_pos;
     let toxic = credit * eta_neg;
     let basal = u.cost_basal * (1.0 + u.cost_age_factor * cell.age) * dt;
-    let net_rate = (gain - toxic - basal) / max(0.25 * u.uptake_max * dt, EPS);
 
     // --- Polarity ----------------------------------------------------------------------------
     let speed_max = max(u.max_speed * dc, EPS);
@@ -621,8 +620,9 @@ fn update_cell(slot: u32) {
     let g1 = weber(vec2<f32>(fb.dx.y, fb.dy.y), fb.v.y, LEN_FINE);
     let g3 = weber(vec2<f32>(md.dx.y, md.dy.y), md.v.y, LEN_MED);
     let g4 = weber(vec2<f32>(md.dx.z, md.dy.z), md.v.z, LEN_MED);
-    let g6 = weber(vec2<f32>(co.dx.x, co.dy.x), co.v.x, LEN_COARSE);
-    let g7 = weber(vec2<f32>(co.dx.y, co.dy.y), co.v.y, LEN_COARSE);
+    let len_coarse = LEN_COARSE * sqrt(f32(max(u.coarse_diff_passes, 1u)));
+    let g6 = weber(vec2<f32>(co.dx.x, co.dy.x), co.v.x, len_coarse);
+    let g7 = weber(vec2<f32>(co.dx.y, co.dy.y), co.v.y, len_coarse);
     let flow_vec = softsign2(flow * 2.0);
 
     let m_fine = softsign4(fb.v);

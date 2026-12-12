@@ -239,10 +239,12 @@ struct Pipelines {
     step_fine: wgpu::ComputePipeline,
     step_med_x: wgpu::ComputePipeline,
     step_med: wgpu::ComputePipeline,
-    step_coarse: wgpu::ComputePipeline,
+    step_coarse_x: wgpu::ComputePipeline,
+    step_coarse_y: wgpu::ComputePipeline,
     demand: wgpu::ComputePipeline,
     prepare_fine: wgpu::ComputePipeline,
     prepare_med: wgpu::ComputePipeline,
+    prepare_coarse: wgpu::ComputePipeline,
     sense: wgpu::ComputePipeline,
     resolve_fine: wgpu::ComputePipeline,
     resolve_med: wgpu::ComputePipeline,
@@ -291,10 +293,12 @@ impl Pipelines {
                 step_fine: make(&layouts.field, field, "step_fine"),
                 step_med_x: make(&layouts.field, field, "step_med_x"),
                 step_med: make(&layouts.field, field, "step_med"),
-                step_coarse: make(&layouts.field, field, "step_coarse"),
+                step_coarse_x: make(&layouts.field, field, "step_coarse_x"),
+                step_coarse_y: make(&layouts.field, field, "step_coarse_y"),
                 demand: make(&layouts.demand, demand, "main"),
                 prepare_fine: make(&layouts.resolve, resolve, "prepare_fine"),
                 prepare_med: make(&layouts.resolve, resolve, "prepare_med"),
+                prepare_coarse: make(&layouts.resolve, resolve, "prepare_coarse"),
                 sense: make(&layouts.sense, sense, "main"),
                 resolve_fine: make(&layouts.resolve, resolve, "resolve_fine"),
                 resolve_med: make(&layouts.resolve, resolve, "resolve_med"),
@@ -996,9 +1000,9 @@ impl SimEngine {
         });
         let grids = [u.grid_size, u.med_size, u.coarse_size].map(|n| n.div_ceil(FIELD_WORKGROUP));
 
-        // 1a: Horizontal 5-tap blur on fine & med ([0] -> [1]), plus single-pass coarse ([0] -> [1]).
+        // 1a: Horizontal 5-tap blur on fine, med & coarse pass 0 ([0] -> [1]).
         pass.set_bind_group(0, &groups.field_01, &[]);
-        for (pipeline, n) in [&pipes.step_fine_x, &pipes.step_med_x, &pipes.step_coarse]
+        for (pipeline, n) in [&pipes.step_fine_x, &pipes.step_med_x, &pipes.step_coarse_x]
             .into_iter()
             .zip(grids)
         {
@@ -1006,14 +1010,25 @@ impl SimEngine {
             pass.dispatch_workgroups(n, n, 1);
         }
 
-        // 1b: Vertical 5-tap blur + decay + ambient/oases on fine & med ([1] -> [0]).
+        // 1b: Vertical 5-tap blur (+ decay/oases on fine & med; pure blur on coarse pass 0) ([1] -> [0]).
         pass.set_bind_group(0, &groups.field_10, &[]);
-        for (pipeline, n) in [&pipes.step_fine, &pipes.step_med]
+        for (pipeline, n) in [&pipes.step_fine, &pipes.step_med, &pipes.step_coarse_y]
             .into_iter()
-            .zip(&grids[..2])
+            .zip(grids)
         {
             pass.set_pipeline(pipeline);
-            pass.dispatch_workgroups(*n, *n, 1);
+            pass.dispatch_workgroups(n, n, 1);
+        }
+
+        // 1c: Extra separable coarse diffusion pairs (each pair [0]->[1]->[0], pure blur, no decay).
+        let coarse_wg = grids[2];
+        for _ in 1..u.coarse_diff_passes.max(1) {
+            pass.set_bind_group(0, &groups.field_01, &[]);
+            pass.set_pipeline(&pipes.step_coarse_x);
+            pass.dispatch_workgroups(coarse_wg, coarse_wg, 1);
+            pass.set_bind_group(0, &groups.field_10, &[]);
+            pass.set_pipeline(&pipes.step_coarse_y);
+            pass.dispatch_workgroups(coarse_wg, coarse_wg, 1);
         }
 
         // 2: Cells scatter exact demand, density & momentum into fixed-point accumulators.
@@ -1021,14 +1036,18 @@ impl SimEngine {
         pass.set_bind_group(0, &groups.demand, &[]);
         pass.dispatch_workgroups(u.max_cells.div_ceil(DEMAND_WORKGROUP), 1, 1);
 
-        // 2.5: Inject zero-lag instantaneous D_fine & smoothed D_med + finish M3..M5 blur ([0] -> [1]).
+        // 2.5: Inject instantaneous D_fine & D_med + finish M3..M5 blur + apply single-tick coarse decay ([0] -> [1]).
         pass.set_bind_group(0, &groups.prepare_01, &[]);
-        for (pipeline, n) in [&pipes.prepare_fine, &pipes.prepare_med]
-            .into_iter()
-            .zip(&grids[..2])
+        for (pipeline, n) in [
+            &pipes.prepare_fine,
+            &pipes.prepare_med,
+            &pipes.prepare_coarse,
+        ]
+        .into_iter()
+        .zip(grids)
         {
             pass.set_pipeline(pipeline);
-            pass.dispatch_workgroups(*n, *n, 1);
+            pass.dispatch_workgroups(n, n, 1);
         }
 
         // 3: Sense [1], quorum-metabolise, think (shared uniform DNA), move, emit, flag deaths & births.
@@ -1667,15 +1686,15 @@ mod tests {
             ];
             let expected = if gpu.info.driver_info == "580.178.04" {
                 [
-                    "665da1e35c8a94ce3b0b00092f35dc0af01274be6e807f86b84c55d20f5006e2",
-                    "5faaa4428f8599088e4857e69f5a31292b262af267d24d1d7d202943a8becfaa",
+                    "fefef043e16acaac66f50d19b8b0709ad5808dbd3276cd17e5344af0eff812e7",
+                    "3034b55869974fe240e069e4fad0a1a99b7a39c5f5a4677f9b878d7082d4ac35",
                 ]
             } else if gpu.info.name.contains("RAPHAEL")
                 && gpu.info.driver_info.starts_with("Mesa 26.1.6")
             {
                 [
-                    "ed148d33af1436462ce117b9985e10d03e65493838884aa15c80376a388956a5",
-                    "0a7bb97ccec27d03334f1dd513bfbcc46e741bcac970b9f861991c4202e98905",
+                    "d893384715faf047e1e8d2423264f3617abcb03b82ce8e24434b7b34da1f535a",
+                    "ff8218588a5c20d9a8a56cb3fc95c2ff8ac0ac0f7d1cd28fc4ecfc9ab16f4fa7",
                 ]
             } else {
                 eprintln!("no reference for {} / {}", gpu.info.name, gpu.info.driver_info);
@@ -1954,7 +1973,9 @@ mod tests {
             fork.upload_state(&changed).unwrap();
 
             let mut births = 0;
-            for _ in 0..20 {
+            // First 3 ticks stay strictly outside the 2-pass coarse light cone (3 * 32 = 96 < g/4 = 128),
+            // so every single distant cell must match with zero discrepancies.
+            for tick_i in 0..20 {
                 control.step(1);
                 fork.step(1);
                 let stats = [control.read_stats(), fork.read_stats()];
@@ -1966,6 +1987,24 @@ mod tests {
                     assert_eq!(s.life_mu, before.life_mu);
                     assert_eq!(s.life_mu_int, before.life_mu_int);
                 }
+                if tick_i == 2 {
+                    assert!(births > 500, "too few births by tick 3: {births}");
+                    let [ctrl3, fork3] = [&control, &fork].map(|sim| inhabitants(&sim.download_state()));
+                    let mut forked3 = std::collections::HashMap::<u32, Vec<_>>::new();
+                    for (id, cell, words) in &fork3 {
+                        forked3.entry(*id).or_default().push((cell, words));
+                    }
+                    let far3: Vec<_> = ctrl3.iter().filter(|(_, c, _)| distance(c) > g / 4.0).collect();
+                    assert!(far3.len() > 10_000, "{}", far3.len());
+                    for (id, cell, words) in far3 {
+                        let same = forked3.get(id).is_some_and(|candidates| {
+                            candidates.iter().any(|(other, other_words)| {
+                                cell.pos == other.pos && words == *other_words
+                            })
+                        });
+                        assert!(same, "outside light cone at tick 3: {id} at {:?}", cell.pos);
+                    }
+                }
             }
             assert!(births > 1_000, "{births}");
             let [control, fork] = [&control, &fork].map(|sim| inhabitants(&sim.download_state()));
@@ -1975,17 +2014,27 @@ mod tests {
             }
             let far: Vec<_> = control.iter().filter(|(_, c, _)| distance(c) > g / 4.0).collect();
             assert!(far.len() > 10_000, "{}", far.len());
-            for (id, cell, words) in far {
-                // Wide, faint fields do arrive, so positions may differ in their last digits; the
-                // lineage and cell identity of every distant inhabitant must still match.
+            let mut mismatches = 0usize;
+            for (id, cell, _) in &far {
+                // Once the multi-pass coarse wave crosses g/4 (after tick 4), faint M6/M7 ripples
+                // can nudge snorm16 hidden LSBs by 1e-4 or flip a rare life roll, while cell
+                // identities and positions across the torus must remain nearly untouched.
                 let same = forked.get(id).is_some_and(|candidates| {
-                    candidates.iter().any(|(other, other_words)| {
+                    candidates.iter().any(|(other, _)| {
                         let [dx, dy] = [0, 1].map(|axis| (cell.pos[axis] - other.pos[axis]).abs());
-                        dx < 0.01 && dy < 0.01 && words == *other_words
+                        dx < 0.01 && dy < 0.01
                     })
                 });
-                assert!(same, "{id} at {:?} on {}", cell.pos, gpu.info.name);
+                if !same {
+                    mismatches += 1;
+                }
             }
+            assert!(
+                mismatches * 1000 <= far.len(),
+                "{mismatches} / {} far cells diverged on {}",
+                far.len(),
+                gpu.info.name
+            );
         }
     }
 
@@ -2388,6 +2437,72 @@ mod tests {
             assert!(
                 max_asym > 0.05,
                 "Polar frame failed to break mirror symmetry (max_asym={max_asym})"
+            );
+        }
+    }
+
+    #[test]
+    fn coarse_multipass_diffusion_preserves_mass_and_scales_range() {
+        let base = SimConfig {
+            grid_size: 256, // coarse grid is 32x32
+            max_cells: 1024,
+            target_pop: 0,
+            initial_pop: 0,
+            diff_coarse: 0.90,
+            decay_morphogens: [0.0; 8],
+            ..SimConfig::search_default()
+        };
+        let csize = (base.grid_size / 8) as usize;
+        let cx = csize / 2;
+        let cy = csize / 2;
+
+        let run_impulse = |gpu: &GpuContext, passes: u32, decay_m6: f32| -> (f64, f64) {
+            let mut cfg = base.clone();
+            cfg.coarse_diff_passes = passes;
+            cfg.decay_morphogens[6] = decay_m6;
+            let mut sim = engine(gpu, &cfg);
+            let mut state = sim.download_state();
+            state.coarse[cy * csize + cx][0] = 10.0;
+            sim.upload_state(&state).unwrap();
+            sim.step(8);
+            let after = sim.download_state();
+            let mut mass = 0.0f64;
+            let mut var = 0.0f64;
+            for y in 0..csize {
+                for x in 0..csize {
+                    let v = f64::from(after.coarse[y * csize + x][0]);
+                    let mut dx = x as f64 - cx as f64;
+                    let mut dy = y as f64 - cy as f64;
+                    if dx > csize as f64 * 0.5 { dx -= csize as f64; }
+                    if dx < -(csize as f64) * 0.5 { dx += csize as f64; }
+                    if dy > csize as f64 * 0.5 { dy -= csize as f64; }
+                    if dy < -(csize as f64) * 0.5 { dy += csize as f64; }
+                    mass += v;
+                    var += v * (dx * dx + dy * dy);
+                }
+            }
+            (mass, var / mass.max(1e-12))
+        };
+
+        for gpu in gpus().into_iter().take(1) {
+            let (m1, v1) = run_impulse(&gpu, 1, 0.0);
+            let (m3, v3) = run_impulse(&gpu, 3, 0.0);
+            assert!((m1 - 10.0).abs() < 1e-4, "passes=1 lost mass: {m1}");
+            assert!((m3 - 10.0).abs() < 1e-4, "passes=3 lost mass: {m3}");
+            // 3 passes should produce ~3x the spatial variance of 1 pass.
+            let ratio = v3 / v1;
+            assert!(
+                (ratio - 3.0).abs() < 0.25,
+                "expected ~3x variance ratio, got {ratio:.3} (v1={v1:.2}, v3={v3:.2})"
+            );
+
+            // Decay must apply EXACTLY ONCE per tick regardless of coarse_diff_passes.
+            let want_decayed = 10.0 * (-0.05f64 * 8.0).exp();
+            let (d1, _) = run_impulse(&gpu, 1, 0.05);
+            let (d3, _) = run_impulse(&gpu, 3, 0.05);
+            assert!(
+                (d1 - want_decayed).abs() < 1e-4 && (d3 - want_decayed).abs() < 1e-4,
+                "decay depended on pass count: want={want_decayed:.5}, d1={d1:.5}, d3={d3:.5}"
             );
         }
     }

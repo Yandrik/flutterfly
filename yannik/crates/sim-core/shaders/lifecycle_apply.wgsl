@@ -6,7 +6,7 @@
 // Field order mirrors `SimUniforms` in layout.rs.
 struct SimUniforms {
     grid_size: u32, med_size: u32, coarse_size: u32, max_cells: u32,
-    weights_half_slots: u32, tick: u32, seed_lo: u32, seed_hi: u32,
+    coarse_diff_passes: u32, tick: u32, seed_lo: u32, seed_hi: u32,
     target_pop: u32, sensor_frame: u32, num_oases: u32, birth_rotation: u32,
     cell_diameter_texels: f32, dt: f32, diff_fine: f32, diff_med: f32,
     diff_coarse: f32, decay_energy: f32, decay_density: f32, decay_momentum: f32,

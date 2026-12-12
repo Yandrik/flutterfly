@@ -99,8 +99,10 @@ pub struct SimConfig {
     pub diff_fine: f32,
     /// Per-tick 9-tap blur blend factor [0..1] for medium grid (D_med, M3..M5).
     pub diff_med: f32,
-    /// Per-tick 9-tap blur blend factor [0..1] for coarse grid (M6..M7, P_coarse).
+    /// Per-tick 5-tap separable blur blend factor [0..1] for coarse grid (M6..M7, P_coarse).
     pub diff_coarse: f32,
+    /// Number of separable 5-tap coarse diffusion passes per tick (1..=8; default 2 for ~100-170 texel M6/M7 range).
+    pub coarse_diff_passes: u32,
     /// Decay rate per tick for nutrient energy E.
     pub decay_energy: f32,
     /// Decay rate per tick for fine/med density fields.
@@ -257,6 +259,7 @@ impl SimConfig {
             diff_fine: 0.90,
             diff_med: 0.88,
             diff_coarse: 0.90,
+            coarse_diff_passes: 2,
             decay_energy: 0.008,
             decay_density: 0.55,
             decay_momentum: 0.35,
@@ -442,6 +445,11 @@ impl SimConfig {
             0.5 * self.homeo_kp * self.homeo_beta < 0.95,
             "PI loop gain 0.5 * homeo_kp * homeo_beta ({}) must be < 0.95 for stability",
             0.5 * self.homeo_kp * self.homeo_beta
+        );
+        anyhow::ensure!(
+            (1..=8).contains(&self.coarse_diff_passes),
+            "coarse_diff_passes ({}) must be in [1, 8]",
+            self.coarse_diff_passes
         );
         self.rnn_shape()?;
         Ok(())

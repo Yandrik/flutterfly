@@ -139,8 +139,8 @@ pub struct SimUniforms {
     pub coarse_size: u32,
     pub max_cells: u32,
 
-    // vec4 #1: sharding & tick
-    pub weights_half_slots: u32,
+    // vec4 #1: coarse passes & tick
+    pub coarse_diff_passes: u32,
     pub tick: u32,
     pub seed_lo: u32,
     pub seed_hi: u32,
@@ -264,7 +264,7 @@ impl SimUniforms {
             coarse_size: cfg.grid_size / 8,
             max_cells: cfg.max_cells,
 
-            weights_half_slots: 0,
+            coarse_diff_passes: cfg.coarse_diff_passes,
             tick,
             seed_lo,
             seed_hi,

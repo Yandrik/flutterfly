@@ -7,7 +7,7 @@
 // Field order mirrors `SimUniforms` in layout.rs.
 struct SimUniforms {
     grid_size: u32, med_size: u32, coarse_size: u32, max_cells: u32,
-    weights_half_slots: u32, tick: u32, seed_lo: u32, seed_hi: u32,
+    coarse_diff_passes: u32, tick: u32, seed_lo: u32, seed_hi: u32,
     target_pop: u32, sensor_frame: u32, num_oases: u32, birth_rotation: u32,
     cell_diameter_texels: f32, dt: f32, diff_fine: f32, diff_med: f32,
     diff_coarse: f32, decay_energy: f32, decay_density: f32, decay_momentum: f32,
@@ -164,6 +164,17 @@ fn prepare_med(@builtin(global_invocation_id) gid: vec3<u32>) {
     let blur = mid * 0.25 + edges * 0.125 + corners * 0.0625;
     let morph = mix(mid.yzw, blur.yzw, clamp(u.diff_med, 0.0, 1.0));
     textureStore(med_out, c, vec4<f32>(max(d_med, 0.0), morph));
+}
+
+// Pass 2.5c ([0] -> [1]): apply single-tick exponential decay once to coarse (M6, M7, P_coarse)
+// after `coarse_diff_passes` pure separable blur pairs in Pass 1, staging coarse on [1] for sense.
+@compute @workgroup_size(8, 8)
+fn prepare_coarse(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= u.coarse_size || gid.y >= u.coarse_size) { return; }
+    let c = vec2<i32>(gid.xy);
+    let v = textureLoad(coarse_in, c, 0);
+    let rate = vec4<f32>(u.decay_m6, u.decay_m7, u.decay_momentum, u.decay_momentum);
+    textureStore(coarse_out, c, v * exp(-max(rate, vec4<f32>(0.0)) * u.dt));
 }
 
 @compute @workgroup_size(8, 8)

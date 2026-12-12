@@ -1,14 +1,15 @@
 // Pass 1: separable 5-tap binomial diffusion + exponential decay on the persistent grids, plus
 // thermostat-scaled ambient & oasis nutrient replenishment on E.
 //
-// `step_fine_x` and `step_med_x` run [0] -> [1] (horizontal pass); `step_fine` and `step_med` run
-// [1] -> [0] (vertical pass + decay + oases); `step_coarse` runs [0] -> [1] in one 3x3 pass.
+// `step_fine_x`, `step_med_x`, and `step_coarse_x` run [0] -> [1] (horizontal 5-tap pass);
+// `step_fine` and `step_med` run [1] -> [0] (vertical 5-tap pass + decay + oases);
+// `step_coarse_y` runs [1] -> [0] (pure vertical 5-tap pass; coarse decay runs once in `prepare_coarse`).
 
 // BEGIN COMMON (identical in all six compute shaders; enforced by a unit test in engine.rs)
 // Field order mirrors `SimUniforms` in layout.rs.
 struct SimUniforms {
     grid_size: u32, med_size: u32, coarse_size: u32, max_cells: u32,
-    weights_half_slots: u32, tick: u32, seed_lo: u32, seed_hi: u32,
+    coarse_diff_passes: u32, tick: u32, seed_lo: u32, seed_hi: u32,
     target_pop: u32, sensor_frame: u32, num_oases: u32, birth_rotation: u32,
     cell_diameter_texels: f32, dt: f32, diff_fine: f32, diff_med: f32,
     diff_coarse: f32, decay_energy: f32, decay_density: f32, decay_momentum: f32,
@@ -116,21 +117,6 @@ fn diffuse_y5(t: texture_2d<f32>, c: vec2<i32>, n: i32, amount: f32) -> vec4<f32
     return mix(mid, blur, clamp(amount, 0.0, 1.0));
 }
 
-// Centre texel blended toward its 3x3 binomial blur ([1,2,1]/4 in x and y).
-fn diffuse(t: texture_2d<f32>, c: vec2<i32>, n: i32, amount: f32) -> vec4<f32> {
-    let xm = wrap1(c.x - 1, n);
-    let xp = wrap1(c.x + 1, n);
-    let ym = wrap1(c.y - 1, n);
-    let yp = wrap1(c.y + 1, n);
-    let mid = textureLoad(t, c, 0);
-    let edges = textureLoad(t, vec2<i32>(xm, c.y), 0) + textureLoad(t, vec2<i32>(xp, c.y), 0)
-        + textureLoad(t, vec2<i32>(c.x, ym), 0) + textureLoad(t, vec2<i32>(c.x, yp), 0);
-    let corners = textureLoad(t, vec2<i32>(xm, ym), 0) + textureLoad(t, vec2<i32>(xp, ym), 0)
-        + textureLoad(t, vec2<i32>(xm, yp), 0) + textureLoad(t, vec2<i32>(xp, yp), 0);
-    let blur = mid * 0.25 + edges * 0.125 + corners * 0.0625;
-    return mix(mid, blur, clamp(amount, 0.0, 1.0));
-}
-
 fn decay(rate: vec4<f32>) -> vec4<f32> {
     return exp(-max(rate, vec4<f32>(0.0)) * u.dt);
 }
@@ -205,12 +191,18 @@ fn step_med(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(med_out, c, v);
 }
 
+// Pure 5-tap separable horizontal coarse blur ([0] -> [1], no decay).
 @compute @workgroup_size(8, 8)
-fn step_coarse(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn step_coarse_x(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= u.coarse_size || gid.y >= u.coarse_size) { return; }
     let c = vec2<i32>(gid.xy);
-    // (M6, M7, P_coarse_x, P_coarse_y)
-    let v = diffuse(coarse_in, c, i32(u.coarse_size), u.diff_coarse)
-        * decay(vec4<f32>(u.decay_m6, u.decay_m7, u.decay_momentum, u.decay_momentum));
-    textureStore(coarse_out, c, v);
+    textureStore(coarse_out, c, diffuse_x5(coarse_in, c, i32(u.coarse_size), u.diff_coarse));
+}
+
+// Pure 5-tap separable vertical coarse blur ([1] -> [0], no decay; decay runs once in prepare_coarse).
+@compute @workgroup_size(8, 8)
+fn step_coarse_y(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= u.coarse_size || gid.y >= u.coarse_size) { return; }
+    let c = vec2<i32>(gid.xy);
+    textureStore(coarse_out, c, diffuse_y5(coarse_in, c, i32(u.coarse_size), u.diff_coarse));
 }
