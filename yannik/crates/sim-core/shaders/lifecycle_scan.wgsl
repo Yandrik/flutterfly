@@ -23,9 +23,9 @@ struct SimUniforms {
     lysis_corpse_amount: f32, max_cell_energy: f32, drag: f32, max_speed: f32,
     motor_strength: f32, chirality_scale: f32, polarity_relax: f32, lenia_dog_weight: f32,
     lenia_strength: f32, lenia_sigma: f32, crowd_max: f32, crowd_repulsion: f32,
-    emit_strength: f32, mutations_per_genome: f32, mutation_step_i8: f32, trait_mutation_sigma: f32,
+    emit_strength: f32, turnover_rate: f32, homeo_beta: f32, homeo_kp: f32,
     epigenetic_asym_sigma: f32, lineage_drift_prob: f32, num_scan_blocks: u32, num_super_blocks: u32,
-    quorum_km: f32, pad_u0: f32, pad_u1: f32, pad_u2: f32,
+    quorum_km: f32, homeo_ki: f32, crowd_birth_inhibit: f32, energy_birth_weight: f32,
 }
 
 // 64-byte cell slot, mirrors `Cell` in layout.rs.
@@ -74,7 +74,8 @@ fn wrap1(i: i32, n: i32) -> i32 {
 struct Stats {
     live_count: u32, free_count: u32, birth_requests: u32, births_accepted: u32,
     deaths_this_tick: u32, non_finite_count: u32, speed_sum_fixed: u32, energy_sum_fixed: u32,
-    pop_ema: f32, oasis_power_eff: f32, ambient_energy_eff: f32, pad1: u32,
+    pop_ema: f32, oasis_power_eff: f32, ambient_energy_eff: f32, life_mu: f32,
+    life_mu_int: f32, pad0: u32, pad1: u32, pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> u: SimUniforms;
@@ -194,10 +195,29 @@ fn scan_super_sums(@builtin(local_invocation_index) t: u32) {
         let free_count = total.x;
         let requests = total.y;
         let accepted = min(free_count, requests);
+        let live_count = u.max_cells - free_count + accepted;
         stats.free_count = free_count;
         stats.birth_requests = requests;
         stats.births_accepted = accepted;
-        stats.live_count = u.max_cells - free_count + accepted;
+        stats.live_count = live_count;
+        // Zero-delay PI homeostatic controller: uses the exact post-lifecycle live count so the
+        // next tick's sense pass sees the updated `life_mu` with zero tick lag. Skipped verbatim
+        // when both gains are 0 (`freeze_homeostasis()`).
+        if (u.turnover_rate > 0.0 && (u.homeo_kp > 0.0 || u.homeo_ki > 0.0)) {
+            let target_n = max(f32(u.target_pop), 1.0);
+            let err = (f32(live_count) - target_n) / target_n;
+            let inv_r = 1.0 / max(u.turnover_rate * u.dt, 1e-3);
+            let prop = clamp(u.homeo_kp * inv_r * err, -6.0, 6.0);
+            let mu_unsat = stats.life_mu_int + prop;
+            let sat_hi = mu_unsat >= 6.0 && err > 0.0;
+            let sat_lo = mu_unsat <= -6.0 && err < 0.0;
+            var mu_int = stats.life_mu_int;
+            if (!sat_hi && !sat_lo && abs(prop) < 2.5) {
+                mu_int = clamp(mu_int + clamp(u.homeo_ki * inv_r * err, -0.35, 0.35), -6.0, 6.0);
+            }
+            stats.life_mu_int = mu_int;
+            stats.life_mu = clamp(mu_int + prop, -8.0, 8.0);
+        }
         indirect[0] = (accepted + APPLY_WORKGROUP_SIZE - 1u) / APPLY_WORKGROUP_SIZE;
         indirect[1] = 1u;
         indirect[2] = 1u;

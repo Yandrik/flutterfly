@@ -188,7 +188,7 @@ impl Layouts {
             sense: make(
                 "cell_sense_rnn",
                 &[
-                    Uniform, Uniform, Rw, Tex, Tex, Tex, Tex, Rw, Rw, Rw, Rw, Rw, Rw, Rw,
+                    Uniform, Uniform, Rw, Tex, Tex, Tex, Tex, Rw, Rw, Rw, Rw, Rw, Rw, Rw, Ro,
                 ],
             ),
             resolve: make(
@@ -570,6 +570,7 @@ impl GpuState {
                 buf(&birth_flag),
                 buf(&stats),
                 buf(&hidden_ext),
+                buf(&cell_ids),
             ],
         );
         let bind_groups = BindGroups {
@@ -853,6 +854,14 @@ impl SimEngine {
         self.config.oasis_power = stats.oasis_power_eff;
         self.config.ambient_energy = stats.ambient_energy_eff;
         self.config.thermostat_gamma = 0.0;
+    }
+
+    /// Freezes both the nutrient thermostat and the PI homeostatic threshold `life_mu` so forked
+    /// worlds can be compared for strict causal locality without global feedback.
+    pub fn freeze_homeostasis(&mut self) {
+        self.freeze_supply();
+        self.config.homeo_kp = 0.0;
+        self.config.homeo_ki = 0.0;
     }
 
     /// Restarts from tick 0 with `config`, sampling a fresh deterministic `WorldGenome` from `config.seed`.
@@ -1656,15 +1665,15 @@ mod tests {
             ];
             let expected = if gpu.info.driver_info == "580.178.04" {
                 [
-                    "094f55e774ebbad2e7c317019746109c3e708cf261939f7f999ab85304afdfd7",
-                    "2aeb40a2de93fbbd38597e27e271aa63c05b36a828f4fb72b7b1903e6e2bcc85",
+                    "2ee78dfe2dd9e90d98cf057f26ba55d7af871be700dfae9143a55cbe55afcf3a",
+                    "84d17628d0f27821915ac066a52e4dccb9dc7705e5df9cb46faca474fd19a1ad",
                 ]
             } else if gpu.info.name.contains("RAPHAEL")
                 && gpu.info.driver_info.starts_with("Mesa 26.1.6")
             {
                 [
-                    "6dbdd246c3969bdda43880216db6f9cf2a959b756465fd245337e611a5d0f595",
-                    "30eadfaaff3a71b2a0a6e59fafb471f3eb5b74e5c4664a15a46d7f050c8d7735",
+                    "7363f77009623929b5adc364250a8767d761b67437ef057f6026204b6a3af678",
+                    "4e6d0f89b05c161b2c6a9c7cc36de48e53ca25e4262ca75451667bbf3f586b34",
                 ]
             } else {
                 eprintln!("no reference for {} / {}", gpu.info.name, gpu.info.driver_info);
@@ -1691,6 +1700,7 @@ mod tests {
             for cfg in larger_networks().into_iter().chain([small()]) {
                 let cfg = SimConfig {
                     divide_threshold: 0.01,
+                    turnover_rate: 0.0,
                     ..cfg
                 };
                 let shape = cfg.rnn_shape().unwrap();
@@ -1699,6 +1709,10 @@ mod tests {
                 let at = shape.offsets();
                 let in_floats = at.w_rec as usize * 4;
                 state.genome.weights[..in_floats].fill(0.0);
+                // Center the division readout bias so ~half of cells divide deterministically.
+                if let Some(last) = state.genome.weights.last_mut() {
+                    *last = 0.0;
+                }
                 sim.upload_state(&state).unwrap();
                 sim.step(1);
                 let after = sim.download_state();
@@ -1856,7 +1870,7 @@ mod tests {
             let mut control = engine(&gpu, &SimConfig::search_default());
             control.step(400);
             let before = control.read_stats();
-            control.freeze_supply();
+            control.freeze_homeostasis();
             let state = control.download_state();
 
             // Births fill the lowest free slots first, so a death down there shifts all of them.
@@ -1870,7 +1884,8 @@ mod tests {
                 x.hypot(y)
             };
             let mut changed = state.clone();
-            changed.cells[victim].energy = -1.0;
+            changed.cells[victim].flags_color &= !ALIVE_BIT;
+            changed.cells[victim].energy = 0.0;
             let mut fork = engine(&gpu, control.config());
             fork.upload_state(&changed).unwrap();
 
@@ -1884,6 +1899,8 @@ mod tests {
                     assert_eq!(s.births_refused(), 0);
                     assert_eq!(s.oasis_power_eff, before.oasis_power_eff);
                     assert_eq!(s.ambient_energy_eff, before.ambient_energy_eff);
+                    assert_eq!(s.life_mu, before.life_mu);
+                    assert_eq!(s.life_mu_int, before.life_mu_int);
                 }
             }
             assert!(births > 1_000, "{births}");
@@ -1940,7 +1957,7 @@ mod tests {
                 for c in alive(&state) {
                     assert!(c.pos.iter().all(|v| (0.0..g).contains(v)), "{:?}", c.pos);
                     assert!((c.polarity[0].hypot(c.polarity[1]) - 1.0).abs() < 1e-3);
-                    assert!(c.energy > 0.0 && c.energy <= cfg.max_cell_energy);
+                    assert!(c.energy >= 0.0 && c.energy <= cfg.max_cell_energy);
                 }
             }
         }
@@ -1960,6 +1977,7 @@ mod tests {
             cost_move: 0.0,
             cost_emit: 0.0,
             divide_cost: 0.0,
+            lysis_energy_fraction: 1.0,
             max_cell_energy: 1e6,
             ..small()
         };
@@ -2024,9 +2042,15 @@ mod tests {
                 ambient_energy: 0.04,
                 affinity_bias: -0.20,
                 quorum_km: 0.0,
+                turnover_rate: 0.0,
                 ..SimConfig::search_default()
             };
             let mut sim = engine(&gpu, &hot);
+            let mut hot_genome = sim.genome().clone();
+            if let Some(last) = hot_genome.weights.last_mut() {
+                *last = 1.2;
+            }
+            sim.set_genome(hot_genome).unwrap();
             sim.step(300);
             let s = sim.read_stats();
             assert_eq!(s.non_finite_count, 0);
@@ -2054,6 +2078,7 @@ mod tests {
                 quorum_km: 0.80,
                 affinity_bias: 0.55,
                 initial_energy: 0.8,
+                turnover_rate: 0.0,
                 ..SimConfig::search_default()
             };
             let mut void_sim = engine(&gpu, &lonely);
@@ -2065,6 +2090,97 @@ mod tests {
                 "lone cells in void should starve under strict quorum, got {}",
                 vs.live_count
             );
+        }
+    }
+
+    #[test]
+    fn homeostatic_turnover_regulates_population_under_adversarial_drives() {
+        let base = SimConfig {
+            grid_size: 128,
+            max_cells: 18_000,
+            target_pop: 12_000,
+            initial_pop: 8_000,
+            turnover_rate: 0.02,
+            homeo_beta: 2.5,
+            homeo_kp: 0.40,
+            homeo_ki: 0.05,
+            crowd_birth_inhibit: 0.5,
+            energy_birth_weight: 0.0,
+            ..SimConfig::search_default()
+        };
+        let shape = base.rnn_shape().unwrap();
+
+        let mut all_pos = WorldGenome::zero(shape);
+        *all_pos.weights.last_mut().unwrap() = 3.0;
+
+        let mut all_neg = WorldGenome::zero(shape);
+        *all_neg.weights.last_mut().unwrap() = -3.0;
+
+        let random_bimodal = WorldGenome::from_seed(&base).unwrap();
+        let null_genome = WorldGenome::zero(shape);
+
+        for gpu in gpus().into_iter().take(1) {
+            for (label, genome) in [
+                ("all_pos", all_pos.clone()),
+                ("all_neg", all_neg.clone()),
+                ("random", random_bimodal.clone()),
+                ("null", null_genome.clone()),
+            ] {
+                let mut sim = SimEngine::new_with_genome(
+                    gpu.device.clone(),
+                    gpu.queue.clone(),
+                    base.clone(),
+                    genome,
+                )
+                .unwrap();
+                sim.step(250);
+                let mut samples = Vec::with_capacity(50);
+                let mut max_step = 0.0f64;
+                let mut prev = sim.read_stats().live_count as f64;
+                for _ in 0..50 {
+                    sim.step(1);
+                    let s = sim.read_stats();
+                    assert_eq!(s.non_finite_count, 0, "{label}");
+                    assert_eq!(s.births_refused(), 0, "{label}");
+                    let n = s.live_count as f64;
+                    max_step = max_step.max((n - prev).abs());
+                    prev = n;
+                    samples.push(n);
+                }
+                let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+                let var = samples
+                    .iter()
+                    .map(|x| (x - mean).powi(2))
+                    .sum::<f64>()
+                    / samples.len() as f64;
+                let std = var.sqrt();
+                let target = f64::from(base.target_pop);
+                assert!(
+                    (mean - target).abs() < 0.02 * target,
+                    "{label}: mean live_count {mean:.1} drifted from target {target}"
+                );
+                // No 2-tick PI limit-cycle: std stays tight and single-tick jumps stay small.
+                assert!(
+                    std < 0.02 * target && max_step < 0.015 * target,
+                    "{label}: excessive population oscillation std={std:.1} max_step={max_step:.1}"
+                );
+
+                // Freezing homeostasis must keep life_mu and life_mu_int bit-identical.
+                let frozen_before = sim.read_stats();
+                sim.freeze_homeostasis();
+                sim.step(10);
+                let frozen_after = sim.read_stats();
+                assert_eq!(frozen_after.life_mu, frozen_before.life_mu, "{label}");
+                assert_eq!(frozen_after.life_mu_int, frozen_before.life_mu_int, "{label}");
+            }
+
+            // Invalid unstable PI gain must be rejected by validate().
+            let unstable = SimConfig {
+                homeo_kp: 0.9,
+                homeo_beta: 4.0,
+                ..base.clone()
+            };
+            assert!(unstable.validate().is_err());
         }
     }
 

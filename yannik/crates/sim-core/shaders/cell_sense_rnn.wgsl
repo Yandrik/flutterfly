@@ -19,9 +19,9 @@ struct SimUniforms {
     lysis_corpse_amount: f32, max_cell_energy: f32, drag: f32, max_speed: f32,
     motor_strength: f32, chirality_scale: f32, polarity_relax: f32, lenia_dog_weight: f32,
     lenia_strength: f32, lenia_sigma: f32, crowd_max: f32, crowd_repulsion: f32,
-    emit_strength: f32, mutations_per_genome: f32, mutation_step_i8: f32, trait_mutation_sigma: f32,
+    emit_strength: f32, turnover_rate: f32, homeo_beta: f32, homeo_kp: f32,
     epigenetic_asym_sigma: f32, lineage_drift_prob: f32, num_scan_blocks: u32, num_super_blocks: u32,
-    quorum_km: f32, pad_u0: f32, pad_u1: f32, pad_u2: f32,
+    quorum_km: f32, homeo_ki: f32, crowd_birth_inhibit: f32, energy_birth_weight: f32,
 }
 
 // 64-byte cell slot, mirrors `Cell` in layout.rs.
@@ -71,7 +71,8 @@ struct StatsAtomic {
     live_count: u32, free_count: u32, birth_requests: u32, births_accepted: u32,
     deaths_this_tick: atomic<u32>, non_finite_count: atomic<u32>,
     speed_sum_fixed: atomic<u32>, energy_sum_fixed: atomic<u32>,
-    pop_ema: f32, oasis_power_eff: f32, ambient_energy_eff: f32, pad1: u32,
+    pop_ema: f32, oasis_power_eff: f32, ambient_energy_eff: f32, life_mu: f32,
+    life_mu_int: f32, pad0: u32, pad1: u32, pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> u: SimUniforms;
@@ -89,6 +90,9 @@ struct StatsAtomic {
 @group(0) @binding(12) var<storage, read_write> stats: StatsAtomic;
 // Activations 8.. of larger networks: hidden_ext[word * max_cells + slot].
 @group(0) @binding(13) var<storage, read_write> hidden_ext: array<u32>;
+@group(0) @binding(14) var<storage, read> cell_ids: array<u32>;
+
+const STREAM_LIFE: u32 = 0x1010u;
 
 const PLANE_FINE_DEMAND: u32 = 0u;
 const PLANE_FINE_M0: u32 = 4u;
@@ -168,6 +172,11 @@ fn uptake_demand(fp: Footprint, e_texels: vec4<f32>) -> vec4<i32> {
     return to_fixed(fp.w * max(u_req, 0.0));
 }
 // END BILINEAR
+
+// Floor-rounded fixed-point conversion for non-energy-creating lysis returns.
+fn to_fixed_floor(v: vec4<f32>) -> vec4<i32> {
+    return vec4<i32>(floor(clamp(v, vec4<f32>(0.0), vec4<f32>(DEPOSIT_CLAMP)) * FIXED_SCALE));
+}
 
 fn add_fine(plane: u32, idx: vec4<u32>, q: vec4<i32>) {
     let o = plane * u.grid_size * u.grid_size;
@@ -627,6 +636,36 @@ fn update_cell(slot: u32) {
         if (abs(emit_hi.w) >= DEPOSIT_EPS) { add_coarse(PLANE_COARSE_M6 + 1u, fc.idx, to_fixed(fc.w * emit_hi.w)); }
     }
 
+    // --- Lifecycle: homeostatic turnover (apoptosis / mitosis) or legacy starvation mode -----
+    var dies = false;
+    var requests_birth = false;
+    var lysis = 0.0;
+    if (u.turnover_rate > 0.0) {
+        energy = max(energy, 0.0);
+        let e_term = u.energy_birth_weight
+            * tanh(clamp(energy / max(u.divide_threshold, EPS) - 0.5, -4.0, 4.0));
+        let crowd_pen = u.crowd_birth_inhibit * max(d_fine - u.crowd_max, 0.0);
+        let g_i = tanh(clamp(y3.w, -6.0, 6.0)) + e_term - crowd_pen;
+        let rate = clamp(u.turnover_rate * dt, 0.0, 0.25);
+        let z = clamp(u.homeo_beta * (g_i - stats.life_mu), -12.0, 12.0);
+        let p_birth = rate / (1.0 + exp(-z));
+        let p_death = rate / (1.0 + exp(z));
+        let life_r = unorm4(pcg4d(vec4<u32>(u.seed_lo, u.seed_hi ^ u.tick, cell_ids[slot], STREAM_LIFE))).x;
+        if (life_r < p_death) {
+            dies = true;
+            lysis = clamp(u.lysis_energy_fraction, 0.0, 1.0) * energy;
+        } else {
+            requests_birth = life_r >= 1.0 - p_birth;
+        }
+    } else if (energy <= 0.0) {
+        dies = true;
+        // Legacy starvation path: only the structural energy burned at mitosis (`divide_cost`)
+        // remains in a starved body.
+        lysis = clamp(u.lysis_energy_fraction, 0.0, 1.0) * max(u.divide_cost, 0.0);
+    } else {
+        requests_birth = energy >= u.divide_threshold && y3.w > 0.0;
+    }
+
     cell.pos = pos;
     cell.vel = vel;
     cell.polarity = p;
@@ -634,13 +673,9 @@ fn update_cell(slot: u32) {
     cell.age += dt;
     cell.hidden = store_hidden(h, slot);
 
-    // --- Death -------------------------------------------------------------------------------
-    if (energy <= 0.0) {
-        // The only energy left in a starved body is the structural energy its mitosis burned
-        // (`divide_cost`); returning a fraction of that can never create free energy.
+    if (dies) {
         let fl = footprint(pos, i32(u.grid_size));
-        let lysis = clamp(u.lysis_energy_fraction, 0.0, 1.0) * max(u.divide_cost, 0.0);
-        if (lysis >= DEPOSIT_EPS) { add_fine(PLANE_FINE_E_LYSIS, fl.idx, to_fixed(fl.w * lysis)); }
+        if (lysis >= DEPOSIT_EPS) { add_fine(PLANE_FINE_E_LYSIS, fl.idx, to_fixed_floor(fl.w * lysis)); }
         if (u.lysis_corpse_amount >= DEPOSIT_EPS) {
             add_fine(PLANE_FINE_D_CORPSE, fl.idx, to_fixed(fl.w * u.lysis_corpse_amount));
         }
@@ -675,7 +710,7 @@ fn update_cell(slot: u32) {
 
     cells[slot] = cell;
     free_flag[slot] = 0u;
-    birth_flag[slot] = select(0u, 1u, energy >= u.divide_threshold && y3.w > 0.0);
+    birth_flag[slot] = select(0u, 1u, requests_birth);
 
     atomicAdd(&wg_speed, u32(length(vel) * FIXED_SCALE));
     atomicAdd(&wg_energy, u32(energy * ENERGY_STAT_SCALE));

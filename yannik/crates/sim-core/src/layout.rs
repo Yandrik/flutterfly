@@ -98,11 +98,17 @@ pub struct SimStats {
     pub oasis_power_eff: f32,
     /// GPU-resident effective ambient energy after thermostat scaling.
     pub ambient_energy_eff: f32,
+    /// GPU-resident homeostatic growth threshold `life_mu` (updated with zero delay in scan).
+    pub life_mu: f32,
+    /// GPU-resident integral accumulator for `life_mu`.
+    pub life_mu_int: f32,
     /// Padding to 16-byte alignment.
+    pub _pad0: u32,
     pub _pad1: u32,
+    pub _pad2: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<SimStats>() == 48);
+const _: () = assert!(std::mem::size_of::<SimStats>() == 64);
 
 impl SimStats {
     /// Divisions that failed this tick because every slot was taken.
@@ -217,11 +223,11 @@ pub struct SimUniforms {
     pub crowd_max: f32,
     pub crowd_repulsion: f32,
 
-    // vec4 #15: emit & mutation
+    // vec4 #15: emit & homeostatic turnover
     pub emit_strength: f32,
-    pub mutations_per_genome: f32,
-    pub mutation_step_i8: f32,
-    pub trait_mutation_sigma: f32,
+    pub turnover_rate: f32,
+    pub homeo_beta: f32,
+    pub homeo_kp: f32,
 
     // vec4 #16: epigenetics & scan sizes
     pub epigenetic_asym_sigma: f32,
@@ -229,11 +235,11 @@ pub struct SimUniforms {
     pub num_scan_blocks: u32,
     pub num_super_blocks: u32,
 
-    // vec4 #17: quorum & reserved padding
+    // vec4 #17: quorum & homeostatic tuning
     pub quorum_km: f32,
-    pub _pad_u0: f32,
-    pub _pad_u1: f32,
-    pub _pad_u2: f32,
+    pub homeo_ki: f32,
+    pub crowd_birth_inhibit: f32,
+    pub energy_birth_weight: f32,
 }
 
 const _: () = assert!(std::mem::size_of::<SimUniforms>() == 18 * 16);
@@ -323,9 +329,9 @@ impl SimUniforms {
             crowd_repulsion: cfg.crowd_repulsion,
 
             emit_strength: cfg.emit_strength,
-            mutations_per_genome: 0.0,
-            mutation_step_i8: 0.0,
-            trait_mutation_sigma: 0.0,
+            turnover_rate: cfg.turnover_rate,
+            homeo_beta: cfg.homeo_beta,
+            homeo_kp: cfg.homeo_kp,
 
             epigenetic_asym_sigma: cfg.epigenetic_asym_sigma,
             lineage_drift_prob: cfg.lineage_drift_prob,
@@ -333,9 +339,9 @@ impl SimUniforms {
             num_super_blocks,
 
             quorum_km: cfg.quorum_km,
-            _pad_u0: 0.0,
-            _pad_u1: 0.0,
-            _pad_u2: 0.0,
+            homeo_ki: cfg.homeo_ki,
+            crowd_birth_inhibit: cfg.crowd_birth_inhibit,
+            energy_birth_weight: cfg.energy_birth_weight,
         }
     }
 }

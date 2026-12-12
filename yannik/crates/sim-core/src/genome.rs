@@ -19,8 +19,6 @@ use crate::rnn::RnnShape;
 pub const GENOME_FORMAT_VERSION: u32 = 1;
 const GENOME_INIT_SALT: u32 = 0xD2A0_0001;
 const GENOME_MUT_SALT: u32 = 0xD2A0_0002;
-/// Initial positive bias on the last readout (`division` before Commit C homeostasis).
-const INIT_DIVIDE_BIAS: f32 = 1.2;
 
 /// Complete serializable shared developmental genome for a world.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -107,10 +105,6 @@ impl WorldGenome {
             }
         }
 
-        // Bias the final output readout slightly positive so initial random worlds can divide.
-        if let Some(last) = weights.last_mut() {
-            *last += INIT_DIVIDE_BIAS;
-        }
         debug_assert_eq!(weights.len(), total_vec4s * 4);
         debug_assert!(RNN_OUTPUTS % 4 == 0);
 

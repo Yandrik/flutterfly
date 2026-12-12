@@ -185,6 +185,21 @@ pub struct SimConfig {
     /// Morphogen emission amplitude scale.
     pub emit_strength: f32,
 
+    // --- Homeostatic turnover (zero-delay PI population controller) ---
+    /// Stochastic birth/death turnover scale per tick (`0.0` disables homeostatic turnover and
+    /// reverts to energy-threshold division / starvation death).
+    pub turnover_rate: f32,
+    /// Sharpness `beta` of the sigmoid birth/death split `sigma(+-beta * (g_i - life_mu))`.
+    pub homeo_beta: f32,
+    /// Proportional PI gain for `life_mu` (stability requires `0.5 * homeo_kp * homeo_beta < 0.95`).
+    pub homeo_kp: f32,
+    /// Integral PI gain for `life_mu_int` (tracks arbitrary genome growth-bias offsets).
+    pub homeo_ki: f32,
+    /// Local density contact-inhibition penalty subtracted from `g_i` when `d_fine > crowd_max`.
+    pub crowd_birth_inhibit: f32,
+    /// Soft nutrient coupling weight into `g_i` (0.0 decouples turnover from nutrient energy).
+    pub energy_birth_weight: f32,
+
     // --- Developmental genome initialization & epigenetics ---
     /// Asymmetric epigenetic hidden-state noise sigma_asym on daughter cell.
     pub epigenetic_asym_sigma: f32,
@@ -276,6 +291,13 @@ impl SimConfig {
             crowd_max: 1.05,
             crowd_repulsion: 1.75,
             emit_strength: 0.32,
+
+            turnover_rate: 0.012,
+            homeo_beta: 2.5,
+            homeo_kp: 0.40,
+            homeo_ki: 0.05,
+            crowd_birth_inhibit: 1.2,
+            energy_birth_weight: 0.25,
 
             epigenetic_asym_sigma: 0.08,
             init_weight_std: 0.28,
@@ -386,6 +408,27 @@ impl SimConfig {
             self.num_oases <= 8,
             "num_oases ({}) must be <= 8",
             self.num_oases
+        );
+        anyhow::ensure!(
+            self.turnover_rate >= 0.0 && self.turnover_rate * self.dt <= 0.15,
+            "turnover_rate * dt ({}) must be in [0, 0.15]",
+            self.turnover_rate * self.dt
+        );
+        anyhow::ensure!(
+            self.homeo_beta >= 0.0 && self.homeo_beta <= 10.0,
+            "homeo_beta ({}) must be in [0, 10]",
+            self.homeo_beta
+        );
+        anyhow::ensure!(
+            self.homeo_kp >= 0.0 && self.homeo_ki >= 0.0,
+            "homeo_kp ({}) and homeo_ki ({}) must be >= 0",
+            self.homeo_kp,
+            self.homeo_ki
+        );
+        anyhow::ensure!(
+            0.5 * self.homeo_kp * self.homeo_beta < 0.95,
+            "PI loop gain 0.5 * homeo_kp * homeo_beta ({}) must be < 0.95 for stability",
+            0.5 * self.homeo_kp * self.homeo_beta
         );
         self.rnn_shape()?;
         Ok(())
