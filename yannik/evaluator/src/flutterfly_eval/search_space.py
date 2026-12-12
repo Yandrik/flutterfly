@@ -27,6 +27,17 @@ SIM_MAX_CELLS = 4_194_304
 MIN_TARGET_POP = 120_000
 MAX_TARGET_POP = 200_000
 CLONAL_FOUNDERS = 24_000
+#: World presets of the `sweep` command: (grid_size, target_pop, clonal_founders). The plain sizes
+#: keep the cell density and founder share of the default world, so the searched ranges still fit.
+#: The `-big` ones spread the same cells over about 45% more area.
+WORLD_PRESETS: dict[str, tuple[int, int, int]] = {
+    "256k": (640, 256_000, 38_000),
+    "512k": (896, 512_000, 77_000),
+    "1m": (1280, 1_000_000, 150_000),
+    "1m-big": (1536, 1_000_000, 150_000),
+    "2m": (1792, 2_000_000, 300_000),
+    "2m-big": (2176, 2_000_000, 300_000),
+}
 #: Thermostat scales ambient_energy_eff up to 10x, so even modest ambient floors sustain life.
 MIN_AMBIENT_WITHOUT_OASES = 0.004
 

@@ -396,6 +396,27 @@ def test_dense_flag_sets_the_fan_in():
         network("--dense", "--set", "rnn_fan_in=4")
 
 
+def test_world_presets():
+    def space(*flags: str) -> P.SearchSpace:
+        return cli._build_search_space(cli.build_parser().parse_args(["sweep", *flags]))
+
+    assert space() == space("--fast") == P.SearchSpace()
+    for name, (grid, pop, founders) in P.WORLD_PRESETS.items():
+        assert space(f"--{name}") == P.SearchSpace(
+            grid_size=grid, min_target_pop=pop, max_target_pop=pop, clonal_founders=founders
+        )
+    # Explicit flags win.
+    custom = space("--1m", "--grid-size", "1024", "--min-target-pop", "800000")
+    assert (custom.grid_size, custom.min_target_pop, custom.max_target_pop) == (
+        1024,
+        800_000,
+        1_000_000,
+    )
+    assert space("--2m", "--clonal-founders", "5000").clonal_founders == 5_000
+    with pytest.raises(SystemExit):
+        space("--1m", "--2m")
+
+
 def test_parse_override():
     assert P.parse_override("num_oases=4") == ("num_oases", 4)
     assert P.parse_override("cell_diameter_texels=0.72") == ("cell_diameter_texels", 0.72)

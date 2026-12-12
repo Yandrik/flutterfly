@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Runs a discovery sweep: ./run_eval.sh [--tag NAME] [--neurons N] [flutterfly-eval sweep flags...]
+# Presets: --fast, and one of --256k --512k --1m --1m-big --2m --2m-big
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"

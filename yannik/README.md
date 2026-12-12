@@ -173,6 +173,23 @@ uv run flutterfly-eval breed-hero --out-dir ../archive/hero --target-pop 1000000
 uv run flutterfly-eval report --output ../archive/report.html --embed-images
 ```
 
+Presets for `sweep` and `run_eval.sh`. Any explicit flag below wins over them:
+
+| Flag | Grid | Target pop | Clonal founders |
+|---|---:|---:|---:|
+| `--256k` | `640²` | `256,000` | `38,000` |
+| `--512k` | `896²` | `512,000` | `77,000` |
+| `--1m` | `1280²` | `1,000,000` | `150,000` |
+| `--1m-big` | `1536²` | `1,000,000` | `150,000` |
+| `--2m` | `1792²` | `2,000,000` | `300,000` |
+| `--2m-big` | `2176²` | `2,000,000` | `300,000` |
+
+The plain sizes have the cell density of the default sweep; `-big` gives the same cells about 45 % more area. `--fast` halves the trial length (800 ticks instead of 1600) and combines with any size:
+
+```sh
+./run_eval.sh --fast --512k --tag quick --trials 50
+```
+
 Key `sweep` sizing & override flags (all default to the `512²` / `80k–250k` search profile):
 
 - `--workers-per-gpu N` — run `N` trials concurrently on each GPU in `--gpus`

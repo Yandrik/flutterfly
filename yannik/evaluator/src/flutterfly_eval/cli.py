@@ -17,10 +17,16 @@ from .search_space import (
     GRID_SIZE,
     MAX_TARGET_POP,
     MIN_TARGET_POP,
+    WORLD_PRESETS,
     SearchSpace,
     parse_override,
 )
 from .sim import _REPO, DEFAULT_SIM_SERVER, SimError, SimServer
+
+
+#: Trial length as (ticks, eval_interval, macro_interval).
+_TRIAL = (1600, 160, 400)
+_FAST_TRIAL = (800, 100, 200)
 
 
 def _gpu_list(text: str) -> list[int]:
@@ -66,9 +72,29 @@ def build_parser() -> argparse.ArgumentParser:
         "--workers-per-gpu", type=_positive, default=1, help="parallel trials per GPU"
     )
     sweep.add_argument("--trials", type=_positive, default=100, help="trials to add to the archive")
-    sweep.add_argument("--ticks", type=_positive, default=1600)
-    sweep.add_argument("--eval-interval", type=_positive, default=160)
-    sweep.add_argument("--macro-interval", type=_positive, default=400)
+    presets = sweep.add_argument_group(
+        "presets", "Explicit flags win over a preset. --fast combines with any world size."
+    )
+    presets.add_argument("--fast", action="store_true", help="half-length trials")
+    worlds = presets.add_mutually_exclusive_group()
+    for name, (grid, pop, _) in WORLD_PRESETS.items():
+        worlds.add_argument(
+            f"--{name}",
+            dest="world",
+            action="store_const",
+            const=name,
+            default=argparse.SUPPRESS,
+            help=f"{pop:,} cells on a {grid} x {grid} grid",
+        )
+    for flag, normal, fast in zip(
+        ("--ticks", "--eval-interval", "--macro-interval"), _TRIAL, _FAST_TRIAL, strict=True
+    ):
+        sweep.add_argument(
+            flag,
+            type=_positive,
+            default=argparse.SUPPRESS,
+            help=f"(default: {normal}, with --fast {fast})",
+        )
     sweep.add_argument(
         "--grid-size",
         type=_positive,
@@ -108,8 +134,8 @@ def build_parser() -> argparse.ArgumentParser:
     sweep.add_argument(
         "--clonal-founders",
         type=_positive,
-        default=CLONAL_FOUNDERS,
-        help="initial live cells for clonal / genome-seeded trials",
+        default=argparse.SUPPRESS,
+        help=f"initial live cells of clonal trials (default: {CLONAL_FOUNDERS} or the preset's)",
     )
     sweep.add_argument(
         "--cell-diameter",
@@ -224,6 +250,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _build_search_space(args: argparse.Namespace) -> SearchSpace:
+    default_grid, default_founders = GRID_SIZE, CLONAL_FOUNDERS
+    default_min_pop, default_max_pop = MIN_TARGET_POP, MAX_TARGET_POP
+    if world := getattr(args, "world", None):
+        default_grid, default_min_pop, default_founders = WORLD_PRESETS[world]
+        default_max_pop = default_min_pop
+
     overrides: dict[str, object] = {}
     for item in getattr(args, "sim_overrides", ()):
         key, value = parse_override(item)
@@ -252,8 +284,8 @@ def _build_search_space(args: argparse.Namespace) -> SearchSpace:
             )
         min_pop = max_pop = int(target_pop)
     else:
-        min_pop = MIN_TARGET_POP if min_arg is None else min_arg
-        max_pop = MAX_TARGET_POP if max_arg is None else max_arg
+        min_pop = default_min_pop if min_arg is None else min_arg
+        max_pop = default_max_pop if max_arg is None else max_arg
 
     for key, cli_value, flag in (
         ("cell_diameter_texels", getattr(args, "cell_diameter", None), "--cell-diameter"),
@@ -271,12 +303,12 @@ def _build_search_space(args: argparse.Namespace) -> SearchSpace:
         overrides["rnn_fan_in"] = overrides.get("rnn_hidden", DEFAULT_RNN_HIDDEN)
 
     return SearchSpace(
-        grid_size=GRID_SIZE if grid_size is None else int(grid_size),
+        grid_size=default_grid if grid_size is None else int(grid_size),
         min_target_pop=min_pop,
         max_target_pop=max_pop,
         max_cells=None if max_cells is None else int(max_cells),
         initial_pop=None if initial_pop is None else int(initial_pop),
-        clonal_founders=args.clonal_founders,
+        clonal_founders=getattr(args, "clonal_founders", default_founders),
         overrides=overrides,
     )
 
@@ -286,7 +318,11 @@ def _sweep(args: argparse.Namespace) -> int:
     from .roi import RoiConfig
     from .sweep import Sweep, SweepConfig
 
-    if args.ticks < 3 * args.eval_interval:
+    trial = _FAST_TRIAL if args.fast else _TRIAL
+    ticks = getattr(args, "ticks", trial[0])
+    eval_interval = getattr(args, "eval_interval", trial[1])
+    macro_interval = getattr(args, "macro_interval", trial[2])
+    if ticks < 3 * eval_interval:
         raise SystemExit("error: --ticks must cover at least three --eval-interval snapshots")
     search_space = _build_search_space(args)
     roi = replace(
@@ -307,9 +343,9 @@ def _sweep(args: argparse.Namespace) -> int:
         gpus=args.gpus,
         workers_per_gpu=args.workers_per_gpu,
         trials=args.trials,
-        ticks=args.ticks,
-        eval_interval=args.eval_interval,
-        macro_interval=args.macro_interval,
+        ticks=ticks,
+        eval_interval=eval_interval,
+        macro_interval=macro_interval,
         explore_trials=args.explore_trials,
         base_seed=args.seed,
         max_checkpoints=args.max_checkpoints,
