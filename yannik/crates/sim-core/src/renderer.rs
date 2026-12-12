@@ -1283,7 +1283,7 @@ mod tests {
         assert_eq!(pick(960, 320), None, "outside the viewport");
         // Corner cell (0.5, 0.5): nearest image at x = 165, next period at x = 805, and its
         // splat wraps around the bottom edge.
-        for (x, y) in [(165, 5), (805, 5), (165, 635), (150, 5)] {
+        for (x, y) in [(165, 5), (805, 5), (165, 635), (155, 5)] {
             assert_eq!(pick(x, y), Some(CORNER_SLOT as u32), "pixel {x},{y}");
         }
     }

@@ -367,14 +367,70 @@ impl SimConfig {
         cfg
     }
 
-    /// Hero 1M profile at 1024x1024 with ~44% area fill so organisms float cleanly in void.
-    pub fn hero_1m() -> Self {
+    /// Developmental Bilateral preset (512², exact O(2) symmetry, `dc = 0.68` matching Hero 1M).
+    pub fn dev_bilateral_512() -> Self {
         let mut cfg = Self::search_default();
+        cfg.preset_name = "dev_bilateral_512".to_string();
+        cfg.seed = 10_053;
+        cfg.sensor_frame = SensorFrame::Bilateral;
+        cfg.init_mode = InitMode::Uniform;
+        cfg.grid_size = 512;
+        cfg.cell_diameter_texels = 0.68;
+        cfg.max_cells = 180_000;
+        cfg.target_pop = 160_000;
+        cfg.initial_pop = 160_000;
+        cfg.rnn_hidden = 16;
+        cfg.turnover_rate = 0.015;
+        cfg.homeo_beta = 2.5;
+        cfg.homeo_kp = 0.40;
+        cfg.homeo_ki = 0.05;
+        cfg.crowd_birth_inhibit = 1.2;
+        cfg.energy_birth_weight = 0.15;
+        cfg.lenia_strength = 0.0;
+        cfg.motor_strength = 0.28;
+        cfg.swirl_strength = 0.45;
+        cfg.chirality_scale = 0.0;
+        cfg.polarity_relax = 0.04;
+        cfg.polarity_vel_align = 0.10;
+        cfg.polarity_turn_rate = 0.0;
+        cfg.emit_strength = 0.42;
+        cfg.coarse_diff_passes = 2;
+        cfg.init_weight_std = 0.34;
+        cfg.init_rec_gain = 1.25;
+        cfg.init_out_gain = 1.15;
+        cfg.init_sparsity = 0.20;
+        cfg
+    }
+
+    /// Developmental Polar preset (512², full SO(2) body frame for chiral vortices & pinwheels).
+    pub fn dev_polar_512() -> Self {
+        let mut cfg = Self::dev_bilateral_512();
+        cfg.preset_name = "dev_polar_512".to_string();
+        cfg.seed = 10_154;
+        cfg.sensor_frame = SensorFrame::Polar;
+        cfg.swirl_strength = 0.65;
+        cfg.polarity_turn_rate = 0.22;
+        cfg
+    }
+
+    /// Developmental Cartesian preset (512², world-frame gradients for geometric circuits & webs).
+    pub fn dev_cartesian_512() -> Self {
+        let mut cfg = Self::dev_bilateral_512();
+        cfg.preset_name = "dev_cartesian_512".to_string();
+        cfg.sensor_frame = SensorFrame::Cartesian;
+        cfg.swirl_strength = 0.35;
+        cfg.polarity_turn_rate = 0.15;
+        cfg
+    }
+
+    /// Hero 1M profile at 1024x1024 (`dc = 0.68`, exact 4x spatial scale of `dev_*_512`).
+    pub fn hero_1m() -> Self {
+        let mut cfg = Self::dev_bilateral_512();
         cfg.preset_name = "hero_1m_1024".to_string();
         cfg.grid_size = 1024;
-        cfg.max_cells = 1_200_000;
+        cfg.max_cells = 1_120_000;
         cfg.target_pop = 1_000_000;
-        cfg.initial_pop = 700_000;
+        cfg.initial_pop = 950_000;
         cfg.cell_diameter_texels = 0.68;
         cfg.oasis_radius = 64.0;
         cfg
@@ -606,20 +662,20 @@ impl Default for RenderConfig {
     fn default() -> Self {
         Self {
             mode: RenderMode::StainedGlass,
-            splat_radius_cells: 1.80,
-            bokeh_gamma: 1.65,
-            seam_strength: 0.85,
+            splat_radius_cells: 1.25,
+            bokeh_gamma: 1.45,
+            seam_strength: 0.90,
             exposure: 1.15,
-            bloom_strength: 0.32,
-            bloom_threshold: 0.72,
+            bloom_strength: 0.24,
+            bloom_threshold: 0.78,
             contours_enabled: true,
-            contour_opacity: 0.38,
+            contour_opacity: 0.28,
             contour_freq: 1.85,
             contour_grad_min: 0.0025,
             contour_grad_max: 0.032,
             // Coarse M7 (outer olive), Coarse M6 (mid blue), Med M3 (cyan), Fine M0 (tight magenta)
             contour_channels: [8, 7, 4, 1],
-            macro_gain: 0.95,
+            macro_gain: 1.05,
             field_view: FieldView::Off,
             field_opacity: 0.55,
             field_auto_range: true,

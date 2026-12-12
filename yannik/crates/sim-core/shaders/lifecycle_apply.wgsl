@@ -162,11 +162,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         hidden_ext[hi + dst] = pack2x16snorm(h.zw);
     }
 
-    // lineage_id / 2^32 is the lineage hue, so a small signed offset is a new clone id of
-    // nearly the same colour (+-3% of the hue circle).
-    let lr = rand(id, STREAM_LINEAGE);
-    if (unorm4(lr).x < u.lineage_drift_prob) {
-        cell.lineage_id += (lr.y % 0x0F5C28F6u) - 0x07AE147Bu;
+    // In legacy mode (turnover_rate == 0), lineage_id carries the founder hue tag.
+    if (u.turnover_rate == 0.0) {
+        let lr = rand(id, STREAM_LINEAGE);
+        if (unorm4(lr).x < u.lineage_drift_prob) {
+            cell.lineage_id += (lr.y % 0x0F5C28F6u) - 0x07AE147Bu;
+        }
     }
     cells[dst] = cell;
 }

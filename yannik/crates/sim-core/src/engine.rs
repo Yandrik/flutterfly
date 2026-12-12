@@ -1500,20 +1500,28 @@ fn initial_cells(cfg: &SimConfig) -> Vec<Cell> {
             (cfg.initial_energy * boost * (0.8 + 0.4 * position[3])).min(cfg.max_cell_energy);
         cell.age = 100.0 * position[2];
 
-        let traits = init_unit(cfg, founder, STREAM_TRAITS);
-        let signed = |x: f32| 2.0 * x - 1.0;
-        cell.traits_packed = [
-            pack2x16snorm(signed(traits[0]), signed(traits[1])),
-            // Raw trait in [-0.5, +0.7] maps to physical preferred density mu in [0.36, 0.87].
-            pack2x16snorm(signed(traits[2]), -0.5 + 1.2 * traits[3]),
-        ];
+        if cfg.turnover_rate > 0.0 {
+            // Shared-DNA developmental mode: neutral starting chroma and shared lineage_id = 1;
+            // all colour emerges purely from epigenetic hidden-state differentiation.
+            cell.traits_packed = [pack2x16snorm(0.0, 0.0), pack2x16snorm(0.0, 0.0)];
+            cell.lineage_id = 1;
+            cell.flags_color = pack_flags_color(0.45, 0.48, 0.52, true);
+        } else {
+            let traits = init_unit(cfg, founder, STREAM_TRAITS);
+            let signed = |x: f32| 2.0 * x - 1.0;
+            cell.traits_packed = [
+                pack2x16snorm(signed(traits[0]), signed(traits[1])),
+                // Raw trait in [-0.5, +0.7] maps to physical preferred density mu in [0.36, 0.87].
+                pack2x16snorm(signed(traits[2]), -0.5 + 1.2 * traits[3]),
+            ];
+            cell.lineage_id = lineage_id(founder);
+            let hue = cell.lineage_id as f32 / 4_294_967_296.0;
+            let [r, g, b] = hsv_to_rgb(hue, 0.85, 0.8);
+            cell.flags_color = pack_flags_color(r, g, b, true);
+        }
         for (pair, packed) in (0u32..).zip(&mut cell.hidden_packed) {
             *packed = initial_hidden_pair(cfg, slot, pair);
         }
-        cell.lineage_id = lineage_id(founder);
-        let hue = cell.lineage_id as f32 / 4_294_967_296.0;
-        let [r, g, b] = hsv_to_rgb(hue, 0.85, 0.8);
-        cell.flags_color = pack_flags_color(r, g, b, true);
     }
     cells
 }
@@ -1686,15 +1694,15 @@ mod tests {
             ];
             let expected = if gpu.info.driver_info == "580.178.04" {
                 [
-                    "fefef043e16acaac66f50d19b8b0709ad5808dbd3276cd17e5344af0eff812e7",
-                    "3034b55869974fe240e069e4fad0a1a99b7a39c5f5a4677f9b878d7082d4ac35",
+                    "f64d85869e09649b01c3fb015622da4a10d7bc7cd726d09a2929b8ae20353dfc",
+                    "902b5a796b7fd2618989f5b61d75b365c7eb4106d0cbd359bdfcdd0a07286b7b",
                 ]
             } else if gpu.info.name.contains("RAPHAEL")
                 && gpu.info.driver_info.starts_with("Mesa 26.1.6")
             {
                 [
-                    "d893384715faf047e1e8d2423264f3617abcb03b82ce8e24434b7b34da1f535a",
-                    "ff8218588a5c20d9a8a56cb3fc95c2ff8ac0ac0f7d1cd28fc4ecfc9ab16f4fa7",
+                    "b9e61e6a8fbd73b78c5f0ba9fbaecd3d883aca66fce44e7d03b88a478aafd61e",
+                    "9526d9b1681280f105dea95ffbd6e48d87716b5ac0c883849e479eb5c09e3165",
                 ]
             } else {
                 eprintln!("no reference for {} / {}", gpu.info.name, gpu.info.driver_info);

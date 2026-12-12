@@ -151,17 +151,17 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let g = radial_gradient(p, id, r);
         let len = length(g);
         let dir = select(vec2<f32>(0.0), g / max(len, 1e-9), len > 1e-9);
-        // Paraboloid dome: slope grows linearly with distance from the cell centre.
-        let slope = 1.7 * r * u.splat_radius_cells;
+        // Paraboloid dome: crisp glossy beads when sparse, polygonal domes when packed.
+        let slope = 2.0 * r * u.splat_radius_cells;
         let n = normalize(vec3<f32>(dir * slope, 1.0));
         // Screen space (+y down): key light from the upper left, viewer along +z.
         let l = normalize(vec3<f32>(-0.50, -0.60, 0.72));
         let h = normalize(l + vec3<f32>(0.0, 0.0, 1.0));
         let diffuse = clamp(dot(n, l) * 0.85 + 0.15, 0.0, 1.0);
-        let specular = pow(max(dot(n, h), 0.0), 56.0);
+        let specular = pow(max(dot(n, h), 0.0), 64.0);
         let fresnel = pow(1.0 - n.z, 3.0);
-        lit = color * (0.10 + 1.25 * diffuse) + color * fresnel * 0.45
-            + vec3<f32>(0.90, 0.96, 1.0) * specular * 0.55;
+        lit = color * (0.12 + 1.25 * diffuse) + color * fresnel * 0.45
+            + vec3<f32>(0.92, 0.97, 1.0) * specular * 0.62;
         lit *= falloff;
     } else {
         lit = color * falloff * (1.0 + 0.30 * rim_proximity(p, id, cell_px));

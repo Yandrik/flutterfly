@@ -106,6 +106,11 @@ pub fn render_crops_batch(
 
             let mut rcfg = RenderConfig::default();
             rcfg.mode = spec.mode;
+            // Pin crop shading parameters independently of interactive viewport defaults so
+            // evaluator embeddings stay calibrated to the synthetic butterfly target bank.
+            rcfg.splat_radius_cells = 1.80;
+            rcfg.bokeh_gamma = 1.65;
+            rcfg.bloom_strength = 0.25;
             rcfg.contours_enabled = spec.contours;
             if !spec.contours {
                 rcfg.contour_opacity = 0.0;

@@ -415,22 +415,26 @@ pub struct BreedHeroArgs {
     pub genome: Option<PathBuf>,
 }
 
-/// Build a constant-density Hero SimConfig scaled from `base` onto `grid_size` & `target_pop`.
+/// Build a scale-invariant Hero SimConfig scaled from `base` onto `grid_size` & `target_pop`.
 pub fn scale_config_to_hero(mut base: SimConfig, grid_size: u32, target_pop: u32) -> SimConfig {
     let old_density = (base.target_pop as f32) / ((base.grid_size as f32) * (base.grid_size as f32));
     let new_density = (target_pop as f32) / ((grid_size as f32) * (grid_size as f32));
     let density_ratio = (new_density / old_density.max(1e-4)).clamp(0.25, 4.0);
-    // Keep physical cell diameter scaled cleanly when moving from 1M to 2M-3M dense hero
-    if density_ratio > 1.35 {
-        base.cell_diameter_texels = (base.cell_diameter_texels / density_ratio.sqrt()).clamp(0.5, 1.5);
+    // Preserve `cell_diameter_texels` across 512² -> 1024² (1M) so morphogen ranges in cell units
+    // and advection/diffusion ratios remain invariant; only shrink for 2M-3M mega-density worlds.
+    if new_density > 1.35 && density_ratio > 1.35 {
+        base.cell_diameter_texels = (base.cell_diameter_texels / (new_density / 1.15).sqrt()).clamp(0.52, 1.2);
     }
     base.preset_name = format!("{}_hero_{}", base.preset_name, grid_size);
     base.grid_size = grid_size;
     base.target_pop = target_pop;
-    base.max_cells = ((target_pop as f64) * 1.15).ceil() as u32;
+    base.max_cells = ((target_pop as f64) * 1.12).ceil() as u32;
     base.max_cells = base.max_cells.clamp(target_pop + 8192, 4_194_304);
-    // Keep initial background lighter so transplanted specimens have room to bloom cleanly
-    base.initial_pop = (target_pop / 6).clamp(8_000, base.max_cells / 2);
+    base.initial_pop = if base.turnover_rate > 0.0 {
+        ((target_pop as f64) * 0.90).round() as u32
+    } else {
+        (target_pop / 6).clamp(8_000, base.max_cells / 2)
+    };
     if base.num_oases > 0 {
         let scale_g = (grid_size as f32) / 512.0;
         base.oasis_radius = (base.oasis_radius * scale_g).clamp(16.0, 140.0);
@@ -598,7 +602,11 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
     let mut early_stopped_reason: Option<String> = None;
 
     let macro_cam = CameraState::centered(cfg.grid_size);
-    let macro_rcfg = RenderConfig::default();
+    let mut macro_rcfg = RenderConfig::default();
+    // Disable field contours on headless macro snapshots so open-endedness embeddings measure
+    // pure organism morphology rather than contour ring artifacts.
+    macro_rcfg.contours_enabled = false;
+    macro_rcfg.contour_opacity = 0.0;
 
     while engine.tick() < args.ticks {
         let cur = engine.tick();

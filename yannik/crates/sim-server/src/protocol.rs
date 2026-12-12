@@ -57,14 +57,29 @@ pub struct CheckpointListEntry {
 pub fn builtin_presets() -> Vec<PresetEntry> {
     vec![
         PresetEntry {
-            id: "membrane".to_string(),
-            label: "Membrane Vesicles (512², Clonal)".to_string(),
-            config: SimConfig::membrane_vesicles_512(),
+            id: "dev_bilateral".to_string(),
+            label: "Developmental Bilateral 160k (512², O(2))".to_string(),
+            config: SimConfig::dev_bilateral_512(),
+        },
+        PresetEntry {
+            id: "dev_polar".to_string(),
+            label: "Developmental Polar 160k (512², SO(2))".to_string(),
+            config: SimConfig::dev_polar_512(),
+        },
+        PresetEntry {
+            id: "dev_cartesian".to_string(),
+            label: "Developmental Cartesian 160k (512²)".to_string(),
+            config: SimConfig::dev_cartesian_512(),
         },
         PresetEntry {
             id: "search".to_string(),
             label: "Search 60k (512², Uniform)".to_string(),
             config: SimConfig::search_default(),
+        },
+        PresetEntry {
+            id: "membrane".to_string(),
+            label: "Membrane Vesicles (512², Clonal)".to_string(),
+            config: SimConfig::membrane_vesicles_512(),
         },
         PresetEntry {
             id: "clonal".to_string(),
@@ -73,7 +88,7 @@ pub fn builtin_presets() -> Vec<PresetEntry> {
         },
         PresetEntry {
             id: "hero_1m".to_string(),
-            label: "Hero 1M (1024², Uniform)".to_string(),
+            label: "Hero 1M (1024², Shared DNA)".to_string(),
             config: SimConfig::hero_1m(),
         },
         PresetEntry {
@@ -91,6 +106,9 @@ pub fn builtin_presets() -> Vec<PresetEntry> {
 
 pub fn resolve_preset(name_or_path: &str, seed_override: Option<u64>) -> anyhow::Result<SimConfig> {
     let mut cfg = match name_or_path {
+        "dev_bilateral" | "bilateral" | "dev" | "dev_bilateral_512" => SimConfig::dev_bilateral_512(),
+        "dev_polar" | "polar" | "dev_polar_512" => SimConfig::dev_polar_512(),
+        "dev_cartesian" | "cartesian" | "dev_cartesian_512" => SimConfig::dev_cartesian_512(),
         "membrane" | "vesicles" | "membrane_vesicles_512" => SimConfig::membrane_vesicles_512(),
         "search" | "default" | "butterfly_search_512" => SimConfig::search_default(),
         "clonal" | "clonal_butterfly_512" => SimConfig::clonal_butterfly_512(),

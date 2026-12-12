@@ -812,24 +812,48 @@ fn update_cell(slot: u32) {
         return;
     }
 
-    // --- Live colour: cohesive lineage hue shifted smoothly by functional RNN state & emission
-    let lineage_angle = TAU * f32(cell.lineage_id >> 8u) / 16777216.0;
-    let state_len = length(h.v0.xy);
-    let emit_scale = max(u.emit_strength * dt, 0.05);
-    let emit_vec = vec2<f32>(
-        emit_lo.x - 0.5 * (emit_lo.y + emit_lo.z),
-        0.8660254 * (emit_lo.y - emit_lo.z),
-    ) / emit_scale;
-    var hue_vec = 0.58 * vec2<f32>(cos(lineage_angle), sin(lineage_angle))
-        + 0.34 * (h.v0.xy / (state_len + 0.35))
-        + 0.28 * softsign2(emit_vec);
-    var hue = lineage_angle;
-    if (length(hue_vec) > 1e-3) { hue = atan2(hue_vec.y, hue_vec.x); }
-    let fullness = clamp(energy / max(u.divide_threshold, EPS), 0.0, 1.0);
-    let value = clamp(0.32 + 0.52 * fullness + 0.55 * activity, 0.0, 1.0);
-    let saturation = clamp(0.94 - 0.30 * activity, 0.62, 1.0);
-    let rgb = value * mix(vec3<f32>(1.0), hue_to_rgb(hue / TAU), saturation);
-    cell.flags_color = pack_color(rgb) | ALIVE_BIT;
+    // --- Live colour -------------------------------------------------------------------------
+    if (u.turnover_rate > 0.0) {
+        // Pure epigenetic cell-type coloring: fixed orthogonal projection of `h.v0..v1` onto a
+        // 2D chroma vector, low-pass filtered in `traits.x` (never filtering the wrapped angle).
+        // Saturation scales with projection magnitude so null/undifferentiated genomes stay gray.
+        let px = dot(h.v0, vec4<f32>(0.7071, 0.0, -0.5, 0.5))
+            + dot(h.v1, vec4<f32>(0.5, -0.5, 0.0, 0.7071));
+        let py = dot(h.v0, vec4<f32>(0.0, 0.7071, 0.5, 0.5))
+            + dot(h.v1, vec4<f32>(0.5, 0.5, -0.7071, 0.0));
+        let raw_chroma = clamp(vec2<f32>(px, py) * 0.45, vec2<f32>(-1.0), vec2<f32>(1.0));
+        let prev_chroma = unpack2x16snorm(cell.traits.x);
+        let chroma = clamp(mix(prev_chroma, raw_chroma, 0.14), vec2<f32>(-1.0), vec2<f32>(1.0));
+        let chroma_mag = length(chroma);
+        let g_norm = clamp(tanh(clamp(raw_growth, -6.0, 6.0)), -1.0, 1.0);
+        cell.traits.x = pack2x16snorm(chroma);
+        cell.traits.y = pack2x16snorm(vec2<f32>(clamp(chroma_mag, 0.0, 1.0), g_norm));
+
+        let hue = select(0.0, atan2(chroma.y, chroma.x) / TAU, chroma_mag > 1e-4);
+        let sat = clamp(chroma_mag * 2.4, 0.0, 0.96);
+        let value = clamp(0.42 + 0.28 * sat + 0.18 * g_norm + 0.35 * activity, 0.26, 1.0);
+        let rgb = value * mix(vec3<f32>(1.0), hue_to_rgb(hue), sat);
+        cell.flags_color = pack_color(rgb) | ALIVE_BIT;
+    } else {
+        // Legacy lineage-tinted functional colouring (used when turnover_rate == 0).
+        let lineage_angle = TAU * f32(cell.lineage_id >> 8u) / 16777216.0;
+        let state_len = length(h.v0.xy);
+        let emit_scale = max(u.emit_strength * dt, 0.05);
+        let emit_vec = vec2<f32>(
+            emit_lo.x - 0.5 * (emit_lo.y + emit_lo.z),
+            0.8660254 * (emit_lo.y - emit_lo.z),
+        ) / emit_scale;
+        var hue_vec = 0.58 * vec2<f32>(cos(lineage_angle), sin(lineage_angle))
+            + 0.34 * (h.v0.xy / (state_len + 0.35))
+            + 0.28 * softsign2(emit_vec);
+        var hue = lineage_angle;
+        if (length(hue_vec) > 1e-3) { hue = atan2(hue_vec.y, hue_vec.x); }
+        let fullness = clamp(energy / max(u.divide_threshold, EPS), 0.0, 1.0);
+        let value = clamp(0.32 + 0.52 * fullness + 0.55 * activity, 0.0, 1.0);
+        let saturation = clamp(0.94 - 0.30 * activity, 0.62, 1.0);
+        let rgb = value * mix(vec3<f32>(1.0), hue_to_rgb(hue / TAU), saturation);
+        cell.flags_color = pack_color(rgb) | ALIVE_BIT;
+    }
 
     cells[slot] = cell;
     free_flag[slot] = 0u;
