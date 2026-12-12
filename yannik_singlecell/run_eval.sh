@@ -1,11 +1,59 @@
 #!/usr/bin/env bash
 # Runs a discovery sweep: ./run_eval.sh [--tag NAME] [--neurons N] [flutterfly-eval sweep flags...]
+# Presets: --fast, and one of --256k --512k --1m --1m-big --2m --2m-big
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 source ./launch_args.sh
+
+WORLD=""
+PRESET_ARGS=()
+SWEEP_ARGS=()
+EXPLICIT_GRID=""
+EXPLICIT_TARGET=""
+EXPLICIT_MIN=""
+EXPLICIT_MAX=""
+for arg in "${ARGS[@]}"; do
+  case "$arg" in
+    --fast)
+      PRESET_ARGS=(--ticks 800 --eval-interval 100 --macro-interval 200)
+      continue ;;
+    --256k|--512k|--1m|--1m-big|--2m|--2m-big)
+      if [[ -n "$WORLD" && "$WORLD" != "$arg" ]]; then
+        echo "Choose one world preset (got $WORLD and $arg)." >&2
+        exit 2
+      fi
+      WORLD="$arg"
+      continue ;;
+    --grid-size|--grid-size=*|grid_size=*|--set=grid_size=*) EXPLICIT_GRID=1 ;;
+    --target-pop|--target-pop=*|target_pop=*|--set=target_pop=*) EXPLICIT_TARGET=1 ;;
+    --min-target-pop|--min-target-pop=*) EXPLICIT_MIN=1 ;;
+    --max-target-pop|--max-target-pop=*) EXPLICIT_MAX=1 ;;
+  esac
+  SWEEP_ARGS+=("$arg")
+done
+
+# Match the yannik sweep presets. Explicit sweep flags follow the defaults.
+case "$WORLD" in
+  --256k)   GRID=640;  TARGET=256000;  FOUNDERS=38000 ;;
+  --512k)   GRID=896;  TARGET=512000;  FOUNDERS=77000 ;;
+  --1m)     GRID=1280; TARGET=1000000; FOUNDERS=150000 ;;
+  --1m-big) GRID=1536; TARGET=1000000; FOUNDERS=150000 ;;
+  --2m)     GRID=1792; TARGET=2000000; FOUNDERS=300000 ;;
+  --2m-big) GRID=2176; TARGET=2000000; FOUNDERS=300000 ;;
+esac
+if [[ -n "$WORLD" ]]; then
+  PRESET_ARGS+=(--clonal-founders "$FOUNDERS")
+  if [[ -z "$EXPLICIT_GRID" ]]; then PRESET_ARGS+=(--grid-size "$GRID"); fi
+  if [[ -z "$EXPLICIT_TARGET" ]]; then
+    if [[ -z "$EXPLICIT_MIN" ]]; then PRESET_ARGS+=(--min-target-pop "$TARGET"); fi
+    if [[ -z "$EXPLICIT_MAX" ]]; then PRESET_ARGS+=(--max-target-pop "$TARGET"); fi
+  fi
+fi
+ARGS=("${PRESET_ARGS[@]}" "${SWEEP_ARGS[@]}")
+
 if [[ -n "$NEURONS" ]]; then
   ARGS+=(--set "rnn_hidden=$NEURONS")
 fi
