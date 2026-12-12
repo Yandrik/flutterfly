@@ -595,9 +595,10 @@ export class Drawer {
   /** Shared developmental DNA uniform size; applies when launching a new world. */
   private paintNeurons(): void {
     const n = this.neurons.current;
-    // Shared f32 WorldGenome: 32 inputs, fanIn recurrent, 24 outputs, bias and leak per neuron; 24 output biases.
+    // Shared f32 WorldGenome: per neuron 56 inputs, fanIn recurrent, 40 outputs, bias and leak;
+    // then 40 output biases, the identity gain and bias maps (24 x 16 each) and a 4 x 4 adhesion matrix.
     const fanIn = this.dense ? n : Math.min(n, DEFAULT_FAN_IN);
-    const floats = n * (32 + fanIn + 24 + 2) + 24;
+    const floats = n * (56 + fanIn + 40 + 2) + 40 + 2 * 24 * 16 + 16;
     const kib = (floats * 4) / 1024;
     const dna = kib < 1024 ? `${kib.toFixed(1)} KiB` : `${(kib / 1024).toFixed(1)} MiB`;
     // Each cell keeps 2 bytes of state per neuron.

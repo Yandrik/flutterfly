@@ -6,8 +6,13 @@ use crate::config::{CameraState, RenderConfig, SimConfig};
 // Core Architectural Constants (must match WGSL shaders bit-for-bit)
 // ============================================================================
 
-pub const RNN_INPUTS: u32 = 32;
-pub const RNN_OUTPUTS: u32 = 24;
+/// Network inputs: 32 senses, the cell's own `IDENTITY_DIM` identity values, and 8 values about
+/// the identity of its neighbourhood.
+pub const RNN_INPUTS: u32 = 56;
+/// Network outputs: `BEHAVIOR_OUTPUTS` actuators followed by `IDENTITY_DIM` identity writes.
+pub const RNN_OUTPUTS: u32 = BEHAVIOR_OUTPUTS + IDENTITY_DIM;
+/// Outputs that act on the world. The cell's identity scales and shifts each of them.
+pub const BEHAVIOR_OUTPUTS: u32 = 24;
 /// Network output that drives growth (division versus apoptosis).
 pub const GROWTH_OUTPUT: u32 = 23;
 /// Hidden activations stored inside `Cell`, which is also the smallest network. Larger networks

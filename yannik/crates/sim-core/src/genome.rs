@@ -2,7 +2,7 @@
 //! cell in a world.
 //!
 //! Weight layout mirrors `rnn::Offsets` in `vec4<f32>` order (`W_in`, `W_rec`, `b_h`, `b_leak`,
-//! `W_out`, `b_out`, adhesion matrix). Because every cell reads the same small uniform buffer (<= 32 KiB even at
+//! `W_out`, `b_out`, identity gain map, identity bias map, adhesion matrix). Because every cell reads the same small uniform buffer (<= 32 KiB even at
 //! 64 dense neurons), weights stay broadcast-cached on the GPU and evolve smoothly in `f32` in the
 //! outer search loop without quantization noise.
 
@@ -19,6 +19,8 @@ use crate::rnn::RnnShape;
 pub const GENOME_FORMAT_VERSION: u32 = 2;
 const GENOME_INIT_SALT: u32 = 0xD2A0_0001;
 const GENOME_MUT_SALT: u32 = 0xD2A0_0002;
+/// Spread of the random identity gain and bias maps at `init_identity_gain = 1`.
+const IDENTITY_MAP_STD: f32 = 0.35;
 
 /// Complete serializable shared developmental genome for a world.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -100,8 +102,11 @@ impl WorldGenome {
                 (base_std * 0.5, false)
             } else if idx < at.b_out {
                 (base_std * cfg.init_out_gain, true)
-            } else {
+            } else if idx < at.id_gain {
                 (base_std * 0.5, false)
+            } else {
+                // How strongly a cell's identity scales and shifts its outputs.
+                (cfg.init_identity_gain * IDENTITY_MAP_STD, true)
             };
 
             for lane in 0..4 {
