@@ -90,7 +90,7 @@ pub struct SimConfig {
     /// Hidden neurons per cell: a multiple of 8, from 8 to `MAX_RNN_HIDDEN`.
     pub rnn_hidden: u32,
     /// Hidden neurons each neuron listens to: a multiple of 4 up to `rnn_hidden` (fully connected),
-    /// or 0 to choose automatically (fully connected up to 64 neurons, 32 above).
+    /// or 0 for the default: 32, or fully connected if the network is not larger than that.
     pub rnn_fan_in: u32,
 
     // --- Field diffusion & decay (3 persistent f32 grids: G, G/2, G/8) ---

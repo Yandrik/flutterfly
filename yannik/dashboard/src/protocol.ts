@@ -158,6 +158,8 @@ export interface Telemetry {
   grid_size: number;
   /** Neurons per cell. */
   rnn_hidden: number;
+  /** Whether launched presets get fully connected networks (`--dense`). */
+  rnn_dense: boolean;
   tick: number;
   pop: number;
   target_pop: number;

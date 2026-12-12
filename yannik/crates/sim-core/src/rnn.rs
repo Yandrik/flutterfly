@@ -14,10 +14,8 @@ use crate::layout::{CELL_HIDDEN, RNN_INPUTS, RNN_OUTPUTS, WEIGHT_SCALE};
 
 /// Largest network the single-pass shader supports.
 pub const MAX_RNN_HIDDEN: u32 = 64;
-/// Networks up to this size are fully connected unless a fan-in is chosen explicitly.
-const DENSE_UP_TO: u32 = 64;
-/// Default fan-in of larger networks.
-const SPARSE_FAN_IN: u32 = 32;
+/// Default fan-in; networks up to this size are fully connected.
+const DEFAULT_FAN_IN: u32 = 32;
 
 /// Word rows of one genome, in order.
 pub(crate) struct Offsets {
@@ -60,8 +58,7 @@ impl RnnShape {
             "rnn_hidden ({hidden}) must be a multiple of 8 in [8, {MAX_RNN_HIDDEN}]"
         );
         let fan_in = match fan_in {
-            0 if hidden <= DENSE_UP_TO => hidden,
-            0 => SPARSE_FAN_IN,
+            0 => hidden.min(DEFAULT_FAN_IN),
             n => n,
         };
         ensure!(
@@ -361,7 +358,10 @@ mod tests {
         let default = RnnShape::default();
         assert_eq!(RnnShape::new(8, 0).unwrap(), default);
         assert_eq!((default.weight_words(), default.hidden_ext_words()), (104, 0));
-        let dense = RnnShape::new(64, 0).unwrap();
+        for (hidden, fan_in) in [(32, 32), (40, 32), (64, 32)] {
+            assert_eq!(RnnShape::new(hidden, 0).unwrap().fan_in(), fan_in);
+        }
+        let dense = RnnShape::new(64, 64).unwrap();
         assert_eq!((dense.fan_in(), dense.weight_words()), (64, 1700));
         assert_eq!(dense.hidden_ext_words(), 28);
         assert_eq!(RnnShape::new(64, 32).unwrap().weight_words(), 1188);

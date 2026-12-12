@@ -213,6 +213,7 @@ fn run_worker_thread(
     let network = NetworkArgs {
         rnn_hidden: Some(config.rnn_hidden),
         rnn_fan_in: Some(config.rnn_fan_in),
+        dense: config.rnn_fan_in == config.rnn_hidden,
     };
     let mut camera = CameraState::centered(config.grid_size);
     let mut render_cfg = RenderConfig::default();
@@ -413,6 +414,7 @@ fn run_worker_thread(
                 seed: config.seed,
                 grid_size: config.grid_size,
                 rnn_hidden: config.rnn_hidden,
+                rnn_dense: network.dense,
                 tick: engine.tick(),
                 pop: last_stats.live_count,
                 target_pop: config.target_pop,
@@ -659,6 +661,7 @@ fn handle_client_command(
                         Some(hidden) if network.rnn_hidden != Some(hidden) => &NetworkArgs {
                             rnn_hidden,
                             rnn_fan_in: None,
+                            dense: network.dense,
                         },
                         _ => network,
                     };

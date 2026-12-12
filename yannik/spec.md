@@ -156,7 +156,7 @@ All fields live on a periodic 2D torus $\Omega = [0, G) \times [0, G)$ stored as
     - Reflection-invariant gradients (`10`): gradient magnitudes $|\nabla c_k|$ (`5`: `E`, `U`, `M_0`, `M_3`, `M_6`) and polarity projections $p_i \cdot \nabla c_k$ (`5`: same 5 channels across all 3 spatial tiers!).
     - Intrinsics (`4`): `energy_norm`, `age_norm`, `speed_norm`, `tanh(clamp(dE_dt, -10, 10))`.
   - **Toggle `sensor_frame`:** `"polarity"` (default — reflection-invariant, makes bilateral wing symmetry the natural default!) or `"cartesian"` (replaces `|∇c|, p·∇c` with raw `∂x, ∂y` to unlock `cells4.mp4`'s geometric/circuit/dripping universes).
-  - **Leaky `tanh` RNN (`H = rnn_hidden`, `8` by default, up to `64`; recurrent fan-in `rnn_fan_in`):**
+  - **Leaky `tanh` RNN (`H = rnn_hidden`, `8` by default, up to `64`; recurrent fan-in `rnn_fan_in`, at most `32` by default):**
     $$z_t = \tanh\big(\text{clamp}(W_{\text{in}} x_t + W_{\text{rec}} h_{t-1} + b_h, -10.0, 10.0)\big)$$
     $$h_t = (1 - \alpha) \odot h_{t-1} + \alpha \odot z_t, \qquad \alpha = \sigma(b_{\text{leak}})$$
     *(A leaky `tanh` unit with self-weight $> 1$ is already bistable for persistent cell types and oscillatory for waves — no 3-gate GRU overhead needed.)*

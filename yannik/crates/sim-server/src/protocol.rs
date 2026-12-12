@@ -110,9 +110,13 @@ pub struct NetworkArgs {
     #[arg(long)]
     pub rnn_hidden: Option<u32>,
 
-    /// Hidden neurons each neuron listens to, a multiple of 4; 0 = automatic.
+    /// Hidden neurons each neuron listens to, a multiple of 4 (default: 32, or all if fewer).
     #[arg(long)]
     pub rnn_fan_in: Option<u32>,
+
+    /// Connect every neuron to all others, whatever the network size.
+    #[arg(long, conflicts_with = "rnn_fan_in")]
+    pub dense: bool,
 }
 
 impl NetworkArgs {
@@ -123,6 +127,9 @@ impl NetworkArgs {
         }
         if let Some(fan_in) = self.rnn_fan_in {
             cfg.rnn_fan_in = fan_in;
+        }
+        if self.dense {
+            cfg.rnn_fan_in = cfg.rnn_hidden;
         }
         cfg.validate()?;
         Ok(cfg)
@@ -221,6 +228,8 @@ pub enum ServerMessage {
         seed: u64,
         grid_size: u32,
         rnn_hidden: u32,
+        /// Whether worlds launched by preset get fully connected networks (`--dense`).
+        rnn_dense: bool,
         tick: u32,
         pop: u32,
         target_pop: u32,

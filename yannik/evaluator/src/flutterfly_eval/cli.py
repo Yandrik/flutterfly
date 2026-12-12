@@ -135,6 +135,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="KEY=VALUE",
         help="override any SimConfig field (repeatable, e.g. --set num_oases=4)",
     )
+    sweep.add_argument(
+        "--dense",
+        action="store_true",
+        help="connect every neuron to all others instead of at most 32",
+    )
     sweep.add_argument("--archive-dir", type=Path, default=_REPO / "archive")
     sweep.add_argument("--checkpoints-dir", type=Path, default=_REPO / "checkpoints")
     sweep.add_argument("--work-dir", type=Path, default=Path("/dev/shm/flutterfly_work"))
@@ -261,6 +266,11 @@ def _build_search_space(args: argparse.Namespace) -> SearchSpace:
             if key in overrides:
                 raise ValueError(f"cannot specify both {flag} and --set {key}=...")
             overrides[key] = cli_value
+
+    if args.dense:
+        if "rnn_fan_in" in overrides:
+            raise ValueError("cannot specify both --dense and --set rnn_fan_in=...")
+        overrides["rnn_fan_in"] = overrides.get("rnn_hidden", 8)
 
     return SearchSpace(
         grid_size=GRID_SIZE if grid_size is None else int(grid_size),

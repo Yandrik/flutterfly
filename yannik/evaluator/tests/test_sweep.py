@@ -375,6 +375,18 @@ def test_genomes_are_only_inherited_between_equal_networks():
     assert inheriting(rnn_fan_in=4) == 0
 
 
+def test_dense_flag_sets_the_fan_in():
+    def network(*flags: str) -> tuple[int, int]:
+        space = cli._build_search_space(cli.build_parser().parse_args(["sweep", *flags]))
+        return P.network_shape(P.propose_config(1, [], space=space).config)
+
+    assert network() == network("--dense") == (8, 8)
+    assert network("--set", "rnn_hidden=64") == (64, 32)
+    assert network("--set", "rnn_hidden=64", "--dense") == (64, 64)
+    with pytest.raises(ValueError, match="--dense"):
+        network("--dense", "--set", "rnn_fan_in=4")
+
+
 def test_parse_override():
     assert P.parse_override("num_oases=4") == ("num_oases", 4)
     assert P.parse_override("cell_diameter_texels=0.72") == ("cell_diameter_texels", 0.72)

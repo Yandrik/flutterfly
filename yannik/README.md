@@ -81,11 +81,13 @@ Built-in presets:
 Every cell runs its own recurrent network with 8 hidden neurons by default. The dashboard has a slider for it under **World**, applied on the next launch. `serve` and `run` take `--rnn-hidden N` (a multiple of 8, up to 64); JSON presets and sweeps (`--set rnn_hidden=32`) use the same name:
 
 ```sh
-./start_flutterfly.sh --rnn-hidden 32
-cargo run --release -p sim-core --example bench -- --rnn 8,16,32,64,64/32   # compare sizes
+./start_flutterfly.sh --neurons 32   # --rnn-hidden 32, with ./archive-n32 and ./checkpoints-n32
+cargo run --release -p sim-core --example bench -- --rnn 8,16,32,64,64/64   # compare sizes
 ```
 
-`--rnn-fan-in K` limits how many neurons each neuron listens to (a multiple of 4). The default, `0`, connects everything up to 64 neurons. Changing either restarts the world. Checkpoints remember their network; genome banks and specimens only fit worlds with the same one.
+See [Separate archives](#separate-archives) for sweeping one size and viewing it.
+
+`--rnn-fan-in K` limits how many neurons each neuron listens to (a multiple of 4). The default, `0`, stands for 32, so networks of up to 32 neurons are fully connected. `--dense` connects everything at any size. Changing either restarts the world. Checkpoints remember their network; genome banks and specimens only fit worlds with the same one.
 
 Measured with the `search` preset (250k target population) on an RTX 4090:
 
@@ -94,10 +96,10 @@ Measured with the `search` preset (250k target population) on an RTX 4090:
 | 8 | 416 | ~1,380 |
 | 16 | 944 | ~1,120 |
 | 32 | 2,384 | ~620 |
-| 64, fan-in 32 | 4,752 | ~340 |
-| 64 | 6,800 | ~260 |
+| 64 | 4,752 | ~340 |
+| 64 with `--dense` | 6,800 | ~260 |
 
-Genomes are stored in two buffers of at most 2 GiB each, which limits the 1M preset to 40 neurons.
+Genomes are stored in two buffers of at most 2 GiB each, which limits the 1M preset to 48 neurons (40 with `--dense`).
 
 ### 2. Native Desktop Viewer (`sim-viewer`)
 
@@ -146,6 +148,15 @@ Key `sweep` sizing & override flags (all default to the `512²` / `80k–250k` s
 - `--cell-diameter D`, `--init-mode {clonal,uniform}`, `--sensor-frame {polarity,cartesian}`
 - `--set KEY=VALUE` — repeatable override for any `SimConfig` field (validated against `crates/sim-core/src/config.rs`)
 
+#### Separate archives
+
+`run_eval.sh` builds `sim-server` and runs a sweep. It and `start_flutterfly.sh` both take `--tag NAME` and `--neurons N`, which pick the folders `archive[-NAME][-nN]` and `checkpoints[-NAME][-nN]` (`-nN-dense` with `--dense`); without either, the plain `archive` and `checkpoints`. All other flags are passed on to `flutterfly-eval sweep` or `sim-server serve`:
+
+```sh
+./run_eval.sh --tag wings --neurons 64 --trials 300 --workers-per-gpu 4   # sweep into archive-wings-n64
+./start_flutterfly.sh --tag wings --neurons 64                           # view it
+```
+
 ### 4. Direct Headless Trials & Video Export
 
 ```sh
@@ -169,6 +180,8 @@ yannik/
 ├── dashboard/           # TypeScript + Vite live viewer & 2D archive scatter atlas
 ├── evaluator/           # Python SigLIP + symmetry discovery sweep, VLM judge, hero breeder, report
 ├── start_flutterfly.sh  # Linux/macOS build-and-run launcher
+├── run_eval.sh          # Linux/macOS sweep launcher
+├── launch_args.sh       # --tag and --neurons handling shared by both scripts
 ├── start_flutterfly.cmd # Windows build-and-run launcher
 └── spec.md              # Architecture and mathematical specification
 ```

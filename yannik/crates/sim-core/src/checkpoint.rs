@@ -83,7 +83,18 @@ pub struct CheckpointMeta {
     pub render_shader_hash: String,
     pub state_hash: String,
     pub created_unix_ms: u64,
+    /// Always names the fan-in explicitly, so that files outlive changes of the default.
+    #[serde(deserialize_with = "config_with_fan_in")]
     pub config: SimConfig,
+}
+
+/// Files that left the fan-in to the default were written when that meant fully connected.
+fn config_with_fan_in<'de, D: serde::Deserializer<'de>>(de: D) -> Result<SimConfig, D::Error> {
+    let mut config = SimConfig::deserialize(de)?;
+    if config.rnn_fan_in == 0 {
+        config.rnn_fan_in = config.rnn_hidden;
+    }
+    Ok(config)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -283,7 +294,10 @@ pub fn save_checkpoint(
             .duration_since(UNIX_EPOCH)
             .context("system clock is before 1970")?
             .as_millis() as u64,
-        config: config.clone(),
+        config: SimConfig {
+            rnn_fan_in: state.shape.fan_in(),
+            ..config.clone()
+        },
     };
     let json = serde_json::to_vec(&meta)?;
     // JSON has no NaN or infinity. Refuse now rather than write a checkpoint that cannot resume.
@@ -1274,6 +1288,23 @@ mod tests {
             }
             sim.step(20);
             assert_eq!(sim.read_stats().non_finite_count, 0);
+        }
+    }
+
+    #[test]
+    fn checkpoints_name_their_fan_in() {
+        let dir = TempDir::new("fan-in");
+        let gpu = &gpus()[0];
+        for (rnn_fan_in, resolved) in [(0, 32), (40, 40)] {
+            let config = SimConfig { rnn_hidden: 40, rnn_fan_in, ..small() };
+            let saved =
+                save_checkpoint(&engine(gpu, config), "", "", &dir.file("c.flf")).unwrap();
+            assert_eq!(saved.config.rnn_fan_in, resolved);
+            // Older files say 0, which used to mean fully connected.
+            let mut json = serde_json::to_value(&saved).unwrap();
+            json["config"]["rnn_fan_in"] = 0.into();
+            let old: CheckpointMeta = serde_json::from_value(json).unwrap();
+            assert_eq!(old.config.rnn_fan_in, 40);
         }
     }
 

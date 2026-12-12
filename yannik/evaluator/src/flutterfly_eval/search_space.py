@@ -43,6 +43,8 @@ _INT_FIELDS = frozenset(
         "rnn_fan_in",
     }
 )
+#: Fan-in of `rnn_fan_in = 0` (`DEFAULT_FAN_IN` in crates/sim-core/src/rnn.rs).
+DEFAULT_FAN_IN = 32
 #: Largest `rnn_hidden` (`MAX_RNN_HIDDEN` in crates/sim-core/src/rnn.rs).
 MAX_RNN_HIDDEN = 64
 _FLOAT_FIELDS = frozenset(
@@ -236,7 +238,7 @@ def validate_sim_override(key: str, value: object) -> object:
             )
         if key == "rnn_fan_in" and (not 0 <= value <= MAX_RNN_HIDDEN or value % 4):
             raise ValueError(
-                f"rnn_fan_in must be 0 (automatic) or a multiple of 4 up to rnn_hidden, got {value}"
+                f"rnn_fan_in must be 0 (default) or a multiple of 4 up to rnn_hidden, got {value}"
             )
         return value
     if key == "decay_morphogens":
@@ -265,7 +267,7 @@ def validate_sim_override(key: str, value: object) -> object:
 def network_shape(config: Mapping[str, object]) -> tuple[int, int]:
     """Resolved `(rnn_hidden, rnn_fan_in)`; genomes only fit worlds with the same shape."""
     hidden = int(config.get("rnn_hidden", 8))
-    return hidden, int(config.get("rnn_fan_in", 0)) or min(hidden, 64 if hidden <= 64 else 32)
+    return hidden, int(config.get("rnn_fan_in", 0)) or min(hidden, DEFAULT_FAN_IN)
 
 
 def parse_override(text: str) -> tuple[str, object]:

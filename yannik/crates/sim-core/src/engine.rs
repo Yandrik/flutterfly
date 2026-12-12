@@ -1702,7 +1702,7 @@ mod tests {
 
     /// `small()` with a larger network: dense, and sparse with a group count that is no power of 2.
     fn larger_networks() -> [SimConfig; 2] {
-        [(64, 0), (40, 16)].map(|(rnn_hidden, rnn_fan_in)| SimConfig {
+        [(64, 64), (40, 16)].map(|(rnn_hidden, rnn_fan_in)| SimConfig {
             rnn_hidden,
             rnn_fan_in,
             ..small()

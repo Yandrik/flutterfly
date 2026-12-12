@@ -292,7 +292,7 @@ fn main() -> Result<()> {
 
     let gpu = GpuContext::new_headless(gpu_idx)?;
 
-    // `--rnn 8,32,64,64/32`: only compare network sizes (`neurons` or `neurons/fan-in`).
+    // `--rnn 8,32,64,64/64`: only compare network sizes (`neurons` or `neurons/fan-in`).
     if let Some(sizes) = args.iter().position(|a| a == "--rnn").and_then(|i| args.get(i + 1)) {
         return bench_network_sizes(&gpu, sizes);
     }

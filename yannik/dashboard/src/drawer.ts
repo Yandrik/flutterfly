@@ -78,6 +78,8 @@ const DEFAULT_PHYSICS: Physics = {
 /** Network sizes the engine accepts: multiples of 8 (crates/sim-core/src/rnn.rs). */
 const NEURON_STEP = 8;
 const MAX_NEURONS = 64;
+/** Other neurons each neuron listens to, unless the server runs with `--dense`. */
+const DEFAULT_FAN_IN = 32;
 /** Genomes live in two GPU buffers of at most 2 GiB each. */
 const MAX_GENOME_BYTES = 2 * 2 ** 31;
 
@@ -119,6 +121,7 @@ export class Drawer {
       this.paintNeurons();
     },
   });
+  private dense = false;
   private readonly neuronsDetail = h("p", { class: "note" });
   private readonly seed = h("input", { id: "seed", type: "number", min: 0, step: 1, value: "42" });
   private readonly checkpoint = h("select", { id: "checkpoint" });
@@ -291,6 +294,10 @@ export class Drawer {
     this.sensor.sync(t.physics.sensor_frame);
     for (const [key, slider] of this.physicsSliders) slider.sync(t.physics[key]);
 
+    if (t.rnn_dense !== this.dense) {
+      this.dense = t.rnn_dense;
+      this.paintNeurons();
+    }
     const job = `${t.preset_name}/${t.seed}/${t.rnn_hidden}`;
     if (!this.jobTouched && job !== this.runningPreset && this.presets.length) {
       this.runningPreset = job;
@@ -509,12 +516,13 @@ export class Drawer {
   private paintNeurons(): void {
     const n = this.neurons.current;
     const cells = Number(this.presets.find((p) => p.id === this.preset.value)?.config["max_cells"]);
-    // One byte per weight: 24 inputs, n recurrent, 16 outputs, bias and leak per neuron; 16 output biases.
-    const bytes = cells * (n * (24 + n + 16 + 2) + 16);
+    // One byte per weight: 24 inputs, fanIn recurrent, 16 outputs, bias and leak per neuron; 16 output biases.
+    const fanIn = this.dense ? n : Math.min(n, DEFAULT_FAN_IN);
+    const bytes = cells * (n * (24 + fanIn + 16 + 2) + 16);
     const hint = bytes > MAX_GENOME_BYTES ? "Too large for this preset." : "Applies on launch.";
     setText(
       this.neuronsDetail,
-      Number.isFinite(bytes) ? `${(bytes / 1e9).toFixed(2)} GB of genomes. ${hint}` : "",
+      Number.isFinite(bytes) ? `${(bytes / 1e9).toFixed(2)} GB of genomes, ${fanIn < n ? `fan-in ${fanIn}` : "fully connected"}. ${hint}` : "",
     );
   }
 

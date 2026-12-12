@@ -10,7 +10,9 @@
 *.jpeg
 /runs
 /checkpoints
+/checkpoints-*
 /archive
+/archive-*
 /evaluator/.venv
 /evaluator/.pytest_cache
 **/__pycache__
