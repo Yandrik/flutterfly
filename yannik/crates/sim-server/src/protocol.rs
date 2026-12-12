@@ -229,11 +229,13 @@ impl From<&RenderConfig> for RenderStyleSnapshot {
 pub struct PhysicsSnapshot {
     pub sensor_frame: SensorFrame,
     pub motor_strength: f32,
+    pub swirl_strength: f32,
+    pub turnover_rate: f32,
+    pub coarse_diff_passes: u32,
     pub chirality_scale: f32,
     pub lenia_strength: f32,
     pub oasis_power: f32,
     pub ambient_energy: f32,
-    pub mutations_per_genome: f32,
 }
 
 impl From<&SimConfig> for PhysicsSnapshot {
@@ -241,11 +243,13 @@ impl From<&SimConfig> for PhysicsSnapshot {
         Self {
             sensor_frame: c.sensor_frame,
             motor_strength: c.motor_strength,
+            swirl_strength: c.swirl_strength,
+            turnover_rate: c.turnover_rate,
+            coarse_diff_passes: c.coarse_diff_passes,
             chirality_scale: c.chirality_scale,
             lenia_strength: c.lenia_strength,
             oasis_power: c.oasis_power,
             ambient_energy: c.ambient_energy,
-            mutations_per_genome: 0.0,
         }
     }
 }
@@ -276,6 +280,8 @@ pub enum ServerMessage {
         field_gini: f32,
         mean_speed: f32,
         mean_energy: f32,
+        life_mu: f32,
+        genome_hash: String,
         non_finite_count: u32,
         paused: bool,
         camera: CameraState,
@@ -361,18 +367,31 @@ pub enum ClientMessage {
     UpdatePhysics {
         sensor_frame: Option<SensorFrame>,
         motor_strength: Option<f32>,
+        swirl_strength: Option<f32>,
+        turnover_rate: Option<f32>,
+        coarse_diff_passes: Option<u32>,
         chirality_scale: Option<f32>,
         lenia_strength: Option<f32>,
         oasis_power: Option<f32>,
         ambient_energy: Option<f32>,
-        mutations_per_genome: Option<f32>,
+    },
+    RerollGenome {
+        seed: Option<u64>,
+    },
+    MutateGenome {
+        sigma: Option<f32>,
+        frac: Option<f32>,
     },
     LoadJob {
         preset: Option<String>,
         seed: Option<u64>,
         checkpoint_id: Option<String>,
         config: Option<SimConfig>,
-        genome_bank_id: Option<String>,
+        #[serde(alias = "genome_bank_id")]
+        genome_id: Option<String>,
+        /// Optional hero upscale grid_size/target_pop when launching a discovered genome at 1M-3M.
+        hero_grid_size: Option<u32>,
+        hero_target_pop: Option<u32>,
         /// Neurons per cell of a `preset` world; defaults to the size the server was started with.
         rnn_hidden: Option<u32>,
     },

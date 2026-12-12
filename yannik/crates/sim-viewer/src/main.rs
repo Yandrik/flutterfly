@@ -754,6 +754,42 @@ impl ViewerState {
                                     .changed();
                                 config_dirty |= ui
                                     .add(
+                                        egui::Slider::new(&mut self.config.swirl_strength, 0.0..=1.5)
+                                            .text("Swirl"),
+                                    )
+                                    .changed();
+                                config_dirty |= ui
+                                    .add(
+                                        egui::Slider::new(&mut self.config.turnover_rate, 0.0..=0.08)
+                                            .text("Turnover rate"),
+                                    )
+                                    .changed();
+                                config_dirty |= ui
+                                    .add(
+                                        egui::Slider::new(&mut self.config.coarse_diff_passes, 1..=8)
+                                            .text("Coarse passes"),
+                                    )
+                                    .changed();
+                                ui.horizontal(|ui| {
+                                    if ui.button("Reroll DNA").clicked() {
+                                        self.config.seed = self
+                                            .config
+                                            .seed
+                                            .wrapping_mul(6364136223846793005)
+                                            .wrapping_add(1442695040888963407);
+                                        if let Ok(g) = sim_core::WorldGenome::from_seed(&self.config) {
+                                            let _ = self.engine.set_genome(g);
+                                            config_dirty = true;
+                                        }
+                                    }
+                                    if ui.button("Mutate DNA").clicked() {
+                                        let salt = (self.engine.tick() as u64).wrapping_add(self.config.seed);
+                                        let next = self.engine.genome().mutate(salt, 0.16, 0.25);
+                                        let _ = self.engine.set_genome(next);
+                                    }
+                                });
+                                config_dirty |= ui
+                                    .add(
                                         egui::Slider::new(&mut self.config.chirality_scale, 0.0..=1.0)
                                             .text("Chirality"),
                                     )

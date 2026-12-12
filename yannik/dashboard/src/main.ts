@@ -102,10 +102,13 @@ const drawer = new Drawer(
   },
   stream,
 );
+const genomeId = (entry: ArchiveEntry): string | undefined =>
+  entry.genome_url?.replace(/^\/api\/archive\/media\//, "").replace(/^\/+/, "") || undefined;
+
 const atlas = new Atlas(byId("atlas"), {
   selectGpu,
   launch: (entry) => {
-    if (loadJob({ config: entry.config, seed: entry.seed })) setMode("live");
+    if (loadJob({ config: entry.config, seed: entry.seed, genome_id: genomeId(entry) })) setMode("live");
   },
   loadCheckpoint: (entry, checkpointId, focus) => {
     if (!loadJob({ checkpoint_id: checkpointId })) return;
@@ -126,6 +129,19 @@ const atlas = new Atlas(byId("atlas"), {
       warmup_ticks: 60,
     });
     if (sent) setMode("live");
+  },
+  launchHero: (entry, millions) => {
+    const sent = loadJob({
+      config: entry.config,
+      seed: entry.seed,
+      genome_id: genomeId(entry),
+      hero_grid_size: HERO_GRID,
+      hero_target_pop: millions * 1_000_000,
+    });
+    if (sent) {
+      toasts.show("info", `Launching ${entry.exp_id} DNA into ${HERO_GRID}² Hero (${millions}M)…`);
+      setMode("live");
+    }
   },
   onArchive: (active) => {
     setText(atlasCount, fmtInt(active));

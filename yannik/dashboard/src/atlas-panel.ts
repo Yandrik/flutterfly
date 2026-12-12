@@ -17,17 +17,20 @@ export interface PanelActions {
   loadCheckpoint(entry: ArchiveEntry, checkpointId: string, focus: boolean): void;
   /** Transplants the entry's best organism into a hero world of `millions` million cells. */
   breed(entry: ArchiveEntry, checkpointId: string, roi: ArchiveRoiSummary, millions: number): void;
+  /** Launches the entry's shared DNA directly into a fresh 1024² Hero world of `millions` million cells. */
+  launchHero(entry: ArchiveEntry, millions: number): void;
 }
 
 const PHYSICS_KEYS: readonly [key: string, label: string][] = [
-  ["init_mode", "Init mode"],
   ["sensor_frame", "Sensor frame"],
-  ["num_oases", "Oases"],
-  ["oasis_power", "Oasis power"],
-  ["ambient_energy", "Ambient energy"],
-  ["lenia_strength", "Lenia strength"],
-  ["chirality_scale", "Chirality"],
-  ["mutations_per_genome", "Mutations / genome"],
+  ["init_mode", "Init mode"],
+  ["turnover_rate", "Turnover rate"],
+  ["swirl_strength", "Swirl"],
+  ["coarse_diff_passes", "Coarse passes"],
+  ["motor_strength", "Motor strength"],
+  ["emit_strength", "Emit strength"],
+  ["drag", "Drag"],
+  ["cell_diameter_texels", "Cell diameter"],
 ];
 
 /** Right-hand atlas panel: the ranked list, and everything known about the selected entry. */
@@ -129,8 +132,10 @@ export class AtlasPanel {
     });
     this.breedButton.addEventListener("click", () => {
       const entry = this.selected;
-      const id = entry && this.checkpointId(entry);
+      if (!entry) return;
+      const id = this.checkpointId(entry);
       if (id && entry.best_roi) this.actions.breed(entry, id, entry.best_roi, this.breedScale.current);
+      else this.actions.launchHero(entry, this.breedScale.current);
     });
     this.footer = h(
       "footer",
@@ -296,6 +301,7 @@ export class AtlasPanel {
       metrics("World", `tick ${fmtInt(entry.tick)}`, [
         ["Population", `${fmtCompact(entry.live_count)} of ${fmtCompact(entry.target_pop)}`],
         ["Organisms (ROIs)", fmtInt(entry.roi_count)],
+        ...(entry.genome_hash ? [["DNA hash", entry.genome_hash.slice(0, 12)] as [string, string]] : []),
         ["Field Gini", fmtFixed(entry.field_gini, 3)],
         ["Mean speed", fmtFixed(entry.mean_speed, 3)],
         ["Grid", `${entry.grid_size}²`],
@@ -355,20 +361,23 @@ export class AtlasPanel {
     this.checkpointButton.disabled = !online || !checkpoint;
     this.focusBest.el.hidden = !checkpoint || !entry.best_roi;
 
-    const breedBlocker = !entry.best_roi
-      ? checkpoint
-        ? "No organism was tracked in this world, so there is nothing to breed."
-        : "Breeding needs a tracked organism and a saved checkpoint; this world has neither."
-      : !checkpoint
-        ? "No checkpoint was saved for this world, so its organism cannot be extracted."
-        : !online
-          ? `Waiting for a connection to ${name}.`
-          : "";
-    setText(this.breedButton, `Breed → Hero ${this.breedScale.current}M`);
+    const canBreed = Boolean(checkpoint && entry.best_roi);
+    const canLaunchHero = hasConfig && exactSeed;
+    const breedBlocker = !online
+      ? `Waiting for a connection to ${name}.`
+      : !canBreed && !canLaunchHero
+        ? "Needs a saved checkpoint + organism or a replayable config to launch a Hero world."
+        : "";
+    setText(
+      this.breedButton,
+      canBreed ? `Breed → Hero ${this.breedScale.current}M` : `Launch DNA → Hero ${this.breedScale.current}M`,
+    );
     this.breedButton.disabled = breedBlocker !== "";
     this.breedButton.title =
       breedBlocker ||
-      `Transplant 4 copies of the best organism into a 1024² world of ${this.breedScale.current}M cells on ${name}`;
+      (canBreed
+        ? `Transplant 4 copies of the best organism into a 1024² world of ${this.breedScale.current}M cells on ${name}`
+        : `Scale this genome to a 1024² world of ${this.breedScale.current}M cells on ${name}`);
 
     const notes: string[] = [];
     if (!online) notes.push(`Waiting for a connection to ${name}.`);
@@ -377,10 +386,11 @@ export class AtlasPanel {
       if (running) notes.push(`Replaces ${running.preset_name}, seed ${running.seed}, on ${name}.`);
       if (!hasConfig) notes.push("This entry has no config, so it cannot be replayed.");
       else if (!exactSeed) notes.push("Its seed is too large for the browser to replay exactly.");
-      else if (entry.parent_exp_id || entry.config["init_mode"] === "genome_bank") {
-        // Sweeps seed most children from the parent's genome bank, which the config does not record.
-        notes.push("Replay starts at tick 0 without inherited genomes, so it may grow a different world.");
-      } else notes.push(`Replay starts at tick 0; this capture is from tick ${fmtInt(entry.tick)}.`);
+      else if (entry.genome_url) {
+        notes.push(`Replays exact archived DNA from tick 0; this capture is from tick ${fmtInt(entry.tick)}.`);
+      } else {
+        notes.push(`Replay starts at tick 0; this capture is from tick ${fmtInt(entry.tick)}.`);
+      }
       if (!checkpoint) notes.push("No checkpoint was saved.");
       else if (this.checkpointIds && !this.checkpointIds.has(checkpoint)) {
         notes.push("Its checkpoint is not in the server's checkpoint folder.");

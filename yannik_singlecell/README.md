@@ -109,10 +109,17 @@ The legend gives the values. The scale is compressed (`asinh`), because typical 
 
 ### 2. Native Desktop Viewer (`sim-viewer`)
 
-Interactive `winit` + `egui` desktop viewer with live physics sliders, click-to-inspect, and WGSL shader hot-reload:
+Standalone interactive `winit` + `egui` desktop viewer with `.flf` checkpoint open/save/drag-and-drop, live physics sliders, click-to-inspect, and optional WGSL shader hot-reload (all shaders are embedded in the binary):
 
 ```sh
 cargo run --release -p sim-viewer -- --preset clonal
+cargo run --release -p sim-viewer -- path/to/world.flf
+```
+
+Cross-compile a single self-contained Windows executable (`target/x86_64-pc-windows-msvc/release/sim-viewer.exe`, statically linked CRT, no extra DLLs or files required) from Linux:
+
+```sh
+./build_windows_viewer.sh
 ```
 
 ### 3. Automated Discovery, Breeding & Showcase (`evaluator/`)

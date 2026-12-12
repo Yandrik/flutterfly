@@ -47,38 +47,42 @@ const STYLE_SPECS: Spec<NumericKey<RenderStyle>>[] = [
 ];
 const PHYSICS_SPECS: Spec<NumericKey<Physics>>[] = [
   ["motor_strength", "Motor strength", 0, 1, 0.005, 3],
+  ["swirl_strength", "Swirl", 0, 1.5, 0.01, 2],
+  ["turnover_rate", "Turnover rate", 0, 0.06, 0.001, 3],
+  ["coarse_diff_passes", "Coarse passes", 1, 8, 1, 0],
   ["chirality_scale", "Chirality", 0, 1, 0.005, 3],
   ["lenia_strength", "Lenia density", 0, 1.5, 0.01, 2],
   ["oasis_power", "Oasis power", 0, 1, 0.005, 3],
   ["ambient_energy", "Ambient energy", 0, 0.03, 0.0001, 4],
-  ["mutations_per_genome", "Mutations / genome", 0, 3, 0.05, 2],
 ];
 
 // Shown until the first telemetry arrives (RenderConfig / SimConfig defaults in sim-core).
 const DEFAULT_STYLE: RenderStyle = {
   mode: "stained_glass",
   contours_enabled: true,
-  contour_opacity: 0.38,
+  contour_opacity: 0.28,
   contour_freq: 1.85,
-  bloom_strength: 0.32,
+  bloom_strength: 0.24,
   exposure: 1.15,
-  splat_radius_cells: 2.6,
-  bokeh_gamma: 1.85,
-  seam_strength: 0.85,
-  macro_gain: 0.95,
+  splat_radius_cells: 1.25,
+  bokeh_gamma: 1.45,
+  seam_strength: 0.9,
+  macro_gain: 1.05,
   field_view: "off",
   field_opacity: 0.55,
   field_auto_range: true,
   field_range: 1,
 };
 const DEFAULT_PHYSICS: Physics = {
-  sensor_frame: "polarity",
+  sensor_frame: "bilateral",
   motor_strength: 0.28,
+  swirl_strength: 0.45,
+  turnover_rate: 0.015,
+  coarse_diff_passes: 2,
   chirality_scale: 0,
-  lenia_strength: 0.34,
+  lenia_strength: 0,
   oasis_power: 0.08,
   ambient_energy: 0.0035,
-  mutations_per_genome: 0.6,
 };
 
 /** Network sizes the engine accepts: multiples of 8 (crates/sim-core/src/rnn.rs). */
@@ -86,8 +90,6 @@ const NEURON_STEP = 8;
 const MAX_NEURONS = 64;
 /** Other neurons each neuron listens to, unless the server runs with `--dense`. */
 const DEFAULT_FAN_IN = 32;
-/** Genomes live in two GPU buffers of at most 2 GiB each. */
-const MAX_GENOME_BYTES = 2 * 2 ** 31;
 
 const RENDER_MODES = [
   ["stained_glass", "Stained Glass"],
@@ -128,7 +130,7 @@ export class Drawer {
     min: NEURON_STEP,
     max: MAX_NEURONS,
     step: NEURON_STEP,
-    value: NEURON_STEP,
+    value: 16,
     format: String,
     onInput: () => {
       this.jobTouched = true;
@@ -227,12 +229,17 @@ export class Drawer {
     this.sensor = new Segmented<SensorFrame>(
       "Sensor frame",
       [
-        ["polarity", "Polarity"],
+        ["bilateral", "Bilateral"],
+        ["polar", "Polar"],
         ["cartesian", "Cartesian"],
       ],
       DEFAULT_PHYSICS.sensor_frame,
       (sensor_frame) => this.setPhysics({ sensor_frame }),
     );
+    const rerollDna = h("button", { type: "button" }, "Reroll DNA");
+    const mutateDna = h("button", { type: "button" }, "Mutate DNA");
+    rerollDna.addEventListener("click", () => actions.send({ type: "reroll_genome" }));
+    mutateDna.addEventListener("click", () => actions.send({ type: "mutate_genome", sigma: 0.16, frac: 0.25 }));
     this.quality = new Slider({
       label: "JPEG quality",
       min: QUALITY_MIN,
@@ -260,6 +267,7 @@ export class Drawer {
         "Physics",
         true,
         this.sensor.el,
+        h("div", { class: "row" }, rerollDna, mutateDna),
         ...PHYSICS_SPECS.map((spec) => {
           const [key] = spec;
           const slider = makeSlider(spec, DEFAULT_PHYSICS[key], (v) => this.setPhysics({ [key]: v }));
@@ -344,7 +352,8 @@ export class Drawer {
     this.fieldAuto.sync(t.render_style.field_auto_range);
     this.fieldRange.sync(t.render_style.field_range);
     this.paintField();
-    this.sensor.sync(t.physics.sensor_frame);
+    const frame = (t.physics.sensor_frame as string) === "polarity" ? "bilateral" : t.physics.sensor_frame;
+    this.sensor.sync(frame);
     for (const [key, slider] of this.physicsSliders) slider.sync(t.physics[key]);
 
     if (t.rnn_dense !== this.dense) {
@@ -579,17 +588,16 @@ export class Drawer {
     this.paintNeurons();
   }
 
-  /** Genome memory of the world that would be launched; the server has the last word on it. */
+  /** Shared developmental DNA uniform size; applies when launching a new world. */
   private paintNeurons(): void {
     const n = this.neurons.current;
-    const cells = Number(this.presets.find((p) => p.id === this.preset.value)?.config["max_cells"]);
-    // One byte per weight: 24 inputs, fanIn recurrent, 16 outputs, bias and leak per neuron; 16 output biases.
+    // Shared f32 WorldGenome: 32 inputs, fanIn recurrent, 24 outputs, bias and leak per neuron; 24 output biases.
     const fanIn = this.dense ? n : Math.min(n, DEFAULT_FAN_IN);
-    const bytes = cells * (n * (24 + fanIn + 16 + 2) + 16);
-    const hint = bytes > MAX_GENOME_BYTES ? "Too large for this preset." : "Applies on launch.";
+    const floats = n * (32 + fanIn + 24 + 2) + 24;
+    const kib = (floats * 4) / 1024;
     setText(
       this.neuronsDetail,
-      Number.isFinite(bytes) ? `${(bytes / 1e9).toFixed(2)} GB of genomes, ${fanIn < n ? `fan-in ${fanIn}` : "fully connected"}. ${hint}` : "",
+      `${kib.toFixed(1)} KiB shared DNA, ${fanIn < n ? `fan-in ${fanIn}` : "fully connected"}. Applies on launch.`,
     );
   }
 

@@ -431,6 +431,8 @@ fn run_worker_thread(
                 field_gini: last_field_gini,
                 mean_speed,
                 mean_energy,
+                life_mu: last_stats.life_mu,
+                genome_hash: engine.genome().hash(),
                 non_finite_count: last_stats.non_finite_count,
                 paused,
                 camera,
@@ -599,17 +601,29 @@ fn handle_client_command(
         ClientMessage::UpdatePhysics {
             sensor_frame,
             motor_strength,
+            swirl_strength,
+            turnover_rate,
+            coarse_diff_passes,
             chirality_scale,
             lenia_strength,
             oasis_power,
             ambient_energy,
-            mutations_per_genome: _,
         } => {
             if let Some(v) = sensor_frame {
                 config.sensor_frame = v;
             }
             if let Some(v) = motor_strength {
                 config.motor_strength = v.clamp(0.0, 2.0);
+            }
+            if let Some(v) = swirl_strength {
+                config.swirl_strength = v.clamp(0.0, 2.0);
+            }
+            if let Some(v) = turnover_rate {
+                let max_r = (0.15 / config.dt.max(1e-3)).min(0.15);
+                config.turnover_rate = v.clamp(0.0, max_r);
+            }
+            if let Some(v) = coarse_diff_passes {
+                config.coarse_diff_passes = v.clamp(1, 8);
             }
             if let Some(v) = chirality_scale {
                 config.chirality_scale = v.clamp(0.0, 2.0);
@@ -626,12 +640,72 @@ fn handle_client_command(
             engine.update_config(config.clone());
             None
         }
+        ClientMessage::RerollGenome { seed } => {
+            let new_seed = seed.unwrap_or_else(|| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(1);
+                config.seed.wrapping_mul(6364136223846793005).wrapping_add(now ^ 0x9E37_79B9)
+            });
+            let mut probe = config.clone();
+            probe.seed = new_seed;
+            match WorldGenome::from_seed(&probe).and_then(|g| engine.set_genome(g)) {
+                Ok(()) => {
+                    config.seed = new_seed;
+                    engine.update_config(config.clone());
+                    *force_render = true;
+                    Some(ServerMessage::Status {
+                        ok: true,
+                        message: format!(
+                            "Rerolled shared DNA (seed {}, hash {})",
+                            new_seed,
+                            &engine.genome().hash()[..8]
+                        ),
+                    })
+                }
+                Err(e) => Some(ServerMessage::Status {
+                    ok: false,
+                    message: format!("DNA reroll failed: {e}"),
+                }),
+            }
+        }
+        ClientMessage::MutateGenome { sigma, frac } => {
+            let s = sigma.unwrap_or(0.16).clamp(0.01, 2.0);
+            let f = frac.unwrap_or(0.25).clamp(0.01, 1.0);
+            let salt = (engine.tick() as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(7);
+            let next = engine.genome().mutate(salt, s, f);
+            match engine.set_genome(next) {
+                Ok(()) => {
+                    *force_render = true;
+                    Some(ServerMessage::Status {
+                        ok: true,
+                        message: format!(
+                            "Mutated shared DNA (σ={s:.2}, frac={:.0}%, hash {})",
+                            f * 100.0,
+                            &engine.genome().hash()[..8]
+                        ),
+                    })
+                }
+                Err(e) => Some(ServerMessage::Status {
+                    ok: false,
+                    message: format!("DNA mutation failed: {e}"),
+                }),
+            }
+        }
         ClientMessage::LoadJob {
             preset,
             seed,
             checkpoint_id,
             config: inline_cfg,
-            genome_bank_id,
+            genome_id,
+            hero_grid_size,
+            hero_target_pop,
             rnn_hidden,
         } => {
             if let Some(ckpt_id) = checkpoint_id.filter(|s| !s.is_empty()) {
@@ -669,9 +743,12 @@ fn handle_client_command(
                     if let Some(s) = seed {
                         cfg.seed = s;
                     }
+                    if let (Some(hg), Some(hp)) = (hero_grid_size, hero_target_pop) {
+                        cfg = scale_config_to_hero(cfg, hg.clamp(128, 2048), hp.clamp(10_000, 4_000_000));
+                    }
                     cfg.validate().map(|_| cfg)
                 } else {
-                    let preset_name = preset.unwrap_or_else(|| "search".to_string());
+                    let preset_name = preset.unwrap_or_else(|| "dev_bilateral".to_string());
                     let network = match rnn_hidden {
                         // The server's fan-in was chosen for the server's size.
                         Some(hidden) if network.rnn_hidden != Some(hidden) => &NetworkArgs {
@@ -686,7 +763,7 @@ fn handle_client_command(
                 match target_cfg_res.and_then(|cfg| engine.reset(cfg.clone()).map(|_| cfg)) {
                     Ok(cfg) => {
                         let mut genome_note = String::new();
-                        if let Some(rel) = genome_bank_id.filter(|s| !s.is_empty()) {
+                        if let Some(rel) = genome_id.filter(|s| !s.is_empty()) {
                             let rel_path = Path::new(&rel);
                             let safe = !rel_path.is_absolute()
                                 && !rel_path.components().any(|c| {
@@ -702,12 +779,15 @@ fn handle_client_command(
                                     match WorldGenome::load_json(&gpath)
                                         .and_then(|g| engine.set_genome(g))
                                     {
-                                        Ok(()) => genome_note = format!(" + genome {rel}"),
+                                        Ok(()) => genome_note = format!(" + DNA {rel}"),
                                         Err(e) => {
                                             warn!("Failed loading genome {:?}: {e}", gpath);
-                                            genome_note = format!(" without genome: {e}");
+                                            genome_note = format!(" without DNA: {e}");
                                         }
                                     }
+                                } else {
+                                    warn!("Requested genome {:?} not found", gpath);
+                                    genome_note = format!(" (DNA {rel} not found)");
                                 }
                             }
                         }

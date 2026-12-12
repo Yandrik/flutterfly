@@ -1,7 +1,7 @@
 // Wire protocol shared with `sim-server` (spec.md section 6).
 
 export type RenderMode = "stained_glass" | "voronoi_dome" | "brightfield";
-export type SensorFrame = "polarity" | "cartesian";
+export type SensorFrame = "bilateral" | "polar" | "cartesian";
 /** World field shown as a heatmap: food, morphogens M0..M7, cell density or corpses. */
 export type FieldView =
   | "off"
@@ -44,11 +44,13 @@ export interface RenderStyle {
 export interface Physics {
   sensor_frame: SensorFrame;
   motor_strength: number;
+  swirl_strength: number;
+  turnover_rate: number;
+  coarse_diff_passes: number;
   chirality_scale: number;
   lenia_strength: number;
   oasis_power: number;
   ambient_energy: number;
-  mutations_per_genome: number;
 }
 
 // --- HTTP -------------------------------------------------------------------------------------
@@ -143,6 +145,8 @@ export interface ArchiveEntry {
   best_crop_url: string | null;
   motion_strip_url: string | null;
   checkpoint_id: string | null;
+  genome_hash?: string;
+  genome_url?: string | null;
   config: Record<string, unknown>;
   vlm_caption: string | null;
   created_unix_ms: number;
@@ -162,7 +166,7 @@ export interface ArchiveResponse {
   total_evaluated: number;
   total_early_stopped?: number;
   total_admitted?: number;
-  genome_bank_path?: string | null;
+  best_genome_path?: string | null;
   entries: ArchiveEntry[];
 }
 
@@ -192,6 +196,8 @@ export interface Telemetry {
   field_gini: number;
   mean_speed: number;
   mean_energy: number;
+  life_mu?: number;
+  genome_hash?: string;
   non_finite_count: number;
   paused: boolean;
   camera: Camera;
@@ -230,8 +236,11 @@ export interface LoadJob {
   seed?: number;
   checkpoint_id?: string;
   config?: Record<string, unknown>;
-  /** Genome bank in the archive folder that seeds the founders of a `preset` or `config` world. */
-  genome_bank_id?: string;
+  /** Shared WorldGenome JSON path (relative to archive folder) to load after world reset. */
+  genome_id?: string;
+  /** Optional hero upscale grid size and target population. */
+  hero_grid_size?: number;
+  hero_target_pop?: number;
   /** Neurons per cell of a `preset` world. */
   rnn_hidden?: number;
 }
@@ -255,6 +264,8 @@ export type ClientMessage =
   | { type: "sim_control"; paused?: boolean; target_steps_per_sec?: number; step_once?: boolean }
   | ({ type: "render_style" } & Partial<RenderStyle>)
   | ({ type: "update_physics" } & Partial<Physics>)
+  | { type: "reroll_genome"; seed?: number }
+  | { type: "mutate_genome"; sigma?: number; frac?: number }
   | ({ type: "load_job" } & LoadJob)
   | ({ type: "breed_specimen" } & BreedSpecimen)
   | { type: "save_checkpoint"; name?: string }

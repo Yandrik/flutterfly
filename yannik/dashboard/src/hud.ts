@@ -53,7 +53,8 @@ export class Hud {
 
   setTelemetry(t: Telemetry): void {
     setText(this.name, `GPU ${t.gpu_id}${t.gpu_name ? ` · ${t.gpu_name}` : ""}`);
-    setText(this.job, `${t.preset_name} · seed ${t.seed}${t.paused ? " · paused" : ""}`);
+    const dna = t.genome_hash ? ` · DNA ${t.genome_hash.slice(0, 8)}` : "";
+    setText(this.job, `${t.preset_name} · seed ${t.seed}${dna}${t.paused ? " · paused" : ""}`);
     this.set("tick", fmtInt(t.tick));
     this.set("pop", fmtInt(t.pop), `of ${fmtCompact(t.target_pop)}`);
     this.set("sps", fmtFixed(t.steps_per_sec, 1), `of ${fmtFixed(t.target_steps_per_sec, 0)}`);

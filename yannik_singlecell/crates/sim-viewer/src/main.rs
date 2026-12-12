@@ -1,4 +1,7 @@
-use std::path::PathBuf;
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,7 +12,10 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use sim_core::config::{
     CameraState, FieldView, InitMode, RenderConfig, RenderMode, SensorFrame, SimConfig,
 };
-use sim_core::{CellInspectInfo, FieldAutoRange, GpuContext, SimEngine, SimRenderer, SimStats};
+use sim_core::{
+    CellInspectInfo, CheckpointMeta, FieldAutoRange, GpuContext, SimEngine, SimRenderer, SimStats,
+    load_checkpoint, read_checkpoint_meta, save_checkpoint,
+};
 use tracing::{error, info, warn};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -21,13 +27,27 @@ use winit::window::{Window, WindowAttributes, WindowId};
 #[derive(Parser, Debug)]
 #[command(name = "sim-viewer", about = "Flutterfly interactive WebGPU ALife viewer")]
 struct Cli {
-    /// Built-in preset name (`search`, `clonal`, `hero`, `dense`) or path to a JSON SimConfig.
+    /// Optional `.flf` checkpoint, JSON `SimConfig`, or built-in preset name.
+    /// Supports dragging a `.flf` file directly onto the executable.
+    #[arg(value_name = "FILE_OR_PRESET")]
+    input: Option<PathBuf>,
+
+    /// Load a `.flf` checkpoint on startup.
+    #[arg(long, value_name = "PATH")]
+    checkpoint: Option<PathBuf>,
+
+    /// Built-in preset name (`membrane`, `search`, `clonal`, `hero`, `dense`, `dense_3m`),
+    /// or path to a JSON SimConfig or `.flf` checkpoint.
     #[arg(long, default_value = "search")]
     preset: String,
 
-    /// Override random seed.
+    /// Override random seed (ignored when loading a `.flf` checkpoint).
     #[arg(long)]
     seed: Option<u64>,
+
+    /// Start paused (useful when inspecting a `.flf` checkpoint before stepping).
+    #[arg(long)]
+    paused: bool,
 
     /// Pin to a specific hardware GPU index (0-based).
     #[arg(long)]
@@ -46,13 +66,89 @@ struct Cli {
     height: u32,
 }
 
-fn load_initial_config(cli: &Cli) -> Result<SimConfig> {
-    let mut cfg = match cli.preset.as_str() {
-        "membrane" | "vesicles" => SimConfig::membrane_vesicles_512(),
-        "search" | "default" => SimConfig::search_default(),
-        "clonal" => SimConfig::clonal_butterfly_512(),
-        "hero" | "hero_1m" => SimConfig::hero_1m(),
-        "dense" | "dense_2m" => SimConfig::dense_hero_2m(),
+enum InitialSource {
+    Config(SimConfig),
+    Checkpoint { path: PathBuf, meta: CheckpointMeta },
+}
+
+impl InitialSource {
+    fn config(&self) -> &SimConfig {
+        match self {
+            Self::Config(cfg) => cfg,
+            Self::Checkpoint { meta, .. } => &meta.config,
+        }
+    }
+}
+
+fn is_flf_path(path: &Path) -> bool {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("flf"))
+    {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && &magic == b"FLF1"
+}
+
+fn ensure_flf_extension(path: PathBuf) -> PathBuf {
+    let has_flf = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("flf"));
+    if has_flf {
+        path
+    } else {
+        let mut s = path.into_os_string();
+        s.push(".flf");
+        PathBuf::from(s)
+    }
+}
+
+fn normalize_save_path(path: PathBuf) -> PathBuf {
+    match path.parent() {
+        Some(p) if p.as_os_str().is_empty() => PathBuf::from(".").join(path),
+        _ => path,
+    }
+}
+
+fn sanitize_filename_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "flutterfly".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn file_display_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn resolve_config_arg(spec: &str, seed_override: Option<u64>) -> Result<SimConfig> {
+    let mut cfg = match spec {
+        "membrane" | "vesicles" | "membrane_vesicles_512" => SimConfig::membrane_vesicles_512(),
+        "search" | "default" | "butterfly_search_512" => SimConfig::search_default(),
+        "clonal" | "clonal_butterfly_512" => SimConfig::clonal_butterfly_512(),
+        "hero" | "hero_1m" | "hero_1m_1024" => SimConfig::hero_1m(),
+        "dense" | "dense_2m" | "dense_hero_2m_1024" => SimConfig::dense_hero_2m(),
+        "dense_3m" | "hero_3m" | "dense_hero_3m_1024" => SimConfig::dense_hero_3m(),
         path => {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("Failed to read preset JSON at {path}"))?;
@@ -60,12 +156,62 @@ fn load_initial_config(cli: &Cli) -> Result<SimConfig> {
                 .with_context(|| format!("Failed to parse preset JSON at {path}"))?
         }
     };
-    if let Some(seed) = cli.seed {
+    if let Some(seed) = seed_override {
         cfg.seed = seed;
     }
     cfg.validate()?;
     Ok(cfg)
 }
+
+fn resolve_initial_source(cli: &Cli) -> Result<InitialSource> {
+    if let Some(path) = &cli.checkpoint {
+        let meta = read_checkpoint_meta(path)
+            .with_context(|| format!("Failed to read checkpoint {}", path.display()))?;
+        return Ok(InitialSource::Checkpoint {
+            path: path.clone(),
+            meta,
+        });
+    }
+
+    if let Some(input) = &cli.input {
+        if is_flf_path(input) {
+            let meta = read_checkpoint_meta(input)
+                .with_context(|| format!("Failed to read checkpoint {}", input.display()))?;
+            return Ok(InitialSource::Checkpoint {
+                path: input.clone(),
+                meta,
+            });
+        }
+        let spec = input.to_string_lossy();
+        let cfg = resolve_config_arg(&spec, cli.seed)?;
+        return Ok(InitialSource::Config(cfg));
+    }
+
+    let preset_path = Path::new(&cli.preset);
+    if is_flf_path(preset_path) {
+        let meta = read_checkpoint_meta(preset_path)
+            .with_context(|| format!("Failed to read checkpoint {}", preset_path.display()))?;
+        return Ok(InitialSource::Checkpoint {
+            path: preset_path.to_path_buf(),
+            meta,
+        });
+    }
+
+    let cfg = resolve_config_arg(&cli.preset, cli.seed)?;
+    Ok(InitialSource::Config(cfg))
+}
+
+#[cfg(target_os = "windows")]
+fn show_fatal_error(title: &str, message: &str) {
+    let _ = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(title)
+        .set_description(message)
+        .show();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn show_fatal_error(_title: &str, _message: &str) {}
 
 fn detect_shaders_dir(explicit: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(p) = explicit {
@@ -117,6 +263,9 @@ struct ViewerState {
     show_controls: bool,
     show_hud: bool,
     status_banner: Option<(String, bool, Instant)>,
+    loaded_checkpoint: Option<PathBuf>,
+    last_dialog_dir: Option<PathBuf>,
+    hovered_file: Option<PathBuf>,
 
     // Shader hot-reload
     shaders_dir: Option<PathBuf>,
@@ -126,7 +275,7 @@ struct ViewerState {
 }
 
 impl ViewerState {
-    fn new(window: Arc<Window>, cli: &Cli, config: SimConfig) -> Result<Self> {
+    fn new(window: Arc<Window>, cli: &Cli, initial: &InitialSource) -> Result<Self> {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
@@ -161,7 +310,8 @@ impl ViewerState {
         };
         surface.configure(&gpu.device, &surface_config);
 
-        let engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), config.clone())?;
+        let mut config = initial.config().clone();
+        let mut engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), config.clone())?;
         let renderer = SimRenderer::new(
             gpu.device.clone(),
             gpu.queue.clone(),
@@ -169,6 +319,37 @@ impl ViewerState {
             width,
             height,
         )?;
+
+        let mut loaded_checkpoint = None;
+        let mut last_dialog_dir = None;
+        let mut status_banner = None;
+
+        if let InitialSource::Checkpoint { path, .. } = initial {
+            let meta = load_checkpoint(&mut engine, path)
+                .with_context(|| format!("Failed to load checkpoint {}", path.display()))?;
+            config = meta.config.clone();
+            let name = file_display_name(path);
+            info!(
+                checkpoint = %path.display(),
+                tick = meta.tick,
+                live_count = meta.live_count,
+                "Loaded initial .flf checkpoint"
+            );
+            status_banner = Some((
+                format!(
+                    "Loaded {} (tick {}, pop {})",
+                    name, meta.tick, meta.live_count
+                ),
+                false,
+                Instant::now(),
+            ));
+            last_dialog_dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf);
+            loaded_checkpoint = Some(path.clone());
+        }
+
         let last_stats = engine.read_stats();
 
         let egui_ctx = egui::Context::default();
@@ -191,7 +372,7 @@ impl ViewerState {
 
         let camera = CameraState::centered(config.grid_size);
 
-        Ok(Self {
+        let state = Self {
             window,
             gpu,
             surface,
@@ -206,7 +387,7 @@ impl ViewerState {
             render_cfg: RenderConfig::default(),
             field_auto_range: FieldAutoRange::default(),
             last_field: FieldView::M0,
-            paused: false,
+            paused: cli.paused,
             step_once: false,
             target_steps_per_sec: 64.0,
             step_accumulator: 0.0,
@@ -220,12 +401,25 @@ impl ViewerState {
             inspected: None,
             show_controls: true,
             show_hud: true,
-            status_banner: None,
+            status_banner,
+            loaded_checkpoint,
+            last_dialog_dir,
+            hovered_file: None,
             shaders_dir,
             _watcher: watcher,
             reload_rx,
             last_reload_attempt: Instant::now() - Duration::from_secs(10),
-        })
+        };
+        state.update_window_title();
+        Ok(state)
+    }
+
+    fn update_window_title(&self) {
+        let title = match &self.loaded_checkpoint {
+            Some(path) => format!("Flutterfly — {}", file_display_name(path)),
+            None => format!("Flutterfly — {}", self.config.preset_name),
+        };
+        self.window.set_title(&title);
     }
 
     fn start_shader_watcher(
@@ -355,7 +549,7 @@ impl ViewerState {
     fn save_screenshot(&mut self) {
         let filename = format!(
             "flutterfly_{}_t{:06}.png",
-            self.config.preset_name,
+            sanitize_filename_stem(&self.config.preset_name),
             self.engine.tick()
         );
         let path = PathBuf::from(&filename);
@@ -374,7 +568,7 @@ impl ViewerState {
     }
 
     fn save_preset_json(&mut self) {
-        let filename = format!("{}_preset.json", self.config.preset_name);
+        let filename = format!("{}_preset.json", sanitize_filename_stem(&self.config.preset_name));
         match serde_json::to_string_pretty(&self.config)
             .map_err(anyhow::Error::from)
             .and_then(|s| std::fs::write(&filename, s).map_err(anyhow::Error::from))
@@ -384,13 +578,150 @@ impl ViewerState {
         }
     }
 
+    fn load_checkpoint_file(&mut self, path: PathBuf) {
+        let name = file_display_name(&path);
+        match load_checkpoint(&mut self.engine, &path) {
+            Ok(meta) => {
+                self.config = meta.config.clone();
+                self.camera = CameraState::centered(self.config.grid_size);
+                self.field_auto_range = FieldAutoRange::default();
+                self.last_stats = self.engine.read_stats();
+                self.inspected = None;
+                self.step_accumulator = 0.0;
+                self.last_dialog_dir = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf);
+                self.loaded_checkpoint = Some(path);
+                self.update_window_title();
+                self.set_banner(
+                    format!("Loaded {} (tick {}, pop {})", name, meta.tick, meta.live_count),
+                    false,
+                );
+            }
+            Err(e) => self.set_banner(format!("Failed to load {name}: {e:#}"), true),
+        }
+    }
+
+    fn save_checkpoint_file(&mut self, path: PathBuf) {
+        let path = normalize_save_path(ensure_flf_extension(path));
+        let name = file_display_name(&path);
+        match save_checkpoint(
+            &self.engine,
+            &self.gpu.info.name,
+            &self.renderer.shader_hash(),
+            &path,
+        ) {
+            Ok(meta) => {
+                self.last_dialog_dir = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf);
+                self.loaded_checkpoint = Some(path);
+                self.update_window_title();
+                self.set_banner(
+                    format!("Saved {} (tick {}, pop {})", name, meta.tick, meta.live_count),
+                    false,
+                );
+            }
+            Err(e) => self.set_banner(format!("Failed to save {name}: {e:#}"), true),
+        }
+    }
+
+    fn load_preset_json_file(&mut self, path: PathBuf) {
+        let name = file_display_name(&path);
+        let res = std::fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read {}", path.display()))
+            .and_then(|text| {
+                let cfg: SimConfig = serde_json::from_str(&text)
+                    .with_context(|| format!("Failed to parse {}", path.display()))?;
+                cfg.validate()?;
+                Ok(cfg)
+            });
+        match res {
+            Ok(cfg) => {
+                self.last_dialog_dir = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf);
+                self.apply_reset(cfg);
+            }
+            Err(e) => self.set_banner(format!("Failed to load {name}: {e:#}"), true),
+        }
+    }
+
+    fn handle_dropped_file(&mut self, path: PathBuf) {
+        self.hovered_file = None;
+        if is_flf_path(&path) {
+            self.load_checkpoint_file(path);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            self.load_preset_json_file(path);
+        } else {
+            self.set_banner(
+                format!(
+                    "Unsupported file '{}': drop a .flf checkpoint or .json preset",
+                    file_display_name(&path)
+                ),
+                true,
+            );
+        }
+    }
+
+    fn open_file_dialog(&mut self) {
+        self.dragging = false;
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Open Flutterfly Checkpoint or Preset")
+            .set_parent(&*self.window)
+            .add_filter("Flutterfly Checkpoint (*.flf)", &["flf"])
+            .add_filter("Preset JSON (*.json)", &["json"])
+            .add_filter("All Files", &["*"]);
+        if let Some(dir) = &self.last_dialog_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        let picked = dialog.pick_file();
+        self.last_frame = Instant::now();
+        if let Some(path) = picked {
+            self.handle_dropped_file(path);
+        }
+    }
+
+    fn save_checkpoint_dialog(&mut self) {
+        self.dragging = false;
+        let default_name = format!(
+            "{}_t{:06}.flf",
+            sanitize_filename_stem(&self.config.preset_name),
+            self.engine.tick()
+        );
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Save Flutterfly Checkpoint")
+            .set_parent(&*self.window)
+            .add_filter("Flutterfly Checkpoint (*.flf)", &["flf"])
+            .set_file_name(&default_name);
+        if let Some(dir) = &self.last_dialog_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        let picked = dialog.save_file();
+        self.last_frame = Instant::now();
+        if let Some(path) = picked {
+            self.save_checkpoint_file(path);
+        }
+    }
+
     fn apply_reset(&mut self, new_cfg: SimConfig) {
         match self.engine.reset(new_cfg.clone()) {
             Ok(()) => {
                 self.config = new_cfg;
                 self.camera = CameraState::centered(self.config.grid_size);
+                self.field_auto_range = FieldAutoRange::default();
                 self.last_stats = self.engine.read_stats();
                 self.inspected = None;
+                self.step_accumulator = 0.0;
+                self.loaded_checkpoint = None;
+                self.update_window_title();
                 self.set_banner(
                     format!("Reset '{}' (seed {})", self.config.preset_name, self.config.seed),
                     false,
@@ -406,6 +737,9 @@ impl ViewerState {
         let mut want_reload = false;
         let mut want_screenshot = false;
         let mut want_save_preset = false;
+        let mut want_open_file = false;
+        let mut want_save_checkpoint = false;
+        let mut want_reload_checkpoint = false;
 
         // Minimal corner HUD (matching cells1/cells2 aesthetic)
         if self.show_hud {
@@ -484,6 +818,30 @@ impl ViewerState {
             }
         }
 
+        // Drag-and-drop overlay while hovering a file over the window
+        if let Some(path) = &self.hovered_file {
+            egui::Area::new(egui::Id::new("drop_overlay"))
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgba_unmultiplied(12, 24, 38, 235))
+                        .stroke(egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(100, 195, 255)))
+                        .corner_radius(10.0)
+                        .inner_margin(egui::Margin::symmetric(24, 16))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Drop to load {}",
+                                    file_display_name(path)
+                                ))
+                                .size(18.0)
+                                .color(egui::Color32::WHITE),
+                            );
+                        });
+                });
+        }
+
         // Click-to-inspect cell window
         if let Some(info) = &self.inspected {
             let mut open = true;
@@ -547,6 +905,38 @@ impl ViewerState {
                             ))
                             .small(),
                         );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "World: {}²  •  {} neurons/cell",
+                                self.config.grid_size, self.config.rnn_hidden
+                            ))
+                            .small(),
+                        );
+                        ui.separator();
+
+                        // Checkpoint (.flf) I/O
+                        ui.horizontal(|ui| {
+                            if ui.button("Open .flf...").clicked() {
+                                want_open_file = true;
+                            }
+                            if ui.button("Save .flf...").clicked() {
+                                want_save_checkpoint = true;
+                            }
+                            if self.loaded_checkpoint.is_some()
+                                && ui.button("Reload .flf").clicked()
+                            {
+                                want_reload_checkpoint = true;
+                            }
+                        });
+                        if let Some(path) = &self.loaded_checkpoint {
+                            ui.label(
+                                egui::RichText::new(format!("File: {}", file_display_name(path)))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(160, 220, 195)),
+                            );
+                        } else {
+                            ui.small("Tip: drag & drop any .flf file onto this window.");
+                        }
                         ui.separator();
 
                         // Playback & quick actions
@@ -563,7 +953,7 @@ impl ViewerState {
                             }
                         });
                         ui.horizontal(|ui| {
-                            if ui.button("Reload WGSL").clicked() {
+                            if self.shaders_dir.is_some() && ui.button("Reload WGSL").clicked() {
                                 want_reload = true;
                             }
                             if ui.button("PNG").clicked() {
@@ -600,6 +990,9 @@ impl ViewerState {
                                     }
                                     if ui.button("Dense 2M").clicked() {
                                         reset_request = Some(SimConfig::dense_hero_2m());
+                                    }
+                                    if ui.button("Dense 3M").clicked() {
+                                        reset_request = Some(SimConfig::dense_hero_3m());
                                     }
                                 });
                                 ui.horizontal(|ui| {
@@ -872,7 +1265,12 @@ impl ViewerState {
                             });
 
                         ui.separator();
-                        ui.small("Drag: pan | Wheel: zoom | R-click: inspect | F: field | Space: pause | Tab: UI | F5: reload WGSL");
+                        let hint = if self.shaders_dir.is_some() {
+                            "Drag: pan | Wheel: zoom | R-click: inspect | O: open .flf | F: field | Space: pause | Tab: UI | F5: reload WGSL"
+                        } else {
+                            "Drag: pan | Wheel: zoom | R-click: inspect | O: open .flf | F: field | Space: pause | Tab: UI"
+                        };
+                        ui.small(hint);
                     });
                 });
         }
@@ -881,6 +1279,17 @@ impl ViewerState {
             self.apply_reset(cfg);
         } else if config_dirty {
             self.engine.update_config(self.config.clone());
+        }
+        if want_open_file {
+            self.open_file_dialog();
+        }
+        if want_save_checkpoint {
+            self.save_checkpoint_dialog();
+        }
+        if want_reload_checkpoint {
+            if let Some(path) = self.loaded_checkpoint.clone() {
+                self.load_checkpoint_file(path);
+            }
         }
         if want_reload {
             self.reload_shaders();
@@ -1029,8 +1438,9 @@ impl ViewerState {
 
 struct ViewerApp {
     cli: Cli,
-    initial_config: SimConfig,
+    initial_source: InitialSource,
     state: Option<ViewerState>,
+    startup_error: Option<anyhow::Error>,
 }
 
 impl ApplicationHandler for ViewerApp {
@@ -1041,15 +1451,19 @@ impl ApplicationHandler for ViewerApp {
         let attrs = WindowAttributes::default()
             .with_title("Flutterfly — WebGPU Neural-Field ALife")
             .with_inner_size(PhysicalSize::new(self.cli.width, self.cli.height));
-        let window = Arc::new(
-            event_loop
-                .create_window(attrs)
-                .expect("Failed to create viewer window"),
-        );
-        match ViewerState::new(window, &self.cli, self.initial_config.clone()) {
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                self.startup_error = Some(anyhow::Error::from(e).context("Failed to create viewer window"));
+                event_loop.exit();
+                return;
+            }
+        };
+        match ViewerState::new(window, &self.cli, &self.initial_source) {
             Ok(state) => self.state = Some(state),
             Err(e) => {
                 error!("Failed to initialize viewer: {e:#}");
+                self.startup_error = Some(e);
                 event_loop.exit();
             }
         }
@@ -1064,6 +1478,21 @@ impl ApplicationHandler for ViewerApp {
         let Some(state) = self.state.as_mut() else {
             return;
         };
+
+        // Handle file drag-and-drop even when dropped over the egui controls panel.
+        match &event {
+            WindowEvent::HoveredFile(path) => {
+                state.hovered_file = Some(path.clone());
+            }
+            WindowEvent::HoveredFileCancelled => {
+                state.hovered_file = None;
+            }
+            WindowEvent::DroppedFile(path) => {
+                state.handle_dropped_file(path.clone());
+                return;
+            }
+            _ => {}
+        }
 
         let egui_resp = state.egui_state.on_window_event(&state.window, &event);
         if egui_resp.consumed {
@@ -1149,6 +1578,7 @@ impl ApplicationHandler for ViewerApp {
                         }
                         KeyCode::KeyH => state.show_hud = !state.show_hud,
                         KeyCode::Tab => state.show_controls = !state.show_controls,
+                        KeyCode::KeyO => state.open_file_dialog(),
                         KeyCode::KeyS => state.save_screenshot(),
                         KeyCode::F5 => state.reload_shaders(),
                         _ => {}
@@ -1169,7 +1599,7 @@ impl ApplicationHandler for ViewerApp {
     }
 }
 
-fn main() -> Result<()> {
+fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1177,17 +1607,93 @@ fn main() -> Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
-    let initial_config = load_initial_config(&cli)?;
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if err.use_stderr() {
+                show_fatal_error("Flutterfly — Invalid Arguments", &err.to_string());
+            }
+            err.exit();
+        }
+    };
+    let initial_source = resolve_initial_source(&cli)?;
 
     let event_loop = EventLoop::new().context("Failed to create winit event loop")?;
     event_loop.set_control_flow(ControlFlow::Poll);
 
     let mut app = ViewerApp {
         cli,
-        initial_config,
+        initial_source,
         state: None,
+        startup_error: None,
     };
     event_loop.run_app(&mut app)?;
+    if let Some(err) = app.startup_error {
+        return Err(err);
+    }
     Ok(())
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("Error: {err:#}");
+        show_fatal_error("Flutterfly — Startup Error", &format!("{err:#}"));
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_accepts_positional_checkpoint_and_flags() {
+        let cli = Cli::try_parse_from(["sim-viewer", "world.flf", "--paused"]).unwrap();
+        assert_eq!(cli.input, Some(PathBuf::from("world.flf")));
+        assert!(cli.paused);
+        assert!(cli.checkpoint.is_none());
+
+        let cli2 = Cli::try_parse_from(["sim-viewer", "--checkpoint", "a/b.flf"]).unwrap();
+        assert_eq!(cli2.checkpoint, Some(PathBuf::from("a/b.flf")));
+        assert!(cli2.input.is_none());
+    }
+
+    #[test]
+    fn filename_helpers_handle_windows_edge_cases() {
+        assert_eq!(
+            ensure_flf_extension(PathBuf::from("my_world")),
+            PathBuf::from("my_world.flf")
+        );
+        assert_eq!(
+            ensure_flf_extension(PathBuf::from("my_world.FLF")),
+            PathBuf::from("my_world.FLF")
+        );
+        assert_eq!(
+            ensure_flf_extension(PathBuf::from("run.v2")),
+            PathBuf::from("run.v2.flf")
+        );
+        assert_eq!(
+            normalize_save_path(PathBuf::from("world.flf")),
+            PathBuf::from("./world.flf")
+        );
+        assert_eq!(sanitize_filename_stem("hero:1m/test"), "hero_1m_test");
+        assert_eq!(sanitize_filename_stem(""), "flutterfly");
+    }
+
+    #[test]
+    fn is_flf_path_checks_extension_and_magic() {
+        assert!(is_flf_path(Path::new("foo.flf")));
+        assert!(is_flf_path(Path::new("FOO.FLF")));
+        assert!(!is_flf_path(Path::new("foo.json")));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "sim_viewer_magic_test_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, b"FLF1rest").unwrap();
+        assert!(is_flf_path(&tmp));
+        std::fs::write(&tmp, b"NOPErest").unwrap();
+        assert!(!is_flf_path(&tmp));
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

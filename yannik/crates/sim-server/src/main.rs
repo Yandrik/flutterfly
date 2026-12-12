@@ -80,8 +80,8 @@ enum Commands {
         #[arg(long, default_value = "0.0.0.0:8080")]
         bind: SocketAddr,
 
-        /// Initial preset (`search`, `clonal`, `hero_1m`, `dense_2m`, or JSON path).
-        #[arg(long, default_value = "search")]
+        /// Initial preset (`dev_bilateral`, `dev_polar`, `dev_cartesian`, `hero_1m`, `dense_2m`, or JSON path).
+        #[arg(long, default_value = "dev_bilateral")]
         preset: String,
 
         #[command(flatten)]
