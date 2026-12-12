@@ -98,8 +98,9 @@ pub struct SimStats {
     pub pop_ema: f32,
     /// GPU-resident effective oasis power after thermostat scaling.
     pub oasis_power_eff: f32,
+    /// GPU-resident effective ambient energy after thermostat scaling.
+    pub ambient_energy_eff: f32,
     /// Padding to 16-byte alignment.
-    pub _pad0: u32,
     pub _pad1: u32,
 }
 
@@ -229,9 +230,15 @@ pub struct SimUniforms {
     pub lineage_drift_prob: f32,
     pub num_scan_blocks: u32,
     pub num_super_blocks: u32,
+
+    // vec4 #17: quorum & reserved padding
+    pub quorum_km: f32,
+    pub _pad_u0: f32,
+    pub _pad_u1: f32,
+    pub _pad_u2: f32,
 }
 
-const _: () = assert!(std::mem::size_of::<SimUniforms>() == 17 * 16);
+const _: () = assert!(std::mem::size_of::<SimUniforms>() == 18 * 16);
 
 impl SimUniforms {
     pub fn from_config(cfg: &SimConfig, tick: u32) -> Self {
@@ -326,6 +333,11 @@ impl SimUniforms {
             lineage_drift_prob: cfg.lineage_drift_prob,
             num_scan_blocks,
             num_super_blocks,
+
+            quorum_km: cfg.quorum_km,
+            _pad_u0: 0.0,
+            _pad_u1: 0.0,
+            _pad_u2: 0.0,
         }
     }
 }

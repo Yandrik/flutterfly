@@ -1,5 +1,5 @@
 // Pass 2: every live cell registers its nutrient demand, density and momentum in the fixed-point
-// accumulators (bilinear 4-texel scatter). Reads fields from ping-pong side [1].
+// accumulators (bilinear 4-texel scatter). Reads nutrient E from ping-pong side [0].
 
 // BEGIN COMMON (identical in all six compute shaders; enforced by a unit test in engine.rs)
 // Field order mirrors `SimUniforms` in layout.rs.
@@ -21,6 +21,7 @@ struct SimUniforms {
     lenia_strength: f32, lenia_sigma: f32, crowd_max: f32, crowd_repulsion: f32,
     emit_strength: f32, mutations_per_genome: f32, mutation_step_i8: f32, trait_mutation_sigma: f32,
     epigenetic_asym_sigma: f32, lineage_drift_prob: f32, num_scan_blocks: u32, num_super_blocks: u32,
+    quorum_km: f32, pad_u0: f32, pad_u1: f32, pad_u2: f32,
 }
 
 // 64-byte cell slot, mirrors `Cell` in layout.rs.
@@ -81,8 +82,9 @@ const PLANE_MED_DENS: u32 = 0u;
 const PLANE_COARSE_MOM_X: u32 = 2u;
 const PLANE_COARSE_MOM_Y: u32 = 3u;
 
-// Share of the heading vector mixed into deposited momentum, so jammed tissue still aligns.
-const POLARITY_MOMENTUM: f32 = 0.35;
+// Mild share of heading mixed into deposited momentum so stationary colonies share a body axis
+// without driving global Vicsek flocking waves.
+const POLARITY_MOMENTUM: f32 = 0.15;
 
 // BEGIN BILINEAR (identical in cell_uptake_demand.wgsl and cell_sense_rnn.wgsl)
 // Both passes must derive exactly the same footprint and uptake request, otherwise a cell would

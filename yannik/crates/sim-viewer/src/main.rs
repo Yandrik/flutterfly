@@ -48,6 +48,7 @@ struct Cli {
 
 fn load_initial_config(cli: &Cli) -> Result<SimConfig> {
     let mut cfg = match cli.preset.as_str() {
+        "membrane" | "vesicles" => SimConfig::membrane_vesicles_512(),
         "search" | "default" => SimConfig::search_default(),
         "clonal" => SimConfig::clonal_butterfly_512(),
         "hero" | "hero_1m" => SimConfig::hero_1m(),
@@ -583,7 +584,10 @@ impl ViewerState {
                             .default_open(false)
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    if ui.button("Search 250k").clicked() {
+                                    if ui.button("Membrane").clicked() {
+                                        reset_request = Some(SimConfig::membrane_vesicles_512());
+                                    }
+                                    if ui.button("Search 60k").clicked() {
                                         reset_request = Some(SimConfig::search_default());
                                     }
                                     if ui.button("Clonal 512").clicked() {
@@ -751,7 +755,7 @@ impl ViewerState {
                                     .changed();
                                 config_dirty |= ui
                                     .add(
-                                        egui::Slider::new(&mut self.config.polarity_relax, 0.01..=0.8)
+                                        egui::Slider::new(&mut self.config.polarity_relax, 0.0..=0.5)
                                             .text("Polarity relax"),
                                     )
                                     .changed();
@@ -781,7 +785,7 @@ impl ViewerState {
                                     .changed();
                                 config_dirty |= ui
                                     .add(
-                                        egui::Slider::new(&mut self.config.drag, 0.05..=0.9)
+                                        egui::Slider::new(&mut self.config.drag, 0.05..=0.95)
                                             .text("Drag"),
                                     )
                                     .changed();
@@ -830,6 +834,18 @@ impl ViewerState {
                                     .add(
                                         egui::Slider::new(&mut self.config.ambient_energy, 0.0..=0.03)
                                             .text("Ambient E"),
+                                    )
+                                    .changed();
+                                config_dirty |= ui
+                                    .add(
+                                        egui::Slider::new(&mut self.config.quorum_km, 0.0..=1.5)
+                                            .text("Quorum Km"),
+                                    )
+                                    .changed();
+                                config_dirty |= ui
+                                    .add(
+                                        egui::Slider::new(&mut self.config.affinity_bias, -0.5..=0.8)
+                                            .text("Quorum thresh"),
                                     )
                                     .changed();
                                 config_dirty |= ui

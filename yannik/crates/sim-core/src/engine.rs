@@ -2,12 +2,13 @@
 //!
 //! One tick is recorded as a single compute pass:
 //!
-//! 1. `field_step`          grids `[0]` -> `[1]` (blur, decay, oases)
-//! 2. `cell_uptake_demand`  cells -> fixed-point demand / density / momentum
-//! 3. `cell_sense_rnn`      sense, metabolise, think, move, emit, flag deaths and births
-//! 4. `field_resolve`       grids `[1]` + accumulators -> `[0]`, then the thermostat
-//! 5. `lifecycle_scan`      prefix sums -> free list, birth list, exact counts, indirect args
-//! 6. `lifecycle_apply`     daughters only, dispatched indirectly
+//! 1. `field_step`          separable 5x5 blur, decay, thermostat-scaled ambient & oases (`[0]->[1]->[0]`, coarse `[0]->[1]`)
+//! 2. `cell_uptake_demand`  cells -> fixed-point demand / density / momentum (reads `E` from `[0]`)
+//! 3. `prepare_fine/med`    zero-lag instantaneous `D_fine` & `D_med` + extra med blur (`[0] + accum -> [1]`)
+//! 4. `cell_sense_rnn`      sense (`[1]`), quorum-metabolise, think, move, emit, flag deaths & births
+//! 5. `field_resolve`       grids `[1]` + accumulators -> `[0]`, then the thermostat (oases + ambient)
+//! 6. `lifecycle_scan`      prefix sums -> free list, birth list, exact counts, indirect args
+//! 7. `lifecycle_apply`     daughters only, dispatched indirectly
 //!
 //! Grid side `[0]` is therefore always the authoritative post-tick state, and the complete
 //! simulation state is `{tick, cells, weights, hidden_ext, grids[0], stats, cell_ids}`.
@@ -239,10 +240,14 @@ impl Slot {
 }
 
 struct Pipelines {
+    step_fine_x: wgpu::ComputePipeline,
     step_fine: wgpu::ComputePipeline,
+    step_med_x: wgpu::ComputePipeline,
     step_med: wgpu::ComputePipeline,
     step_coarse: wgpu::ComputePipeline,
     demand: wgpu::ComputePipeline,
+    prepare_fine: wgpu::ComputePipeline,
+    prepare_med: wgpu::ComputePipeline,
     sense: wgpu::ComputePipeline,
     resolve_fine: wgpu::ComputePipeline,
     resolve_med: wgpu::ComputePipeline,
@@ -287,10 +292,14 @@ impl Pipelines {
                 })
             };
             Self {
+                step_fine_x: make(&layouts.field, field, "step_fine_x"),
                 step_fine: make(&layouts.field, field, "step_fine"),
+                step_med_x: make(&layouts.field, field, "step_med_x"),
                 step_med: make(&layouts.field, field, "step_med"),
                 step_coarse: make(&layouts.field, field, "step_coarse"),
                 demand: make(&layouts.demand, demand, "main"),
+                prepare_fine: make(&layouts.resolve, resolve, "prepare_fine"),
+                prepare_med: make(&layouts.resolve, resolve, "prepare_med"),
                 sense: make(&layouts.sense, sense, "main"),
                 resolve_fine: make(&layouts.resolve, resolve, "resolve_fine"),
                 resolve_med: make(&layouts.resolve, resolve, "resolve_med"),
@@ -417,11 +426,13 @@ impl GridSet {
 }
 
 struct BindGroups {
-    field: wgpu::BindGroup,
+    field_01: wgpu::BindGroup,
+    field_10: wgpu::BindGroup,
     demand: wgpu::BindGroup,
+    prepare_01: wgpu::BindGroup,
     /// One per weight shard (`lo`, `hi`).
     sense: [wgpu::BindGroup; 2],
-    resolve: wgpu::BindGroup,
+    resolve_10: wgpu::BindGroup,
     scan: wgpu::BindGroup,
     apply: wgpu::BindGroup,
 }
@@ -585,10 +596,15 @@ impl GpuState {
                 )
             });
         let bind_groups = BindGroups {
-            field: bind(
-                "field_step",
+            field_01: bind(
+                "field_step_01",
                 &layouts.field,
                 &[&[buf(&uniforms)], &t0[..], &t1[..], &[buf(&stats)]].concat(),
+            ),
+            field_10: bind(
+                "field_step_10",
+                &layouts.field,
+                &[&[buf(&uniforms)], &t1[..], &t0[..], &[buf(&stats)]].concat(),
             ),
             demand: bind(
                 "cell_uptake_demand",
@@ -596,15 +612,31 @@ impl GpuState {
                 &[
                     buf(&uniforms),
                     buf(&cells),
-                    t1[0].clone(),
+                    t0[0].clone(),
                     accum_fine.clone(),
                     accum_med.clone(),
                     accum_coarse.clone(),
                 ],
             ),
+            prepare_01: bind(
+                "field_prepare_01",
+                &layouts.resolve,
+                &[
+                    &[buf(&uniforms)],
+                    &t0[..],
+                    &t1[..],
+                    &[
+                        accum_fine.clone(),
+                        accum_med.clone(),
+                        accum_coarse.clone(),
+                        buf(&stats),
+                    ],
+                ]
+                .concat(),
+            ),
             sense,
-            resolve: bind(
-                "field_resolve",
+            resolve_10: bind(
+                "field_resolve_10",
                 &layouts.resolve,
                 &[
                     &[buf(&uniforms)],
@@ -832,7 +864,9 @@ impl SimEngine {
     /// population slowly drifts, and once it hits `max_cells` births compete world-wide for slots
     /// (`SimStats::births_refused`), which couples distant regions as well.
     pub fn freeze_supply(&mut self) {
-        self.config.oasis_power = self.read_stats().oasis_power_eff;
+        let stats = self.read_stats();
+        self.config.oasis_power = stats.oasis_power_eff;
+        self.config.ambient_energy = stats.ambient_energy_eff;
         self.config.thermostat_gamma = 0.0;
     }
 
@@ -960,8 +994,9 @@ impl SimEngine {
         });
         let grids = [u.grid_size, u.med_size, u.coarse_size].map(|n| n.div_ceil(FIELD_WORKGROUP));
 
-        pass.set_bind_group(0, &groups.field, &[]);
-        for (pipeline, n) in [&pipes.step_fine, &pipes.step_med, &pipes.step_coarse]
+        // 1a: Horizontal 5-tap blur on fine & med ([0] -> [1]), plus single-pass coarse ([0] -> [1]).
+        pass.set_bind_group(0, &groups.field_01, &[]);
+        for (pipeline, n) in [&pipes.step_fine_x, &pipes.step_med_x, &pipes.step_coarse]
             .into_iter()
             .zip(grids)
         {
@@ -969,10 +1004,32 @@ impl SimEngine {
             pass.dispatch_workgroups(n, n, 1);
         }
 
+        // 1b: Vertical 5-tap blur + decay + ambient/oases on fine & med ([1] -> [0]).
+        pass.set_bind_group(0, &groups.field_10, &[]);
+        for (pipeline, n) in [&pipes.step_fine, &pipes.step_med]
+            .into_iter()
+            .zip(&grids[..2])
+        {
+            pass.set_pipeline(pipeline);
+            pass.dispatch_workgroups(*n, *n, 1);
+        }
+
+        // 2: Cells scatter exact demand, density & momentum into fixed-point accumulators.
         pass.set_pipeline(&pipes.demand);
         pass.set_bind_group(0, &groups.demand, &[]);
         pass.dispatch_workgroups(u.max_cells.div_ceil(DEMAND_WORKGROUP), 1, 1);
 
+        // 2.5: Inject zero-lag instantaneous D_fine & smoothed D_med + finish M3..M5 blur ([0] -> [1]).
+        pass.set_bind_group(0, &groups.prepare_01, &[]);
+        for (pipeline, n) in [&pipes.prepare_fine, &pipes.prepare_med]
+            .into_iter()
+            .zip(&grids[..2])
+        {
+            pass.set_pipeline(pipeline);
+            pass.dispatch_workgroups(*n, *n, 1);
+        }
+
+        // 3: Sense [1], quorum-metabolise, think, move, emit, flag deaths & divisions.
         pass.set_pipeline(&pipes.sense);
         let shard_slots = [u.weights_half_slots, u.max_cells - u.weights_half_slots];
         for (group, slots) in groups.sense.iter().zip(shard_slots) {
@@ -980,7 +1037,8 @@ impl SimEngine {
             pass.dispatch_workgroups(slots.div_ceil(SENSE_WORKGROUP), 1, 1);
         }
 
-        pass.set_bind_group(0, &groups.resolve, &[]);
+        // 4: Merge uptake/lysis/emissions into authoritative [0] and update thermostat.
+        pass.set_bind_group(0, &groups.resolve_10, &[]);
         for (pipeline, n) in [
             &pipes.resolve_fine,
             &pipes.resolve_med,
@@ -1046,7 +1104,8 @@ impl SimEngine {
             });
         }
         let [ax, ay] = unpack2x16snorm(cell.traits_packed[0]);
-        let [az, target_density] = unpack2x16snorm(cell.traits_packed[1]);
+        let [az, raw_mu] = unpack2x16snorm(cell.traits_packed[1]);
+        let target_density = 0.15 + 0.85 * (0.5 * raw_mu + 0.5);
         Some(CellInspectInfo {
             slot_id,
             cell,
@@ -1343,6 +1402,7 @@ impl SimEngine {
             free_count: cfg.max_cells - cfg.initial_pop,
             pop_ema: cfg.initial_pop as f32,
             oasis_power_eff: cfg.oasis_power,
+            ambient_energy_eff: cfg.ambient_energy,
             ..SimStats::zeroed()
         };
         self.queue
@@ -1462,7 +1522,8 @@ fn initial_cells(cfg: &SimConfig) -> Vec<Cell> {
         let signed = |x: f32| 2.0 * x - 1.0;
         cell.traits_packed = [
             pack2x16snorm(signed(traits[0]), signed(traits[1])),
-            pack2x16snorm(signed(traits[2]), 0.1 + 0.8 * traits[3]),
+            // Raw trait in [-0.5, +0.7] maps to physical preferred density mu in [0.36, 0.87].
+            pack2x16snorm(signed(traits[2]), -0.5 + 1.2 * traits[3]),
         ];
         for (pair, packed) in (0u32..).zip(&mut cell.hidden_packed) {
             *packed = initial_hidden_pair(cfg, slot, pair);
@@ -1682,15 +1743,15 @@ mod tests {
             ];
             let expected = if gpu.info.driver_info == "580.178.04" {
                 [
-                    "791e0db33cdaf00576d102bc80f16fcf917b9dcc3ac40a38f87c4e617edfd671",
-                    "fe0cdd7291bf93c0bf07081b147959ec3f7ebaab26d051ab2522a57e994969c4",
+                    "2d092c4d01bf0bce441ee196e71929faafc2673257557fe7aad9a9bff20cd345",
+                    "04510f5dcfdcd95b91ac009a7bd16b65759bcf5f937068c6ff929f42ab494373",
                 ]
             } else if gpu.info.name.contains("RAPHAEL")
                 && gpu.info.driver_info.starts_with("Mesa 26.1.6")
             {
                 [
-                    "44bdae5b7de9f49c889e225a57da7f94f228a209d1f1434f522165c2673523ff",
-                    "f0cd9997ce4652b2068f099fab5a4778992ae5517e7aada15b2a3daa75ee2fa6",
+                    "5f3e46b375201fa6590fa36c770daf5b518812d855c7df9d79c5234c687bbce0",
+                    "b69fabcfb682150c9a7d823cb790bffd1afc79abb61d0619bde4a1148f4dfb26",
                 ]
             } else {
                 eprintln!("no reference for {} / {}", gpu.info.name, gpu.info.driver_info);
@@ -1933,6 +1994,7 @@ mod tests {
                 for s in stats {
                     assert_eq!(s.births_refused(), 0);
                     assert_eq!(s.oasis_power_eff, before.oasis_power_eff);
+                    assert_eq!(s.ambient_energy_eff, before.ambient_energy_eff);
                 }
             }
             assert!(births > 1_000, "{births}");
@@ -2082,6 +2144,64 @@ mod tests {
             assert!(
                 daughters > 500 && (0.8..6.0).contains(&per_genome),
                 "{daughters} {per_genome}"
+            );
+        }
+    }
+
+    #[test]
+    fn thermostat_regulates_homogeneous_world_and_quorum_starves_lone_cells() {
+        for gpu in gpus().into_iter().take(1) {
+            // 1. Even with 8x excessive ambient_energy and num_oases = 0, the thermostat scales
+            //    ambient_energy_eff down and keeps population regulated well below max_cells.
+            let hot = SimConfig {
+                grid_size: 128,
+                max_cells: 16_000,
+                target_pop: 5_000,
+                initial_pop: 4_000,
+                num_oases: 0,
+                ambient_energy: 0.04,
+                affinity_bias: -0.20,
+                quorum_km: 0.0,
+                ..SimConfig::search_default()
+            };
+            let mut sim = engine(&gpu, &hot);
+            sim.step(300);
+            let s = sim.read_stats();
+            assert_eq!(s.non_finite_count, 0);
+            assert!(
+                s.ambient_energy_eff < hot.ambient_energy * 0.6,
+                "thermostat failed to throttle ambient_energy_eff: {}",
+                s.ambient_energy_eff
+            );
+            assert!(
+                s.live_count < hot.max_cells - 4_000,
+                "homogeneous world pinned near max_cells: {}",
+                s.live_count
+            );
+
+            // 2. With a strict quorum gate (quorum_km > 0, positive affinity_bias), a handful of
+            //    widely spaced lone cells in rich nutrient void cannot metabolize and starve out.
+            let lonely = SimConfig {
+                grid_size: 128,
+                max_cells: 2_048,
+                target_pop: 1_000,
+                initial_pop: 32,
+                init_mode: InitMode::Uniform,
+                num_oases: 0,
+                ambient_energy: 0.02,
+                quorum_km: 0.80,
+                affinity_bias: 0.55,
+                initial_energy: 0.8,
+                ..SimConfig::search_default()
+            };
+            let mut void_sim = engine(&gpu, &lonely);
+            void_sim.step(200);
+            let vs = void_sim.read_stats();
+            assert_eq!(vs.non_finite_count, 0);
+            assert_eq!(
+                vs.live_count, 0,
+                "lone cells in void should starve under strict quorum, got {}",
+                vs.live_count
             );
         }
     }

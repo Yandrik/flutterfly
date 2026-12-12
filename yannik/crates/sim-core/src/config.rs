@@ -120,9 +120,9 @@ pub struct SimConfig {
     pub oasis_radius: f32,
     /// Oasis drift speed in cell diameters per tick.
     pub oasis_drift_speed: f32,
-    /// Background ambient nutrient replenishment per tick.
+    /// Background ambient nutrient replenishment per tick (scaled by thermostat alongside oases).
     pub ambient_energy: f32,
-    /// Thermostat exponent gamma: P_eff = P0 * clamp((N_target / N)^gamma, 0.25, 4.0).
+    /// Thermostat exponent gamma: scale = clamp((N_target / N)^gamma, 0.02, 10.0).
     pub thermostat_gamma: f32,
     /// Thermostat EMA smoothing factor per tick.
     pub thermostat_ema_alpha: f32,
@@ -136,8 +136,11 @@ pub struct SimConfig {
     pub affinity_eta_max: f32,
     /// Affinity dot-product gain k.
     pub affinity_gain: f32,
-    /// Affinity bias b (controls toxicity threshold).
+    /// Cooperative quorum threshold on aligned morphogen signal `chem` in `gain * (chem - bias)`.
     pub affinity_bias: f32,
+    /// Half-saturation constant K_q for morphogen quorum normalization `M / (|M| + quorum_km)`.
+    /// Positive values starve lone stragglers in empty void while rewarding cooperative bodies.
+    pub quorum_km: f32,
     /// Corpse toxicity weight in chemistry term.
     pub corpse_toxicity: f32,
     /// Basal metabolic cost per tick.
@@ -207,15 +210,15 @@ impl Default for SimConfig {
 }
 
 impl SimConfig {
-    /// Default constant-density Search profile (250k target @ 512x512, density ~0.95 cells/texel^2).
+    /// Default Search profile (~25% area fill on 512x512, homogeneous torus with wide obsidian void).
     pub fn search_default() -> Self {
         Self {
             preset_name: "butterfly_search_512".to_string(),
             seed: 42,
             grid_size: 512,
-            max_cells: 320_000,
-            target_pop: 250_000,
-            initial_pop: 180_000,
+            max_cells: 100_000,
+            target_pop: 60_000,
+            initial_pop: 45_000,
             cell_diameter_texels: 1.0,
             dt: 1.0,
 
@@ -225,34 +228,35 @@ impl SimConfig {
             rnn_hidden: 8,
             rnn_fan_in: 0,
 
-            diff_fine: 0.35,
-            diff_med: 0.55,
-            diff_coarse: 0.85,
+            diff_fine: 0.90,
+            diff_med: 0.88,
+            diff_coarse: 0.90,
             decay_energy: 0.008,
             decay_density: 0.55,
-            decay_momentum: 0.28,
-            decay_corpse: 0.025,
-            // Fine M0..M2 (range 2-6 dc), Med M3..M5 (range 10-30 dc), Coarse M6..M7 (range 60-130 dc)
-            decay_morphogens: [0.14, 0.09, 0.055, 0.032, 0.018, 0.012, 0.0045, 0.0025],
+            decay_momentum: 0.35,
+            decay_corpse: 0.03,
+            // Fine M0..M2 (range 3-6 dc), Med M3..M5 (range 12-26 dc), Coarse M6..M7 (range 50-80 dc)
+            decay_morphogens: [0.06, 0.030, 0.014, 0.018, 0.008, 0.0038, 0.005, 0.002],
 
-            num_oases: 6,
-            oasis_power: 0.08,
+            num_oases: 0,
+            oasis_power: 0.06,
             oasis_radius: 44.0,
-            oasis_drift_speed: 0.14,
-            ambient_energy: 0.0035,
-            thermostat_gamma: 1.25,
-            thermostat_ema_alpha: 0.04,
+            oasis_drift_speed: 0.10,
+            ambient_energy: 0.006,
+            thermostat_gamma: 1.8,
+            thermostat_ema_alpha: 0.06,
 
-            uptake_max: 0.16,
-            uptake_km: 0.35,
-            affinity_eta_max: 1.35,
-            affinity_gain: 1.8,
-            affinity_bias: -0.35,
-            corpse_toxicity: 0.25,
+            uptake_max: 0.095,
+            uptake_km: 0.30,
+            affinity_eta_max: 1.40,
+            affinity_gain: 2.8,
+            affinity_bias: 0.08,
+            quorum_km: 0.30,
+            corpse_toxicity: 0.30,
             cost_basal: 0.011,
-            cost_age_factor: 0.00045,
-            cost_move: 0.012,
-            cost_emit: 0.004,
+            cost_age_factor: 0.0004,
+            cost_move: 0.015,
+            cost_emit: 0.003,
             initial_energy: 1.6,
             divide_threshold: 2.35,
             divide_cost: 0.22,
@@ -260,19 +264,19 @@ impl SimConfig {
             lysis_corpse_amount: 0.45,
             max_cell_energy: 5.0,
 
-            drag: 0.32,
-            max_speed: 1.15,
-            motor_strength: 0.28,
+            drag: 0.75,
+            max_speed: 0.55,
+            motor_strength: 0.22,
             chirality_scale: 0.0, // Pure reflection-symmetric default for bilateral organisms
-            polarity_relax: 0.18,
-            lenia_dog_weight: 0.72,
-            lenia_strength: 0.34,
-            lenia_sigma: 0.55,
-            crowd_max: 2.8,
-            crowd_repulsion: 0.42,
-            emit_strength: 0.26,
+            polarity_relax: 0.03,
+            lenia_dog_weight: 0.10,
+            lenia_strength: 0.95,
+            lenia_sigma: 0.50,
+            crowd_max: 1.05,
+            crowd_repulsion: 1.75,
+            emit_strength: 0.32,
 
-            mutations_per_genome: 0.6,
+            mutations_per_genome: 0.55,
             mutation_step_i8: 12.0,
             trait_mutation_sigma: 0.06,
             epigenetic_asym_sigma: 0.08,
@@ -281,29 +285,57 @@ impl SimConfig {
         }
     }
 
-    /// Clonal-founder preset tuned for fast multicellular body-plan evolution.
+    /// Clonal-founder preset tuned for fast multicellular membrane & swimming organism evolution.
     pub fn clonal_butterfly_512() -> Self {
         let mut cfg = Self::search_default();
         cfg.preset_name = "clonal_butterfly_512".to_string();
         cfg.init_mode = InitMode::Clonal;
-        cfg.initial_pop = 12_000;
-        cfg.oasis_power = 0.095;
-        cfg.ambient_energy = 0.0035;
-        cfg.lenia_strength = 0.42;
+        cfg.max_cells = 80_000;
+        cfg.target_pop = 45_000;
+        cfg.initial_pop = 10_000;
+        cfg.uptake_max = 0.048;
+        cfg.affinity_bias = 0.42;
+        cfg.quorum_km = 0.55;
+        cfg.lenia_strength = 1.00;
+        cfg.drag = 0.72;
+        cfg.polarity_relax = 0.04;
+        cfg.motor_strength = 0.26;
         cfg.mutations_per_genome = 0.5;
         cfg
     }
 
-    /// Hero 1M profile at 1024x1024 with identical physics density (~0.95 cells/texel^2).
+    /// High-quorum membrane/vesicle preset on a homogeneous torus (crisp polygonal organisms in void).
+    pub fn membrane_vesicles_512() -> Self {
+        let mut cfg = Self::clonal_butterfly_512();
+        cfg.preset_name = "membrane_vesicles_512".to_string();
+        cfg.max_cells = 75_000;
+        cfg.target_pop = 40_000;
+        cfg.initial_pop = 10_000;
+        cfg.diff_fine = 0.95;
+        cfg.decay_energy = 0.006;
+        cfg.uptake_max = 0.040;
+        cfg.affinity_bias = 0.46;
+        cfg.quorum_km = 0.65;
+        cfg.drag = 0.78;
+        cfg.polarity_relax = 0.02;
+        cfg.motor_strength = 0.20;
+        cfg.lenia_dog_weight = 0.0;
+        cfg.lenia_strength = 1.05;
+        cfg.lenia_sigma = 0.52;
+        cfg.crowd_max = 1.05;
+        cfg.crowd_repulsion = 1.85;
+        cfg
+    }
+
+    /// Hero 1M profile at 1024x1024 with ~44% area fill so organisms float cleanly in void.
     pub fn hero_1m() -> Self {
         let mut cfg = Self::search_default();
         cfg.preset_name = "hero_1m_1024".to_string();
         cfg.grid_size = 1024;
         cfg.max_cells = 1_200_000;
         cfg.target_pop = 1_000_000;
-        cfg.initial_pop = 750_000;
-        cfg.num_oases = 8;
-        cfg.oasis_power = 0.10;
+        cfg.initial_pop = 700_000;
+        cfg.cell_diameter_texels = 0.68;
         cfg.oasis_radius = 64.0;
         cfg
     }
@@ -508,8 +540,8 @@ impl Default for RenderConfig {
     fn default() -> Self {
         Self {
             mode: RenderMode::StainedGlass,
-            splat_radius_cells: 2.6,
-            bokeh_gamma: 1.85,
+            splat_radius_cells: 1.80,
+            bokeh_gamma: 1.65,
             seam_strength: 0.85,
             exposure: 1.15,
             bloom_strength: 0.32,

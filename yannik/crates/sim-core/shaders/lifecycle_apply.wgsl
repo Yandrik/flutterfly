@@ -21,6 +21,7 @@ struct SimUniforms {
     lenia_strength: f32, lenia_sigma: f32, crowd_max: f32, crowd_repulsion: f32,
     emit_strength: f32, mutations_per_genome: f32, mutation_step_i8: f32, trait_mutation_sigma: f32,
     epigenetic_asym_sigma: f32, lineage_drift_prob: f32, num_scan_blocks: u32, num_super_blocks: u32,
+    quorum_km: f32, pad_u0: f32, pad_u1: f32, pad_u2: f32,
 }
 
 // 64-byte cell slot, mirrors `Cell` in layout.rs.
@@ -69,7 +70,7 @@ fn wrap1(i: i32, n: i32) -> i32 {
 struct StatsRO {
     live_count: u32, free_count: u32, birth_requests: u32, births_accepted: u32,
     deaths_this_tick: u32, non_finite_count: u32, speed_sum_fixed: u32, energy_sum_fixed: u32,
-    pop_ema: f32, oasis_power_eff: f32, pad0: u32, pad1: u32,
+    pop_ema: f32, oasis_power_eff: f32, ambient_energy_eff: f32, pad1: u32,
 }
 
 @group(0) @binding(0) var<uniform> u: SimUniforms;

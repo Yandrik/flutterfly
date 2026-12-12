@@ -24,6 +24,7 @@ struct SimUniforms {
     lenia_strength: f32, lenia_sigma: f32, crowd_max: f32, crowd_repulsion: f32,
     emit_strength: f32, mutations_per_genome: f32, mutation_step_i8: f32, trait_mutation_sigma: f32,
     epigenetic_asym_sigma: f32, lineage_drift_prob: f32, num_scan_blocks: u32, num_super_blocks: u32,
+    quorum_km: f32, pad_u0: f32, pad_u1: f32, pad_u2: f32,
 }
 
 // 64-byte cell slot, mirrors `Cell` in layout.rs.
@@ -80,7 +81,7 @@ struct StatsAtomic {
     live_count: u32, free_count: u32, birth_requests: u32, births_accepted: u32,
     deaths_this_tick: atomic<u32>, non_finite_count: atomic<u32>,
     speed_sum_fixed: atomic<u32>, energy_sum_fixed: atomic<u32>,
-    pop_ema: f32, oasis_power_eff: f32, pad0: u32, pad1: u32,
+    pop_ema: f32, oasis_power_eff: f32, ambient_energy_eff: f32, pad1: u32,
 }
 
 @group(0) @binding(0) var<uniform> u: SimUniforms;
@@ -471,10 +472,19 @@ fn update_cell(slot: u32, local: u32) {
 
     let e_field = max(fa.v.x, 0.0);
     let grad_e = vec2<f32>(fa.dx.x, fa.dy.x);
-    let d_fine = fa.v.y;
-    let grad_d = vec2<f32>(fa.dx.y, fa.dy.y);
-    let dog = d_fine - u.lenia_dog_weight * md.v.x;
-    let grad_dog = grad_d - u.lenia_dog_weight * vec2<f32>(md.dx.x, md.dy.x);
+    // Dimensionless area packing densities (cells per cell-area) and gradients per cell-diameter.
+    // Both d_fine and md.v.x are rebuilt instantaneously in prepare_* (zero lag, zero wake).
+    let dc2 = dc * dc;
+    let dc3 = dc2 * dc;
+    let d_fine = max(fa.v.y, 0.0) * dc2;
+    let grad_d = vec2<f32>(fa.dx.y, fa.dy.y) * dc3;
+    let d_med = max(md.v.x, 0.0) * dc2;
+    let grad_med = vec2<f32>(md.dx.x, md.dy.x) * dc3;
+    // Strictly non-negative medium-range neighborhood density U (zero negative moat outside bodies).
+    let dog_w = 0.15 * clamp(u.lenia_dog_weight, 0.0, 1.0);
+    let u_raw = d_med - dog_w * d_fine;
+    let u_dens = max(u_raw, 0.0);
+    let grad_u = select(vec2<f32>(0.0), grad_med - dog_w * grad_d, u_raw > 0.0);
 
     // --- Metabolise --------------------------------------------------------------------------
     // Pro-rata share of every footprint texel's nutrient, floored once per cell so fixed-point
@@ -491,12 +501,20 @@ fn update_cell(slot: u32, local: u32) {
     let credit = floor(dot(ratio, demand)) / FIXED_SCALE;
 
     let traits = vec4<f32>(unpack2x16snorm(cell.traits.x), unpack2x16snorm(cell.traits.y));
-    let m_hat = fb.v.xyz / (length(fb.v.xyz) + EPS);
-    let chem = dot(traits.xyz, m_hat) - u.corpse_toxicity * max(fb.v.w, 0.0);
-    let eta = u.affinity_eta_max
-        * tanh(clamp(u.affinity_gain * chem - u.affinity_bias, -10.0, 10.0));
-    let gain = credit * max(eta, 0.0);
-    let toxic = credit * max(-eta, 0.0);
+    // Unit-bounded affinity prevents evolution from cheating quorum thresholds by inflating |aff|.
+    let aff = traits.xyz / max(length(traits.xyz), 1.0);
+    // Quorum-gated morphogen normalization: lone stragglers in void have |m_hat| << 1 and starve.
+    let m_mag = length(fb.v.xyz);
+    let m_hat = fb.v.xyz / (m_mag + max(u.quorum_km, EPS));
+    let chem = dot(aff, m_hat) - u.corpse_toxicity * max(fb.v.w, 0.0);
+    let eta_pos = u.affinity_eta_max
+        * max(tanh(clamp(u.affinity_gain * (chem - u.affinity_bias), -10.0, 10.0)), 0.0);
+    // Toxicity triggers only on actively hostile chemistry below both zero and affinity_bias
+    // (enemy morphogens or corpses), never merely in clean void and never overlapping eta_pos.
+    let tox_drive = -u.affinity_gain * (chem - min(u.affinity_bias, 0.0));
+    let eta_neg = u.affinity_eta_max * max(tanh(clamp(tox_drive, -10.0, 10.0)), 0.0);
+    let gain = credit * eta_pos;
+    let toxic = credit * eta_neg;
     let basal = u.cost_basal * (1.0 + u.cost_age_factor * cell.age) * dt;
     let net_rate = (gain - toxic - basal) / max(0.25 * u.uptake_max * dt, EPS);
 
@@ -513,7 +531,7 @@ fn update_cell(slot: u32, local: u32) {
     // --- Think -------------------------------------------------------------------------------
     // Saturated relative gradients; the same vectors are sensed and steered along.
     let ge = weber(grad_e, e_field, LEN_FINE);
-    let gu = softsign2(grad_dog * LEN_FINE);
+    let gu = softsign2(grad_u * 6.0);
     let g0 = weber(vec2<f32>(fb.dx.x, fb.dy.x), fb.v.x, LEN_FINE);
     let g3 = weber(vec2<f32>(md.dx.y, md.dy.y), md.v.y, LEN_MED);
     let g6 = weber(vec2<f32>(co.dx.x, co.dy.x), co.v.x, LEN_COARSE);
@@ -530,7 +548,7 @@ fn update_cell(slot: u32, local: u32) {
     let speed_max = max(u.max_speed * dc, EPS);
     // Input order: E, U, M0..M7 | gradient pairs for E, U, M0, M3, M6 | four intrinsics.
     var x: Inputs;
-    x.a = vec4<f32>(e_field / (e_field + max(u.uptake_km, EPS)), tanh(clamp(dog, -10.0, 10.0)), m_fine.x, m_fine.y);
+    x.a = vec4<f32>(e_field / (e_field + max(u.uptake_km, EPS)), tanh(clamp(u_dens, -10.0, 10.0)), m_fine.x, m_fine.y);
     x.b = vec4<f32>(m_fine.z, m_med.y, m_med.z, m_med.w);
     x.c = vec4<f32>(m_coarse.x, m_coarse.y, f_e);
     x.d = vec4<f32>(f_u, f_0);
@@ -553,19 +571,28 @@ fn update_cell(slot: u32, local: u32) {
     let a1 = act(y1);
 
     // --- Move --------------------------------------------------------------------------------
+    // Balance self-propulsion (0.45 * p) with chemotaxis gradients so cells do not collapse into
+    // runaway Vicsek streaming bands.
     let motor = u.motor_strength * (
-        a0.x * p + a0.y * ge + a0.z * gu + a0.w * g0 + a1.x * g3 + a1.y * g6
+        0.45 * a0.x * p + a0.y * ge + a0.z * gu + a0.w * g0 + a1.x * g3 + a1.y * g6
         + u.chirality_scale * a1.z * vec2<f32>(-p.y, p.x)
     );
 
-    // Particle-Lenia: climb G(U), i.e. drift toward the preferred density U = mu.
-    let sigma = max(u.lenia_sigma, 1e-3);
-    let du = (dog - traits.w) / sigma;
+    // Non-negative Particle-Lenia cohesion + differential adhesion sorting:
+    // mu in [0.15, 1.00] is strictly positive (low mu -> outer membrane shell, high mu -> core).
+    let mu = 0.15 + 0.85 * (0.5 * traits.w + 0.5);
+    let sigma = max(u.lenia_sigma, 0.08);
+    let du = (u_dens - mu) / sigma;
     let dG = -(du / sigma) * exp(-0.5 * du * du);
-    var passive = u.lenia_strength * dG * grad_dog;
-    let overcrowding = d_fine - u.crowd_max;
-    if (overcrowding > 0.0) {
-        passive -= u.crowd_repulsion * min(overcrowding, 4.0) * softsign2(grad_d);
+    var passive = u.lenia_strength * dG * grad_u;
+
+    // Instantaneous zero-lag elastic steric repulsion: gentle hexagonal spacing above 0.70*crowd_max
+    // plus an incompressible wall above crowd_max prevents pie-slice pinching, 1D collapse, and waves.
+    let soft_excess = max(d_fine - 0.70 * u.crowd_max, 0.0);
+    let hard_excess = max(d_fine - u.crowd_max, 0.0);
+    if (soft_excess > 0.0) {
+        let repulse = u.crowd_repulsion * (0.40 * min(soft_excess, 2.0) + min(hard_excess, 6.0));
+        passive -= repulse * softsign2(grad_d * 3.0);
     }
 
     var vel = cell.vel * clamp(1.0 - u.drag * dt, 0.0, 1.0) + (motor + passive) * dc * dt;
@@ -635,16 +662,22 @@ fn update_cell(slot: u32, local: u32) {
         return;
     }
 
-    // --- Live colour: state hue (atan2(h0, h1)) blended with lineage hue, lit by energy/activity
+    // --- Live colour: cohesive lineage hue shifted smoothly by functional RNN state & emission
     let lineage_angle = TAU * f32(cell.lineage_id >> 8u) / 16777216.0;
     let state_len = length(h.v0.xy);
-    var hue_vec = 0.5 * vec2<f32>(cos(lineage_angle), sin(lineage_angle));
-    if (state_len > EPS) { hue_vec += 0.6 * h.v0.yx / state_len; }
+    let emit_scale = max(u.emit_strength * dt, 0.05);
+    let emit_vec = vec2<f32>(
+        emit_lo.x - 0.5 * (emit_lo.y + emit_lo.z),
+        0.8660254 * (emit_lo.y - emit_lo.z),
+    ) / emit_scale;
+    var hue_vec = 0.58 * vec2<f32>(cos(lineage_angle), sin(lineage_angle))
+        + 0.34 * (h.v0.xy / (state_len + 0.35))
+        + 0.28 * softsign2(emit_vec);
     var hue = lineage_angle;
     if (length(hue_vec) > 1e-3) { hue = atan2(hue_vec.y, hue_vec.x); }
     let fullness = clamp(energy / max(u.divide_threshold, EPS), 0.0, 1.0);
-    let value = clamp(0.34 + 0.5 * fullness + 0.8 * activity, 0.0, 1.0);
-    let saturation = clamp(0.94 - 0.35 * activity, 0.6, 1.0);
+    let value = clamp(0.32 + 0.52 * fullness + 0.55 * activity, 0.0, 1.0);
+    let saturation = clamp(0.94 - 0.30 * activity, 0.62, 1.0);
     let rgb = value * mix(vec3<f32>(1.0), hue_to_rgb(hue / TAU), saturation);
     cell.flags_color = pack_color(rgb) | ALIVE_BIT;
 

@@ -1,6 +1,7 @@
-// Pass 4: converts the fixed-point accumulators back to f32 and merges them into the grids
-// (reads side [1], writes the authoritative side [0]); `update_thermostat` advances the
-// population EMA and oasis power entirely on the GPU.
+// Pass 2.5 (`prepare_*`, [0] -> [1]): builds instantaneous zero-lag fine & medium density fields
+// from the current tick's accumulators and finishes medium morphogen smoothing before sensing.
+// Pass 4 (`resolve_*`, [1] -> [0]): merges uptake, lysis, emissions and momentum into the
+// authoritative post-tick grids, then `update_thermostat` scales both oases and ambient energy.
 
 // BEGIN COMMON (identical in all six compute shaders; enforced by a unit test in engine.rs)
 // Field order mirrors `SimUniforms` in layout.rs.
@@ -22,6 +23,7 @@ struct SimUniforms {
     lenia_strength: f32, lenia_sigma: f32, crowd_max: f32, crowd_repulsion: f32,
     emit_strength: f32, mutations_per_genome: f32, mutation_step_i8: f32, trait_mutation_sigma: f32,
     epigenetic_asym_sigma: f32, lineage_drift_prob: f32, num_scan_blocks: u32, num_super_blocks: u32,
+    quorum_km: f32, pad_u0: f32, pad_u1: f32, pad_u2: f32,
 }
 
 // 64-byte cell slot, mirrors `Cell` in layout.rs.
@@ -70,7 +72,7 @@ fn wrap1(i: i32, n: i32) -> i32 {
 struct Stats {
     live_count: u32, free_count: u32, birth_requests: u32, births_accepted: u32,
     deaths_this_tick: u32, non_finite_count: u32, speed_sum_fixed: u32, energy_sum_fixed: u32,
-    pop_ema: f32, oasis_power_eff: f32, pad0: u32, pad1: u32,
+    pop_ema: f32, oasis_power_eff: f32, ambient_energy_eff: f32, pad1: u32,
 }
 
 @group(0) @binding(0) var<uniform> u: SimUniforms;
@@ -98,6 +100,70 @@ fn fine(plane: u32, i: u32) -> f32 {
     return f32(accum_fine[plane * u.grid_size * u.grid_size + i]) / FIXED_SCALE;
 }
 
+fn fine_dens_at(x: i32, y: i32, n: i32) -> f32 {
+    let base = u.grid_size * u.grid_size; // PLANE_FINE_DENS = 1
+    let idx = u32(wrap1(y, n)) * u.grid_size + u32(wrap1(x, n));
+    return f32(accum_fine[base + idx]) / FIXED_SCALE;
+}
+
+fn med_dens_at(x: i32, y: i32, m: i32) -> f32 {
+    // PLANE_MED_DENS = 0
+    let idx = u32(wrap1(y, m)) * u.med_size + u32(wrap1(x, m));
+    return f32(accum_med[idx]) / (FIXED_SCALE * MED_TEXEL_AREA);
+}
+
+// Pass 2.5a ([0] -> [1]): inject instantaneous zero-lag 3x3-smoothed fine density into fine_a.y
+// (leaving E untouched for exact conservation) and stage fine_b for sensing.
+@compute @workgroup_size(8, 8)
+fn prepare_fine(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= u.grid_size || gid.y >= u.grid_size) { return; }
+    let c = vec2<i32>(gid.xy);
+    let n = i32(u.grid_size);
+
+    let mid = fine_dens_at(c.x, c.y, n);
+    let edges = fine_dens_at(c.x - 1, c.y, n) + fine_dens_at(c.x + 1, c.y, n)
+        + fine_dens_at(c.x, c.y - 1, n) + fine_dens_at(c.x, c.y + 1, n);
+    let corners = fine_dens_at(c.x - 1, c.y - 1, n) + fine_dens_at(c.x + 1, c.y - 1, n)
+        + fine_dens_at(c.x - 1, c.y + 1, n) + fine_dens_at(c.x + 1, c.y + 1, n);
+    let d_inst = max(mid * 0.25 + edges * 0.125 + corners * 0.0625, 0.0);
+
+    let a = textureLoad(fine_a_in, c, 0);
+    textureStore(fine_a_out, c, vec4<f32>(a.x, d_inst, a.z, a.w));
+    textureStore(fine_b_out, c, textureLoad(fine_b_in, c, 0));
+}
+
+// Pass 2.5b ([0] -> [1]): inject instantaneous zero-lag 5x5-smoothed medium density into med.x
+// (sigma ~= 2.45 fine texels after bicubic sampling; zero lag, zero negative moat) and apply one
+// extra conservative 3x3 diffusion step to M3..M5 so organism body-plan morphogens span 10-25 cells.
+@compute @workgroup_size(8, 8)
+fn prepare_med(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= u.med_size || gid.y >= u.med_size) { return; }
+    let c = vec2<i32>(gid.xy);
+    let m = i32(u.med_size);
+
+    var w5 = array<f32, 5>(0.0625, 0.25, 0.375, 0.25, 0.0625);
+    var d_med = 0.0;
+    for (var dy = -2; dy <= 2; dy++) {
+        let wy = w5[dy + 2];
+        for (var dx = -2; dx <= 2; dx++) {
+            d_med += wy * w5[dx + 2] * med_dens_at(c.x + dx, c.y + dy, m);
+        }
+    }
+
+    let xm = wrap1(c.x - 1, m);
+    let xp = wrap1(c.x + 1, m);
+    let ym = wrap1(c.y - 1, m);
+    let yp = wrap1(c.y + 1, m);
+    let mid = textureLoad(med_in, c, 0);
+    let edges = textureLoad(med_in, vec2<i32>(xm, c.y), 0) + textureLoad(med_in, vec2<i32>(xp, c.y), 0)
+        + textureLoad(med_in, vec2<i32>(c.x, ym), 0) + textureLoad(med_in, vec2<i32>(c.x, yp), 0);
+    let corners = textureLoad(med_in, vec2<i32>(xm, ym), 0) + textureLoad(med_in, vec2<i32>(xp, ym), 0)
+        + textureLoad(med_in, vec2<i32>(xm, yp), 0) + textureLoad(med_in, vec2<i32>(xp, yp), 0);
+    let blur = mid * 0.25 + edges * 0.125 + corners * 0.0625;
+    let morph = mix(mid.yzw, blur.yzw, clamp(u.diff_med, 0.0, 1.0));
+    textureStore(med_out, c, vec4<f32>(max(d_med, 0.0), morph));
+}
+
 @compute @workgroup_size(8, 8)
 fn resolve_fine(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= u.grid_size || gid.y >= u.grid_size) { return; }
@@ -108,7 +174,7 @@ fn resolve_fine(@builtin(global_invocation_id) gid: vec3<u32>) {
     let debit = min(a.x, fine(0u, i));
     textureStore(fine_a_out, c, vec4<f32>(
         max(a.x - debit, 0.0) + max(fine(7u, i), 0.0),
-        max(a.y + fine(1u, i), 0.0),
+        max(a.y, 0.0),
         a.z + fine(2u, i),
         a.w + fine(3u, i),
     ));
@@ -127,14 +193,14 @@ fn resolve_med(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c = vec2<i32>(gid.xy);
     let area = u.med_size * u.med_size;
     let i = gid.y * u.med_size + gid.x;
-    // dens, M3, M4, M5
-    let d = vec4<f32>(vec4<i32>(
-        accum_med[i], accum_med[area + i], accum_med[2u * area + i], accum_med[3u * area + i],
+    // M3, M4, M5 (D_med in .x is already the instantaneous zero-lag density from prepare_med).
+    let dm = vec3<f32>(vec3<i32>(
+        accum_med[area + i], accum_med[2u * area + i], accum_med[3u * area + i],
     )) / (FIXED_SCALE * MED_TEXEL_AREA);
-    let v = textureLoad(med_in, c, 0) + d;
+    let v = textureLoad(med_in, c, 0);
     textureStore(med_out, c, vec4<f32>(
         max(v.x, 0.0),
-        clamp(v.yzw, vec3<f32>(-MORPHOGEN_MAX), vec3<f32>(MORPHOGEN_MAX)),
+        clamp(v.yzw + dm, vec3<f32>(-MORPHOGEN_MAX), vec3<f32>(MORPHOGEN_MAX)),
     ));
 }
 
@@ -161,5 +227,7 @@ fn update_thermostat() {
     let ema = mix(stats.pop_ema, f32(stats.live_count), clamp(u.thermostat_ema_alpha, 0.0, 1.0));
     stats.pop_ema = ema;
     let ratio = max(f32(u.target_pop), 1.0) / max(ema, 1.0);
-    stats.oasis_power_eff = u.oasis_power * clamp(pow(ratio, u.thermostat_gamma), 0.25, 4.0);
+    let scale = clamp(pow(ratio, u.thermostat_gamma), 0.02, 10.0);
+    stats.oasis_power_eff = u.oasis_power * scale;
+    stats.ambient_energy_eff = u.ambient_energy * scale;
 }

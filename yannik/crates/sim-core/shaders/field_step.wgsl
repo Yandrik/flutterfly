@@ -1,5 +1,8 @@
-// Pass 1: 9-tap binomial blur + exponential decay on the three persistent grids, plus nutrient
-// oases on E. Reads ping-pong side [0], writes side [1].
+// Pass 1: separable 5-tap binomial diffusion + exponential decay on the persistent grids, plus
+// thermostat-scaled ambient & oasis nutrient replenishment on E.
+//
+// `step_fine_x` and `step_med_x` run [0] -> [1] (horizontal pass); `step_fine` and `step_med` run
+// [1] -> [0] (vertical pass + decay + oases); `step_coarse` runs [0] -> [1] in one 3x3 pass.
 
 // BEGIN COMMON (identical in all six compute shaders; enforced by a unit test in engine.rs)
 // Field order mirrors `SimUniforms` in layout.rs.
@@ -21,6 +24,7 @@ struct SimUniforms {
     lenia_strength: f32, lenia_sigma: f32, crowd_max: f32, crowd_repulsion: f32,
     emit_strength: f32, mutations_per_genome: f32, mutation_step_i8: f32, trait_mutation_sigma: f32,
     epigenetic_asym_sigma: f32, lineage_drift_prob: f32, num_scan_blocks: u32, num_super_blocks: u32,
+    quorum_km: f32, pad_u0: f32, pad_u1: f32, pad_u2: f32,
 }
 
 // 64-byte cell slot, mirrors `Cell` in layout.rs.
@@ -69,7 +73,7 @@ fn wrap1(i: i32, n: i32) -> i32 {
 struct StatsRO {
     live_count: u32, free_count: u32, birth_requests: u32, births_accepted: u32,
     deaths_this_tick: u32, non_finite_count: u32, speed_sum_fixed: u32, energy_sum_fixed: u32,
-    pop_ema: f32, oasis_power_eff: f32, pad0: u32, pad1: u32,
+    pop_ema: f32, oasis_power_eff: f32, ambient_energy_eff: f32, pad1: u32,
 }
 
 @group(0) @binding(0) var<uniform> u: SimUniforms;
@@ -82,6 +86,33 @@ struct StatsRO {
 @group(0) @binding(7) var med_out: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(8) var coarse_out: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(9) var<storage, read> stats: StatsRO;
+
+// 1D 5-tap binomial blur ([1, 4, 6, 4, 1]/16) along X, blended with centre. Strictly doubly
+// stochastic so total nutrient energy is conserved exactly.
+fn diffuse_x5(t: texture_2d<f32>, c: vec2<i32>, n: i32, amount: f32) -> vec4<f32> {
+    let xm2 = wrap1(c.x - 2, n);
+    let xm1 = wrap1(c.x - 1, n);
+    let xp1 = wrap1(c.x + 1, n);
+    let xp2 = wrap1(c.x + 2, n);
+    let mid = textureLoad(t, c, 0);
+    let blur = (textureLoad(t, vec2<i32>(xm2, c.y), 0) + textureLoad(t, vec2<i32>(xp2, c.y), 0)) * 0.0625
+        + (textureLoad(t, vec2<i32>(xm1, c.y), 0) + textureLoad(t, vec2<i32>(xp1, c.y), 0)) * 0.25
+        + mid * 0.375;
+    return mix(mid, blur, clamp(amount, 0.0, 1.0));
+}
+
+// 1D 5-tap binomial blur ([1, 4, 6, 4, 1]/16) along Y, blended with centre.
+fn diffuse_y5(t: texture_2d<f32>, c: vec2<i32>, n: i32, amount: f32) -> vec4<f32> {
+    let ym2 = wrap1(c.y - 2, n);
+    let ym1 = wrap1(c.y - 1, n);
+    let yp1 = wrap1(c.y + 1, n);
+    let yp2 = wrap1(c.y + 2, n);
+    let mid = textureLoad(t, c, 0);
+    let blur = (textureLoad(t, vec2<i32>(c.x, ym2), 0) + textureLoad(t, vec2<i32>(c.x, yp2), 0)) * 0.0625
+        + (textureLoad(t, vec2<i32>(c.x, ym1), 0) + textureLoad(t, vec2<i32>(c.x, yp1), 0)) * 0.25
+        + mid * 0.375;
+    return mix(mid, blur, clamp(amount, 0.0, 1.0));
+}
 
 // Centre texel blended toward its 3x3 binomial blur ([1,2,1]/4 in x and y).
 fn diffuse(t: texture_2d<f32>, c: vec2<i32>, n: i32, amount: f32) -> vec4<f32> {
@@ -128,30 +159,46 @@ fn oases(p: vec2<f32>) -> f32 {
 }
 
 @compute @workgroup_size(8, 8)
+fn step_fine_x(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= u.grid_size || gid.y >= u.grid_size) { return; }
+    let c = vec2<i32>(gid.xy);
+    let n = i32(u.grid_size);
+    textureStore(fine_a_out, c, diffuse_x5(fine_a_in, c, n, u.diff_fine));
+    textureStore(fine_b_out, c, diffuse_x5(fine_b_in, c, n, u.diff_fine));
+}
+
+@compute @workgroup_size(8, 8)
 fn step_fine(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= u.grid_size || gid.y >= u.grid_size) { return; }
     let c = vec2<i32>(gid.xy);
     let n = i32(u.grid_size);
 
-    // (E, D_fine, P_x, P_y)
-    var a = diffuse(fine_a_in, c, n, u.diff_fine)
+    // (E, D_fine, P_x, P_y); D_fine is rebuilt instantaneously in prepare_fine.
+    var a = diffuse_y5(fine_a_in, c, n, u.diff_fine)
         * decay(vec4<f32>(u.decay_energy, u.decay_density, u.decay_momentum, u.decay_momentum));
     let p = vec2<f32>(gid.xy) + 0.5;
-    a.x = max(a.x + u.dt * (u.ambient_energy + stats.oasis_power_eff * oases(p)), 0.0);
+    a.x = max(a.x + u.dt * (stats.ambient_energy_eff + stats.oasis_power_eff * oases(p)), 0.0);
     textureStore(fine_a_out, c, a);
 
     // (M0, M1, M2, D_corpse)
-    let b = diffuse(fine_b_in, c, n, u.diff_fine)
+    let b = diffuse_y5(fine_b_in, c, n, u.diff_fine)
         * decay(vec4<f32>(u.decay_m0, u.decay_m1, u.decay_m2, u.decay_corpse));
     textureStore(fine_b_out, c, b);
+}
+
+@compute @workgroup_size(8, 8)
+fn step_med_x(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= u.med_size || gid.y >= u.med_size) { return; }
+    let c = vec2<i32>(gid.xy);
+    textureStore(med_out, c, diffuse_x5(med_in, c, i32(u.med_size), u.diff_med));
 }
 
 @compute @workgroup_size(8, 8)
 fn step_med(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= u.med_size || gid.y >= u.med_size) { return; }
     let c = vec2<i32>(gid.xy);
-    // (D_med, M3, M4, M5)
-    let v = diffuse(med_in, c, i32(u.med_size), u.diff_med)
+    // (D_med, M3, M4, M5); D_med is rebuilt instantaneously in prepare_med.
+    let v = diffuse_y5(med_in, c, i32(u.med_size), u.diff_med)
         * decay(vec4<f32>(u.decay_density, u.decay_m3, u.decay_m4, u.decay_m5));
     textureStore(med_out, c, v);
 }

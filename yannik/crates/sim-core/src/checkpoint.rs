@@ -675,6 +675,7 @@ pub fn seed_engine_from_genome_bank(
         free_count: config.max_cells - config.initial_pop,
         pop_ema: config.initial_pop as f32,
         oasis_power_eff: config.oasis_power,
+        ambient_energy_eff: config.ambient_energy,
         ..SimStats::zeroed()
     };
     engine.upload_state(&state)?;

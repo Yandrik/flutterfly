@@ -16,16 +16,16 @@ from .archive import ArchiveEntry
 
 # Fields that are not listed here keep the defaults of `SimConfig::search_default()`, which serde
 # fills in. The values below are the defaults of the searched fields that have a derived setter.
-_DEFAULT_MORPHOGEN_DECAY = (0.14, 0.09, 0.055, 0.032, 0.018, 0.012, 0.0045, 0.0025)
+_DEFAULT_MORPHOGEN_DECAY = (0.06, 0.030, 0.014, 0.018, 0.008, 0.0038, 0.005, 0.002)
 GRID_SIZE = 512
-MAX_CELLS = 320_000
+MAX_CELLS = 140_000
 #: Hard fixed-slot capacity of `SimConfig::validate` (crates/sim-core/src/config.rs).
 SIM_MAX_CELLS = 4_194_304
-MIN_TARGET_POP = 80_000
-MAX_TARGET_POP = 250_000
+MIN_TARGET_POP = 30_000
+MAX_TARGET_POP = 90_000
 CLONAL_FOUNDERS = 12_000
-#: Without oases ambient light is the only food; below this worlds reliably starve.
-MIN_AMBIENT_WITHOUT_OASES = 0.010
+#: Thermostat scales ambient_energy_eff up to 10x, so even modest ambient floors sustain life.
+MIN_AMBIENT_WITHOUT_OASES = 0.004
 
 # Complete schema of overrideable `SimConfig` fields (crates/sim-core/src/config.rs).
 _INIT_MODES = ("uniform", "clonal", "genome_bank")
@@ -69,6 +69,7 @@ _FLOAT_FIELDS = frozenset(
         "affinity_eta_max",
         "affinity_gain",
         "affinity_bias",
+        "quorum_km",
         "corpse_toxicity",
         "cost_basal",
         "cost_age_factor",
@@ -183,28 +184,32 @@ def _target_pop_param(lo: int = MIN_TARGET_POP, hi: int = MAX_TARGET_POP) -> Par
 
 
 PARAMS: tuple[Param, ...] = (
-    _choice("init_mode", "clonal", "uniform"),
+    _choice("init_mode", "clonal", "clonal", "uniform"),
     _choice("sensor_frame", "polarity", "polarity", "cartesian"),
-    _choice("num_oases", *range(7)),
-    _log("oasis_power", 0.03, 0.25),
-    _log("oasis_radius", 14.0, 80.0),
-    _log("ambient_energy", 0.001, 0.02),
-    _linear("diff_fine", 0.15, 0.70),
-    _linear("diff_med", 0.30, 0.90),
-    _linear("diff_coarse", 0.60, 1.0),
-    _linear("decay_density", 0.30, 0.80),
+    _choice("num_oases", 0, 0, 0, 0, 1, 2, 4),
+    _log("oasis_power", 0.03, 0.18),
+    _log("oasis_radius", 18.0, 80.0),
+    _log("ambient_energy", 0.003, 0.015),
+    _log("uptake_max", 0.030, 0.095),
+    _linear("diff_fine", 0.65, 0.98),
+    _linear("diff_med", 0.60, 1.00),
+    _linear("diff_coarse", 0.65, 1.00),
     _morphogen_decay(),
-    _linear("lenia_strength", 0.05, 0.90),
-    _linear("lenia_dog_weight", 0.30, 1.10),
-    _log("lenia_sigma", 0.20, 1.20),
-    _log("motor_strength", 0.08, 0.60),
+    _linear("lenia_strength", 0.45, 1.40),
+    _linear("lenia_dog_weight", 0.0, 0.65),
+    _log("lenia_sigma", 0.30, 0.80),
+    _linear("crowd_max", 0.95, 1.35),
+    _linear("crowd_repulsion", 1.10, 2.20),
+    _log("motor_strength", 0.08, 0.40),
+    _linear("polarity_relax", 0.0, 0.10),
     _chirality(),
-    _linear("drag", 0.12, 0.70),
-    _log("cost_basal", 0.005, 0.025),
-    _log("emit_strength", 0.08, 0.70),
-    _log("affinity_gain", 0.80, 4.0),
-    _linear("affinity_bias", -0.90, 0.30),
-    _log("mutations_per_genome", 0.10, 1.50),
+    _linear("drag", 0.55, 0.90),
+    _log("cost_basal", 0.007, 0.020),
+    _log("emit_strength", 0.15, 0.60),
+    _log("quorum_km", 0.25, 1.10),
+    _log("affinity_gain", 1.80, 4.50),
+    _linear("affinity_bias", 0.15, 0.58),
+    _log("mutations_per_genome", 0.15, 1.20),
     _target_pop_param(),
 )
 

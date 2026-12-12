@@ -39,13 +39,14 @@ def test_proposals_are_valid_and_reproducible():
     for c in configs:
         # `SimConfig::validate`
         assert 1024 <= c["max_cells"] <= 320_000 and c["initial_pop"] <= c["max_cells"]
-        assert c["target_pop"] <= c["max_cells"] and 80_000 <= c["target_pop"] <= 250_000
+        assert c["target_pop"] <= c["max_cells"]
+        assert P.MIN_TARGET_POP <= c["target_pop"] <= P.MAX_TARGET_POP
         assert 0 <= c["num_oases"] <= 6 and len(c["decay_morphogens"]) == 8
         assert c["initial_pop"] >= 0.04 * c["target_pop"]
         if c["num_oases"] == 0:
             assert c["ambient_energy"] >= P.MIN_AMBIENT_WITHOUT_OASES
     assert {c["init_mode"] for c in configs} == {"clonal", "uniform"}
-    assert {c["num_oases"] for c in configs} == set(range(7))
+    assert {c["num_oases"] for c in configs} == {0, 1, 2, 4}
     straight = np.mean([c["chirality_scale"] == 0 for c in configs])
     assert 0.5 < straight < 0.7
     assert (

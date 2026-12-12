@@ -57,8 +57,13 @@ pub struct CheckpointListEntry {
 pub fn builtin_presets() -> Vec<PresetEntry> {
     vec![
         PresetEntry {
+            id: "membrane".to_string(),
+            label: "Membrane Vesicles (512², Clonal)".to_string(),
+            config: SimConfig::membrane_vesicles_512(),
+        },
+        PresetEntry {
             id: "search".to_string(),
-            label: "Search 250k (512², Uniform)".to_string(),
+            label: "Search 60k (512², Uniform)".to_string(),
             config: SimConfig::search_default(),
         },
         PresetEntry {
@@ -86,6 +91,7 @@ pub fn builtin_presets() -> Vec<PresetEntry> {
 
 pub fn resolve_preset(name_or_path: &str, seed_override: Option<u64>) -> anyhow::Result<SimConfig> {
     let mut cfg = match name_or_path {
+        "membrane" | "vesicles" | "membrane_vesicles_512" => SimConfig::membrane_vesicles_512(),
         "search" | "default" | "butterfly_search_512" => SimConfig::search_default(),
         "clonal" | "clonal_butterfly_512" => SimConfig::clonal_butterfly_512(),
         "hero" | "hero_1m" | "hero_1m_1024" => SimConfig::hero_1m(),
