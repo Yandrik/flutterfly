@@ -98,8 +98,11 @@ def test_moving_organism_outranks_a_stationary_one():
 
 def test_coherence_gate_rejects():
     uniform = swim(150, 150, 0.1, 0.1, colors=((255, 0, 0),))
-    assert track_rois(frames(uniform)) == []
-    assert track_rois(frames(uniform), RoiConfig(min_color_regions=1))
+    # Strict 2-color gate rejects monochrome blobs; default graded mode accepts them at lower score.
+    assert track_rois(frames(uniform), RoiConfig(min_color_regions=2)) == []
+    (mono_roi,) = track_rois(frames(uniform))
+    (multi_roi,) = track_rois(frames(swim(150, 150, 0.1, 0.1)))
+    assert multi_roi.score > 1.5 * mono_roi.score
 
     good = swim(150, 150, 0.1, 0.1)
     mixed = [[c | {"lineage": 1 + i} for i, c in enumerate(cells)] for cells in good]
@@ -107,7 +110,7 @@ def test_coherence_gate_rejects():
 
     assert track_rois(frames(good)[:2]) == []  # two snapshots
     assert track_rois([*frames(good), world(blob(400, 400), 800)]) == []  # died out
-    assert track_rois(frames(swim(150, 150, 0.1, 0.1, radius=100, count=20_000))) == []
+    assert track_rois(frames(swim(150, 150, 0.1, 0.1, radius=135, count=30_000))) == []
 
     handful = swim(150, 150, 0.1, 0.1, radius=5, count=40)
     assert track_rois(frames(handful)) == []
@@ -195,3 +198,18 @@ def test_confetti_is_one_region():
     cells = [c | {"rgb": tuple(rng.integers(0, 256, 3))} for c in blob(200, 200, 20, 4000)]
     (part,) = segment(world(cells))
     assert part.color_regions == 1
+
+
+def test_shared_lineage_links_by_color_signature():
+    """In shared-DNA worlds (all lineage_id == 1), distinct-hue jumps do not falsely link."""
+    # Red organism at (100, 100) disappears and a cyan organism appears 40 texels away:
+    # must NOT link into a single moving organism track.
+    f0 = world(blob(100, 100, colors=((255, 30, 30), (240, 140, 20)), lineage=1), 200)
+    f1 = world(blob(145, 100, colors=((20, 220, 245), (30, 90, 250)), lineage=1), 350)
+    f2 = world(blob(190, 100, colors=((255, 30, 30), (240, 140, 20)), lineage=1), 500)
+    assert track_rois([f0, f1, f2]) == []
+
+    # Same color signature moving steadily with lineage_id == 1 tracks cleanly.
+    moving = swim(100, 100, 0.18, 0.0, lineage=1, colors=((20, 220, 245), (255, 140, 20)))
+    rois = track_rois(frames(moving))
+    assert len(rois) == 1 and rois[0].displacement > 60.0

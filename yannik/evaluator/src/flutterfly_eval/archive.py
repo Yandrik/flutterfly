@@ -27,7 +27,7 @@ from .symmetry import BACKGROUND, compute_bilateral_symmetry
 log = logging.getLogger(__name__)
 
 FORMAT_VERSION = 1
-SCORING_VERSION = 2
+SCORING_VERSION = 3
 TARGET_NAME = "synthetic_voronoi_butterfly"
 GENOME_BANK = "genome_bank.flgb"
 
@@ -125,6 +125,8 @@ class ArchiveEntry:
     best_crop_url: str | None = None
     motion_strip_url: str | None = None
     checkpoint_id: str | None = None
+    genome_hash: str = ""
+    genome_url: str | None = None
     config: dict = field(default_factory=dict)
     vlm_caption: str | None = None
     created_unix_ms: int = field(default_factory=now_ms)

@@ -36,17 +36,18 @@ class RoiConfig:
     #: invariant across 512² (4 texels/bin) and 1024² (16 texels/bin) worlds.
     min_void_empty_fraction: float = 0.50
     void_texel_density: float = 0.07
-    min_color_regions: int = 2
+    #: Allow 1-color organisms as Stage-1 stepping stones (graded down relative to 2-4 organ colors).
+    min_color_regions: int = 1
     min_radius: float = 4.0
-    max_radius: float = 90.0
+    max_radius: float = 120.0
     max_area_cv: float = 0.45
     #: Live cells in the organism. Random density fluctuations of a thin cell soup form compact,
     #: void-surrounded components too, but only of a few dozen cells.
     min_mass: float = 100.0
     #: Equivalent radius / farthest bin distance: 1 for a disc, ~0.1 for a thin filament.
     min_compactness: float = 0.4
-    #: Farthest bin distance as a fraction of the world; above ~0.3 a crop would show world copies.
-    max_extent_fraction: float = 0.3
+    #: Farthest bin distance as a fraction of the world; allows large multi-wing developmental bodies.
+    max_extent_fraction: float = 0.38
     #: Only report tracks that are still alive in the newest snapshot.
     require_current: bool = True
 
@@ -66,6 +67,9 @@ class RoiConfig:
     # Linking.
     max_area_ratio: float = 2.5
     max_missing_distance: float = 8.0
+    #: Maximum normalized RGB distance between linked components before treating them as foreign
+    #: (essential when every cell shares `lineage_id == 1` in shared-DNA worlds).
+    max_link_color_dist: float = 0.40
 
 
 @dataclass
@@ -90,6 +94,8 @@ class Component:
     color_regions: int
     #: Up to two heaviest lineages, heaviest first.
     lineages: tuple[int, ...]
+    #: Density-weighted mean RGB normalized to [0, 1] for shared-DNA identity linking.
+    mean_rgb: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
 @dataclass
@@ -320,6 +326,9 @@ class _Frame:
         void_ratio, void_empty = self._void_margin(
             labels, label, (bx, by), radius / bin_size, extent, mass / len(index), bin_size
         )
+        comp_rgb = self.rgb.reshape(-1, 3)[index]
+        mean_rgb_arr = np.average(comp_rgb, axis=0, weights=weight) / 255.0
+        mean_rgb = (float(mean_rgb_arr[0]), float(mean_rgb_arr[1]), float(mean_rgb_arr[2]))
         return Component(
             tick=em.tick,
             cx=bx * bin_size,
@@ -333,8 +342,9 @@ class _Frame:
             void_margin_ratio=void_ratio,
             void_empty_fraction=void_empty,
             lineage_purity=float(share[top].sum() / share.sum()) if len(ids) else 0.0,
-            color_regions=count_color_regions(self.rgb.reshape(-1, 3)[index], weight),
+            color_regions=count_color_regions(comp_rgb, weight),
             lineages=tuple(int(ids[t]) for t in top),
+            mean_rgb=mean_rgb,
         )
 
     def _void_margin(
@@ -407,7 +417,13 @@ def _link(track: _Track, cand: Component, grid: float, cfg: RoiConfig):
         step = dt / (last.tick - track.parts[-2].tick)
         moves.insert(0, ((px - qx) * step, (py - qy) * step))
     gate = max(last.radius, cfg.max_missing_distance)
-    foreign = not set(cand.lineages) & set(last.lineages)
+    color_dist = math.sqrt(
+        sum((a - b) * (a - b) for a, b in zip(cand.mean_rgb, last.mean_rgb, strict=True))
+    )
+    shared_lineage = cand.lineages == (1,) and last.lineages == (1,)
+    lineage_foreign = not (set(cand.lineages) & set(last.lineages))
+    color_foreign = color_dist > cfg.max_link_color_dist
+    foreign = color_foreign if shared_lineage else (lineage_foreign or color_foreign)
     best = None
     for mx, my in moves:
         dx = float(wrap_delta(cand.cx - px - mx, grid))
@@ -419,10 +435,10 @@ def _link(track: _Track, cand: Component, grid: float, cfg: RoiConfig):
     if best is None:
         return None
     # In a crowded world any blob lies near some prediction: a jump clear of the old position only
-    # counts as motion if the same clone arrives.
+    # counts as motion if the same clone / color signature arrives.
     if foreign and math.hypot(best[1][0] - px, best[1][1] - py) > gate:
         return None
-    return best[0] + math.log(ratio) + 0.5 * foreign, best[1]
+    return best[0] + math.log(ratio) + 0.35 * color_dist + 0.5 * foreign, best[1]
 
 
 def _build_tracks(frames: Sequence[list[Component]], grid: float, cfg: RoiConfig) -> list[_Track]:
@@ -505,10 +521,13 @@ def _to_roi(track: _Track, area_cv: float, grid: float, bin_size: float, cfg: Ro
     locomotion = math.tanh(displacement / radius)
     # Soft sqrt on void_empty avoids double-crushing organisms that also get crop-isolation gated.
     isolation = max(0.0, 1.0 - void) * math.sqrt(max(0.0, void_empty))
+    # Graded color differentiation: monochrome organisms survive as Stage-1 stepping stones (0.40x)
+    # while multi-organ creatures (2-4+ distinct colors) dominate Stage-1 ranking.
+    color_factor = {0: 0.0, 1: 0.40, 2: 0.75, 3: 0.90}.get(colors, 1.0)
     score = (
         purity
         * isolation
-        * (min(colors, 4) / 4.0) ** 0.5
+        * color_factor
         * (0.6 + 0.4 * persistence)
         * (0.5 + 0.5 * locomotion)
     )

@@ -89,7 +89,42 @@ def test_tier0_codes():
     assert code(target_pop=100_000) == "extinct"
     assert code(live_count=0, target_pop=0) == "extinct"
     assert code(mean_speed=0.001) == "static"
+    assert code(polar_order=0.80, occupied_bin_fraction=0.35) == "flock"
+    # A lone crisp organism swimming through empty void is not a global flock.
+    assert code(polar_order=0.98, occupied_bin_fraction=0.02) == ""
     assert check_tier0([good[0], replace(good[0], tick=400)]).code == "frozen"
+
+
+def test_polar_order_defaults_when_missing_from_legacy_flm():
+    legacy = json.dumps({
+        "tick": 100,
+        "live_count": 50,
+        "target_pop": 50,
+        "births_accepted": 1,
+        "deaths_this_tick": 1,
+        "non_finite_count": 0,
+        "mean_speed": 0.1,
+        "mean_energy": 1.0,
+        "field_gini": 0.4,
+        "occupied_bin_fraction": 0.2,
+        "unique_dominant_lineages": 1,
+    })
+    assert Tier0Metrics.from_json(legacy).polar_order == 0.0
+
+
+def test_null_genome_neutral_turnover_control_rejected():
+    """Empirically matches the Commit F null-genome GPU control (near-zero speed, gray clumps)."""
+    rng = np.random.default_rng(7)
+    # Neutral birth-death clumps across the torus, near-zero velocity, neutral gray.
+    centers = rng.random((80, 2)) * 512
+    cells = []
+    for cx, cy in centers:
+        for dx, dy in rng.normal(0.0, 4.0, (25, 2)):
+            cells.append({"x": cx + dx, "y": cy + dy, "rgb": (115, 118, 122), "lineage": 1})
+    m0 = world(cells, 200, mean_speed=0.0019, polar_order=0.009)
+    m1 = world(cells, 400, mean_speed=0.0019, polar_order=0.009)
+    verdict = check_tier0([m0, m1])
+    assert not verdict.passed and verdict.code == "static"
 
 
 @pytest.mark.parametrize("count", [1500, 60_000])

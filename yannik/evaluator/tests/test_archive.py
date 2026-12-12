@@ -10,7 +10,7 @@ from flutterfly_eval import archive as A
 SCHEMA = """exp_id generation parent_exp_id status preset_name seed tick grid_size adapter_name
 shader_hash pc1 pc2 butterfly_score organism_score target_sim target_cal target_z symmetry_score
 oe_score oe_trend oe_lag oe_pop oe_self live_count target_pop field_gini mean_speed roi_count
-best_roi thumb_url best_crop_url motion_strip_url checkpoint_id config vlm_caption
+best_roi thumb_url best_crop_url motion_strip_url checkpoint_id genome_hash genome_url config vlm_caption
 created_unix_ms""".split()
 
 

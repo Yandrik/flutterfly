@@ -73,7 +73,7 @@ class OnlineGate:
     `sim-server` already aborts on non-finite and extinct worlds by itself.
     """
 
-    def __init__(self, run_dir: Path, grace_ticks: int = 1000):
+    def __init__(self, run_dir: Path, grace_ticks: int = 480):
         self.run_dir = run_dir
         self.grace_ticks = grace_ticks
         self.verdict: Tier0Verdict | None = None

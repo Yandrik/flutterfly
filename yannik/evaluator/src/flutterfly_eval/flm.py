@@ -39,14 +39,19 @@ class Tier0Metrics:
     field_gini: float = 0.0
     occupied_bin_fraction: float = 0.0
     unique_dominant_lineages: int = 0
+    polar_order: float = 0.0
 
     @classmethod
     def from_json(cls, raw: bytes | str) -> Tier0Metrics:
         data = json.loads(raw)
         # serde_json writes NaN and infinity as null; read them back as NaN so they fail the gate.
-        return cls(
-            **{f.name: float("nan") if data[f.name] is None else data[f.name] for f in fields(cls)}
-        )
+        kwargs = {}
+        for f in fields(cls):
+            if f.name not in data and f.name == "polar_order":
+                kwargs[f.name] = 0.0
+            else:
+                kwargs[f.name] = float("nan") if data[f.name] is None else data[f.name]
+        return cls(**kwargs)
 
 
 @dataclass(frozen=True)
@@ -148,12 +153,16 @@ class Tier0Config:
     min_occupied_fraction: float = 0.05
     #: Variance-to-mean ratio of the bin counts. Random (Poisson) placement gives 1.
     min_dispersion: float = 1.25
+    #: Maximum global velocity alignment `|sum(v)| / sum(|v|)` before rejecting a broad sheet as a
+    #: global flock (sparse worlds with 1-2 lone swimmers in void are not global flocks).
+    max_polar_order: float = 0.65
+    min_flock_occupied_fraction: float = 0.20
 
 
 @dataclass(frozen=True)
 class Tier0Verdict:
     passed: bool
-    #: One of "", "no_data", "non_finite", "extinct", "static", "frozen", "soup".
+    #: One of "", "no_data", "non_finite", "extinct", "static", "frozen", "flock", "soup".
     code: str = ""
     reason: str = ""
     gini_baseline: float = 0.0
@@ -184,7 +193,12 @@ def check_tier0(eval_maps: Sequence[EvalMap], config: Tier0Config = Tier0Config(
 
     bad = sum(m.metrics.non_finite_count for m in maps)
     planes_finite = all(np.isfinite(p).all() for p in (last.density, last.vx, last.vy))
-    if bad > 0 or not planes_finite or not np.isfinite(metrics.mean_speed):
+    if (
+        bad > 0
+        or not planes_finite
+        or not np.isfinite(metrics.mean_speed)
+        or not np.isfinite(metrics.polar_order)
+    ):
         return Tier0Verdict(False, "non_finite", f"{bad} non-finite cells")
 
     min_pop = config.min_pop_fraction * metrics.target_pop
@@ -196,6 +210,15 @@ def check_tier0(eval_maps: Sequence[EvalMap], config: Tier0Config = Tier0Config(
     if metrics.mean_speed < config.min_mean_speed:
         return Tier0Verdict(
             False, "static", f"mean speed {metrics.mean_speed:.4f} < {config.min_mean_speed}"
+        )
+    if (
+        metrics.polar_order > config.max_polar_order
+        and metrics.occupied_bin_fraction >= config.min_flock_occupied_fraction
+    ):
+        return Tier0Verdict(
+            False,
+            "flock",
+            f"polar order {metrics.polar_order:.3f} > {config.max_polar_order}",
         )
     mse = None
     earlier = [m for m in maps if m.tick < last.tick]
