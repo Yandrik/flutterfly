@@ -191,7 +191,7 @@ def test_legacy_archive_resume_migrates_without_fabricating_isolation(tmp_path):
         "total_evaluated": 2,
         "total_early_stopped": 0,
         "total_admitted": 2,
-        "genome_bank_path": A.GENOME_BANK,
+        "genome_bank_path": "genome_bank.flgb",
         "entries": legacy_entries,
     }
     (archive_dir / "archive.json").write_text(json.dumps(payload))
@@ -246,7 +246,7 @@ def test_round_trip_and_schema(tmp_path):
     assert list(data) == [
         "format_version", "scoring_version", "updated_unix_ms", "target_name", "embedder_model",
         "calibration", "total_evaluated", "total_early_stopped", "total_admitted",
-        "genome_bank_path", "entries",
+        "best_genome_path", "entries",
     ]  # fmt: skip
     assert (data["total_evaluated"], data["total_early_stopped"]) == (5, 1)
     assert all(list(row) == SCHEMA for row in data["entries"])

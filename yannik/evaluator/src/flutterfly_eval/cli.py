@@ -10,7 +10,9 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
+from .genome import DEFAULT_RNN_HIDDEN
 from .search_space import (
+    CELL_DIAMETER,
     CLONAL_FOUNDERS,
     GRID_SIZE,
     MAX_TARGET_POP,
@@ -64,9 +66,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--workers-per-gpu", type=_positive, default=1, help="parallel trials per GPU"
     )
     sweep.add_argument("--trials", type=_positive, default=100, help="trials to add to the archive")
-    sweep.add_argument("--ticks", type=_positive, default=4000)
-    sweep.add_argument("--eval-interval", type=_positive, default=200)
-    sweep.add_argument("--macro-interval", type=_positive, default=800)
+    sweep.add_argument("--ticks", type=_positive, default=1600)
+    sweep.add_argument("--eval-interval", type=_positive, default=160)
+    sweep.add_argument("--macro-interval", type=_positive, default=400)
     sweep.add_argument(
         "--grid-size",
         type=_positive,
@@ -113,7 +115,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--cell-diameter",
         type=float,
         default=argparse.SUPPRESS,
-        help="cell diameter in fine texels (default: 1.0)",
+        help=f"cell diameter in fine texels (default: {CELL_DIAMETER})",
     )
     sweep.add_argument(
         "--init-mode",
@@ -123,7 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sweep.add_argument(
         "--sensor-frame",
-        choices=("polarity", "cartesian"),
+        choices=("bilateral", "polar", "cartesian", "polarity"),
         default=argparse.SUPPRESS,
         help="pin sensor_frame instead of searching it (default: swept)",
     )
@@ -158,9 +160,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.50,
         help="minimum empty-void bin share around an organism",
     )
-    sweep.add_argument("--min-color-regions", type=int, default=2)
+    sweep.add_argument("--min-color-regions", type=int, default=1)
     sweep.add_argument("--min-radius", type=float, default=4.0)
-    sweep.add_argument("--max-radius", type=float, default=90.0)
+    sweep.add_argument("--max-radius", type=float, default=120.0)
     sweep.add_argument("--min-mass", type=float, default=100.0, help="live cells per organism")
 
     verify = commands.add_parser(
@@ -197,10 +199,6 @@ def build_parser() -> argparse.ArgumentParser:
     hero.add_argument("--target-pop", type=_positive, default=1_000_000)
     hero.add_argument("--copies", type=_positive, default=4, help="organisms to transplant")
     hero.add_argument("--warmup-ticks", type=_non_negative, default=120)
-    hero.add_argument(
-        "--genome-bank", action=switch, default=False,
-        help="fill the background from the archive's genome bank",
-    )  # fmt: skip
     hero.add_argument("--render-video", action=switch, default=True)
     hero.add_argument("--frames", type=_positive, default=360)
     hero.add_argument("--fps", type=_positive, default=60)
@@ -270,7 +268,7 @@ def _build_search_space(args: argparse.Namespace) -> SearchSpace:
     if args.dense:
         if "rnn_fan_in" in overrides:
             raise ValueError("cannot specify both --dense and --set rnn_fan_in=...")
-        overrides["rnn_fan_in"] = overrides.get("rnn_hidden", 8)
+        overrides["rnn_fan_in"] = overrides.get("rnn_hidden", DEFAULT_RNN_HIDDEN)
 
     return SearchSpace(
         grid_size=GRID_SIZE if grid_size is None else int(grid_size),
@@ -363,7 +361,6 @@ def _breed_hero(args: argparse.Namespace) -> int:
         target_pop=args.target_pop,
         copies=args.copies,
         warmup_ticks=args.warmup_ticks,
-        use_genome_bank=args.genome_bank,
         render_video=args.render_video,
         frames=args.frames,
         fps=args.fps,

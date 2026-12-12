@@ -50,17 +50,17 @@ def write_checkpoint(path, seed, tick=3200):
 
 
 class FakeSim:
-    """Records the calls. `exact_bank` is the genome bank that reproduces the archived run."""
+    """Records the calls. `exact_genome` is the genome path that reproduces the archived run."""
 
-    def __init__(self, exact_bank=None):
+    def __init__(self, exact_genome=None):
         self.calls = []
-        self.exact_bank = exact_bank
+        self.exact_genome = exact_genome
 
-    def run_trial(self, config_path, out_dir, *, ticks, genome_bank=None, **kwargs):
+    def run_trial(self, config_path, out_dir, *, ticks, genome=None, **kwargs):
         config = json.loads(config_path.read_text())
-        self.calls.append(("run", config, ticks, genome_bank))
+        self.calls.append(("run", config, ticks, genome))
         out_dir.mkdir(parents=True)
-        exact = genome_bank == self.exact_bank
+        exact = genome == self.exact_genome
         em = world(blob(100, 100), ticks, field_gini=0.5 if exact else 0.6)
         (out_dir / f"eval_t{ticks:06}.flm").write_bytes(em.to_bytes())
         write_checkpoint(out_dir / f"ckpt_t{ticks:06}.flf", config["seed"], ticks)
@@ -221,7 +221,7 @@ def test_breeds_and_films_the_stored_checkpoint(tmp_path):
     assert config == source
     assert options == {
         "gpu": 2, "grid_size": 1024, "target_pop": 2_000_000, "copies": 3, "warmup_ticks": 120,
-        "genome_bank": None,
+        "genome": None,
     }  # fmt: skip
     _, filmed, options = sim.calls[2]
     assert filmed == out / "hero.flf"
@@ -239,34 +239,33 @@ def test_breeds_and_films_the_stored_checkpoint(tmp_path):
     assert json.loads((archive / "hero_meta.json").read_text()) == meta
 
 
-def test_no_video_and_genome_bank(tmp_path):
+def test_no_video_and_archived_genome(tmp_path):
     archive = write_archive(tmp_path, row(1))
     write_checkpoint(tmp_path / "exp-00001_t003200.flf", seed=41)
-    with pytest.raises(FileNotFoundError, match="genome_bank"):
-        H.run_breed_hero(archive, tmp_path, tmp_path, FakeSim(), use_genome_bank=True)
-    (tmp_path / "genome_bank.flgb").write_bytes(b"bank")
+    genome_path = archive / "runs" / "exp-00001" / "genome.json"
+    genome_path.parent.mkdir(parents=True)
+    genome_path.write_text('{"format_version":1,"rnn_hidden":16,"rnn_fan_in":16,"weights":[]}')
     sim = FakeSim()
-    result = H.run_breed_hero(
-        archive, tmp_path, tmp_path / "out", sim, use_genome_bank=True, render_video=False
-    )
+    result = H.run_breed_hero(archive, tmp_path, tmp_path / "out", sim, render_video=False)
     assert sim.names() == ["export", "breed"]
-    assert sim.calls[1][2]["genome_bank"] == tmp_path / "genome_bank.flgb"
+    assert sim.calls[1][2]["genome"] == genome_path
     assert result.video is None and json.loads(result.meta.read_text())["video"] is None
 
 
-@pytest.mark.parametrize("inherited", [True, False])
-def test_missing_checkpoint_is_simulated_again(tmp_path, inherited):
+@pytest.mark.parametrize("has_genome", [True, False])
+def test_missing_checkpoint_is_simulated_again(tmp_path, has_genome):
     archive = write_archive(
         tmp_path / "a", row(1, 9.0, organism=False), row(2, stored=False, parent_exp_id="exp-00001")
     )
-    bank = archive / "runs" / "exp-00001" / "genomes.flgb"
-    bank.parent.mkdir(parents=True)
-    bank.write_bytes(b"bank")
-    sim = FakeSim(exact_bank=bank if inherited else None)
+    genome = archive / "runs" / "exp-00002" / "genome.json"
+    if has_genome:
+        genome.parent.mkdir(parents=True)
+        genome.write_text('{"format_version":1}')
+    sim = FakeSim(exact_genome=genome if has_genome else None)
     result = H.run_breed_hero(archive, tmp_path / "ckpt", tmp_path / "out", sim)
 
     runs = [c for c in sim.calls if c[0] == "run"]
-    assert [c[3] for c in runs] == ([bank] if inherited else [bank, None])
+    assert [c[3] for c in runs] == ([genome] if has_genome else [None])
     assert all(c[1] == CONFIG | {"seed": 42} and c[2] == 3200 for c in runs)
     assert result.regenerated and result.source_checkpoint.exists()
     assert [p.name for p in (tmp_path / "ckpt").iterdir()] == ["exp-00002_t003200.flf"]
@@ -278,23 +277,18 @@ def test_missing_checkpoint_is_simulated_again(tmp_path, inherited):
     assert again.names() == ["export", "breed", "render"]
 
 
-def test_uniform_worlds_tell_whether_they_inherited(tmp_path):
-    bank = tmp_path / "runs" / "exp-00001" / "genomes.flgb"
+def test_entry_genome_path_resolves_archived_dna(tmp_path):
     child = row(2, parent_exp_id="exp-00001")
-    assert H.genome_bank_candidates(tmp_path, child) == [None]
-    bank.parent.mkdir(parents=True)
-    bank.write_bytes(b"bank")
-    uniform = CONFIG | {"init_mode": "uniform"}
-    assert H.genome_bank_candidates(tmp_path, child | {"config": uniform}) == [bank]
-    filled = uniform | {"initial_pop": 72_000}
-    assert H.genome_bank_candidates(tmp_path, child | {"config": filled}) == [None]
-    custom = uniform | {"initial_pop": 48_000}
-    assert H.genome_bank_candidates(tmp_path, child | {"config": custom}) == [bank, None]
+    assert H.entry_genome_path(tmp_path, child) is None
+    genome = tmp_path / "runs" / "exp-00002" / "genome.json"
+    genome.parent.mkdir(parents=True)
+    genome.write_text("{}")
+    assert H.entry_genome_path(tmp_path, child) == genome
 
 
 def test_wrong_worlds_are_not_bred(tmp_path):
     archive = write_archive(tmp_path / "a", row(1))
-    diverging = FakeSim(exact_bank="never")
+    diverging = FakeSim(exact_genome="never")
     with pytest.raises(SimError, match="Fake GPU"):
         H.run_breed_hero(archive, tmp_path / "ckpt", tmp_path / "out", diverging)
     assert diverging.names() == ["run"] and not (tmp_path / "ckpt").exists()
@@ -342,10 +336,10 @@ def test_sim_server_arguments(tmp_path, recorder):
     ]  # fmt: skip
     sim.breed_hero(
         tmp_path / "s", "clonal", tmp_path / "h", preview_png=tmp_path / "p.png", seed=0,
-        genome_bank=tmp_path / "b",
+        genome=tmp_path / "g.json",
     )  # fmt: skip
     assert args()[-6:] == [
-        "--preview-png", f"{tmp_path}/p.png", "--seed", "0", "--genome-bank", f"{tmp_path}/b",
+        "--preview-png", f"{tmp_path}/p.png", "--seed", "0", "--genome", f"{tmp_path}/g.json",
     ]  # fmt: skip
 
     sim.render_video("hero_1m", tmp_path / "v.mp4")

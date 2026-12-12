@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import shutil
 import threading
 import time
@@ -16,7 +17,7 @@ import numpy as np
 from PIL import Image
 
 from .archive import (
-    GENOME_BANK,
+    BEST_GENOME,
     ORGANISM_MERIT_WEIGHT,
     Archive,
     ArchiveEntry,
@@ -27,6 +28,7 @@ from .archive import (
 )
 from .embedder import Embedder, TargetBank, build_butterfly_target_bank, compute_open_endedness
 from .flm import Tier0Verdict, check_tier0, load_flm, load_flm_sequence
+from .genome import WorldGenome, crossover_genomes, numpy_rng_from_python
 from .roi import RoiConfig, track_rois
 from .scoring import ScoredROI, score_rois
 from .search_space import Proposal, SearchSpace, propose_config
@@ -46,9 +48,9 @@ class SweepConfig:
     gpus: Sequence[int] = (0,)
     workers_per_gpu: int = 1
     trials: int = 100
-    ticks: int = 4000
-    eval_interval: int = 200
-    macro_interval: int = 800
+    ticks: int = 1600
+    eval_interval: int = 160
+    macro_interval: int = 400
     explore_trials: int = 32
     base_seed: int = 0
     #: Full checkpoints are kept for this many of the best active entries.
@@ -192,6 +194,33 @@ class Sweep:
 
     # -- one trial -------------------------------------------------------------------------------
 
+    def _prepare_genome(self, proposal: Proposal, work: Path) -> Path | None:
+        """Builds an offspring `genome.json` from archived parent(s), or None for Gen-0 seed init."""
+        if proposal.genome_op == "random" or not proposal.parent_exp_id:
+            return None
+        parent_path = self.config.archive_dir / "runs" / proposal.parent_exp_id / "genome.json"
+        if not parent_path.exists():
+            return None
+        parent_genome = WorldGenome.load(parent_path)
+        np_rng = numpy_rng_from_python(random.Random(f"{self.config.base_seed}:{proposal.exp_id}:dna"))
+        if proposal.genome_op == "crossover" and proposal.parent_b_exp_id:
+            mate_path = self.config.archive_dir / "runs" / proposal.parent_b_exp_id / "genome.json"
+            if mate_path.exists():
+                mate = WorldGenome.load(mate_path)
+                if mate.shape == parent_genome.shape:
+                    child = crossover_genomes(parent_genome, mate, np_rng).mutate(
+                        np_rng, sigma=0.06, frac=0.15, macro_prob=0.0
+                    )
+                else:
+                    child = parent_genome.mutate(np_rng)
+            else:
+                child = parent_genome.mutate(np_rng)
+        else:
+            child = parent_genome.mutate(np_rng)
+        out = work / "genome.json"
+        child.save(out)
+        return out
+
     def _trial(self, proposal: Proposal, gpu: int, work: Path) -> None:
         cfg = self.config
         start = time.monotonic()
@@ -199,12 +228,11 @@ class Sweep:
         run_dir.mkdir(parents=True)
         config_path = work / "proposal.json"
         config_path.write_text(json.dumps(proposal.config))
-        parent_bank = None
-        if proposal.inherit_genomes:
-            path = cfg.archive_dir / "runs" / proposal.parent_exp_id / "genomes.flgb"
-            parent_bank = path if path.exists() else None
+        genome_in = self._prepare_genome(proposal, work)
+        genome_out = work / "genome_out.json" if genome_in is None else genome_in
 
-        gate = OnlineGate(run_dir)
+        grace = min(480, max(cfg.eval_interval * 2, cfg.ticks // 3))
+        gate = OnlineGate(run_dir, grace_ticks=grace)
         self.sim.run_trial(
             config_path,
             run_dir,
@@ -212,8 +240,8 @@ class Sweep:
             ticks=cfg.ticks,
             eval_interval=cfg.eval_interval,
             macro_interval=cfg.macro_interval,
-            genome_bank=parent_bank,
-            export_genome_bank=work / "genomes.flgb",
+            genome=genome_in,
+            export_genome=None if genome_in is not None else genome_out,
             should_stop=lambda: self._stop.is_set() or gate(),
         )
         if self._stop.is_set():
@@ -253,12 +281,12 @@ class Sweep:
         with self._lock:
             self._archive_trial(
                 proposal, maps[-1], scored, trajectory, macro_paths[-1],
-                checkpoints[max(checkpoints)], work / "genomes.flgb", gpu, start,
+                checkpoints[max(checkpoints)], genome_out, gpu, start,
             )  # fmt: skip
 
     def _archive_trial(
         self, proposal: Proposal, last, scored: list[ScoredROI], trajectory: np.ndarray,
-        macro: Path, checkpoint: Path, genomes: Path, gpu: int, start: float,
+        macro: Path, checkpoint: Path, genome_path: Path, gpu: int, start: float,
     ) -> None:  # fmt: skip
         archive = self.archive
         best = max(
@@ -283,6 +311,7 @@ class Sweep:
                 "organism_score": round(best.organism_score, 4),
                 "target_cal": round(best.target_cal, 4),
             }
+        has_genome = genome_path.exists()
         entry = ArchiveEntry(
             exp_id=proposal.exp_id,
             generation=proposal.generation,
@@ -311,6 +340,8 @@ class Sweep:
             thumb_url=media_url(f"{media}/macro_final.png"),
             best_crop_url=media_url(f"{media}/best_crop.png") if best else None,
             motion_strip_url=media_url(f"{media}/motion_strip.png") if best else None,
+            genome_hash=str(meta.get("genome_hash", "")),
+            genome_url=media_url(f"{media}/genome.json") if has_genome else None,
             config=proposal.config,
         )
         admission = archive.submit(entry, trajectory[-1])
@@ -322,8 +353,8 @@ class Sweep:
             if best:
                 best.best_crop.save(out / "best_crop.png")
                 compose_motion_strip(best.crops, best.ticks).save(out / "motion_strip.png")
-            if genomes.exists():
-                shutil.copyfile(genomes, out / "genomes.flgb")
+            if has_genome:
+                shutil.copyfile(genome_path, out / "genome.json")
             self._update_elites(entry, checkpoint)
         archive.save()
         log.info(
@@ -343,7 +374,7 @@ class Sweep:
         )
 
     def _update_elites(self, entry: ArchiveEntry, checkpoint: Path) -> None:
-        """Keeps full checkpoints for the best active entries and publishes the best genomes."""
+        """Keeps full checkpoints for the best active entries and publishes the leader's DNA."""
         cfg, active = self.config, self.archive.active()
         winners = sorted(active, key=lambda e: e.merit, reverse=True)[: cfg.max_checkpoints]
         keep = {e.exp_id for e in winners}
@@ -361,8 +392,8 @@ class Sweep:
                 known.checkpoint_id = None
 
         leader = max(active, key=entry_rank_key)
-        source = cfg.archive_dir / "runs" / leader.exp_id / "genomes.flgb"
+        source = cfg.archive_dir / "runs" / leader.exp_id / "genome.json"
         if source.exists():
-            partial = cfg.archive_dir / f".{GENOME_BANK}.tmp"
+            partial = cfg.archive_dir / f".{BEST_GENOME}.tmp"
             shutil.copyfile(source, partial)
-            partial.replace(cfg.archive_dir / GENOME_BANK)
+            partial.replace(cfg.archive_dir / BEST_GENOME)

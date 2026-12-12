@@ -29,7 +29,7 @@ log = logging.getLogger(__name__)
 FORMAT_VERSION = 1
 SCORING_VERSION = 3
 TARGET_NAME = "synthetic_voronoi_butterfly"
-GENOME_BANK = "genome_bank.flgb"
+BEST_GENOME = "best_genome.json"
 
 OE_MERIT_SCALE = 1.8
 ORGANISM_MERIT_WEIGHT = 0.60
@@ -449,7 +449,7 @@ class Archive:
                 "total_evaluated": self.total_evaluated,
                 "total_early_stopped": self.total_early_stopped,
                 "total_admitted": self.total_admitted,
-                "genome_bank_path": GENOME_BANK,
+                "best_genome_path": BEST_GENOME,
                 "entries": [asdict(e) for e in self.entries],
             }
             # allow_nan=False: browsers reject NaN, so fail here instead of in the dashboard.

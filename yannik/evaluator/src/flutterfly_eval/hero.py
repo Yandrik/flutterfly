@@ -10,9 +10,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from .archive import GENOME_BANK, _replace, entry_rank_key, now_ms
+from .archive import _replace, entry_rank_key, now_ms
 from .flm import load_flm
-from .search_space import CLONAL_FOUNDERS
 from .sim import SimError, SimServer, read_container_meta
 
 log = logging.getLogger(__name__)
@@ -125,25 +124,10 @@ def replay_config(entry: dict) -> dict:
     return entry["config"] | {"seed": entry["seed"]}
 
 
-def genome_bank_candidates(archive_dir: Path, entry: dict) -> list[Path | None]:
-    """What may have seeded the run, most likely first; `None` means no genome bank.
-
-    The archive does not record whether a child started from its parent's genomes. Uniform worlds
-    tell by their number of founders, clonal ones do not.
-    """
-    if not entry.get("parent_exp_id"):
-        return [None]
-    bank = archive_dir / "runs" / entry["parent_exp_id"] / "genomes.flgb"
-    if not bank.exists():
-        return [None]
-    config = entry["config"]
-    if config["init_mode"] == "clonal":
-        return [bank, None]
-    if config["initial_pop"] == CLONAL_FOUNDERS:
-        return [bank]
-    if config["initial_pop"] == round(0.72 * config["target_pop"]):
-        return [None]
-    return [bank, None]
+def entry_genome_path(archive_dir: Path, entry: dict) -> Path | None:
+    """Exact `genome.json` archived for `entry`, or `None` for pure seed-initialized runs."""
+    path = archive_dir / "runs" / entry["exp_id"] / "genome.json"
+    return path if path.exists() else None
 
 
 def _regenerate_checkpoint(
@@ -153,21 +137,20 @@ def _regenerate_checkpoint(
     tick = entry["tick"]
     config_path = scratch / "config.json"
     config_path.write_text(json.dumps(replay_config(entry)))
-    for i, bank in enumerate(genome_bank_candidates(archive_dir, entry)):
-        run_dir = scratch / f"run{i}"
-        sim.run_trial(
-            config_path,
-            run_dir,
-            gpu=gpu,
-            ticks=tick,
-            eval_interval=tick,
-            macro_interval=0,
-            keep_checkpoints=1,
-            genome_bank=bank,
-        )
-        checkpoint = run_dir / f"ckpt_t{tick:06}.flf"
-        if not checkpoint.exists():
-            continue  # The run ended early, so it is not the archived one.
+    genome = entry_genome_path(archive_dir, entry)
+    run_dir = scratch / "run0"
+    sim.run_trial(
+        config_path,
+        run_dir,
+        gpu=gpu,
+        ticks=tick,
+        eval_interval=tick,
+        macro_interval=0,
+        keep_checkpoints=1,
+        genome=genome,
+    )
+    checkpoint = run_dir / f"ckpt_t{tick:06}.flf"
+    if checkpoint.exists():
         metrics = load_flm(run_dir / f"eval_t{tick:06}.flm").metrics
         if all(
             math.isclose(getattr(metrics, key), entry[key], rel_tol=1e-6)
@@ -237,7 +220,6 @@ def run_breed_hero(
     target_pop: int = 1_000_000,
     copies: int = 4,
     warmup_ticks: int = 120,
-    use_genome_bank: bool = False,
     render_video: bool = True,
     frames: int = 360,
     fps: int = 60,
@@ -258,14 +240,12 @@ def run_breed_hero(
         raise ValueError(f"target_pop must be in 1..{MAX_TARGET_POP}, got {target_pop}")
     if grid_size < 64 or grid_size % 8:
         raise ValueError(f"grid_size must be a multiple of 8 and at least 64, got {grid_size}")
-    bank = archive_dir / GENOME_BANK if use_genome_bank else None
-    if bank and not bank.exists():
-        raise FileNotFoundError(f"{bank} does not exist")
 
     entry = pick_winner(archive_dir, exp_id)
     cx, cy, radius = specimen_region(entry)
     out_dir.mkdir(parents=True, exist_ok=True)
     source, regenerated = ensure_checkpoint(archive_dir, checkpoints_dir, entry, out_dir, sim, gpu)
+    genome = entry_genome_path(archive_dir, entry)
 
     specimen, hero = out_dir / "specimen.flsp", out_dir / "hero.flf"
     preview, storyboard = out_dir / "hero_preview_6x.png", out_dir / "storyboard.json"
@@ -282,7 +262,7 @@ def run_breed_hero(
         target_pop=target_pop,
         copies=copies,
         warmup_ticks=warmup_ticks,
-        genome_bank=bank,
+        genome=genome,
     )
 
     # `breed-hero` puts the first copy in the middle of the world.
@@ -304,7 +284,7 @@ def run_breed_hero(
         "target_pop": target_pop,
         "copies": copies,
         "warmup_ticks": warmup_ticks,
-        "genome_bank": use_genome_bank,
+        "genome": genome.name if genome else None,
         "gpu": gpu,
         # The files below are in this directory.
         "directory": str(out_dir.resolve()),

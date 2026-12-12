@@ -16,8 +16,9 @@ from conftest import blob, draw_butterfly, world
 
 from flutterfly_eval import cli
 from flutterfly_eval import search_space as P
-from flutterfly_eval.archive import ArchiveEntry
+from flutterfly_eval.archive import BEST_GENOME, ArchiveEntry
 from flutterfly_eval.embedder import MockEmbedder
+from flutterfly_eval.genome import WorldGenome
 from flutterfly_eval.sim import SimError, SimServer, read_container_meta
 from flutterfly_eval.sweep import OnlineGate, Sweep, SweepConfig
 
@@ -41,25 +42,22 @@ def test_proposals_are_valid_and_reproducible():
         assert 1024 <= c["max_cells"] <= 320_000 and c["initial_pop"] <= c["max_cells"]
         assert c["target_pop"] <= c["max_cells"]
         assert P.MIN_TARGET_POP <= c["target_pop"] <= P.MAX_TARGET_POP
-        assert 0 <= c["num_oases"] <= 6 and len(c["decay_morphogens"]) == 8
+        assert c["cell_diameter_texels"] == P.CELL_DIAMETER
+        assert c["rnn_hidden"] == 16
+        assert 1 <= c["coarse_diff_passes"] <= 8 and len(c["decay_morphogens"]) == 8
         assert c["initial_pop"] >= 0.04 * c["target_pop"]
-        if c["num_oases"] == 0:
-            assert c["ambient_energy"] >= P.MIN_AMBIENT_WITHOUT_OASES
+        assert c["turnover_rate"] > 0.0 and c["chirality_scale"] == 0.0
     assert {c["init_mode"] for c in configs} == {"clonal", "uniform"}
-    assert {c["num_oases"] for c in configs} == {0, 1, 2, 4}
-    straight = np.mean([c["chirality_scale"] == 0 for c in configs])
-    assert 0.5 < straight < 0.7
-    assert (
-        min(c["chirality_scale"] for c in configs) < 0 < max(c["chirality_scale"] for c in configs)
-    )
+    assert {c["sensor_frame"] for c in configs} == {"bilateral", "polar", "cartesian"}
+    assert {c["coarse_diff_passes"] for c in configs} == {1, 2, 3}
 
 
-def test_mutation_changes_two_to_five_levers():
+def test_mutation_changes_one_to_three_levers():
     rng = random.Random(1)
     parent = P.propose_config(1, []).config
     for _ in range(50):
         child = P.mutate(parent, rng)
-        assert 1 <= sum(child[k] != parent[k] for k in parent) <= 5
+        assert 1 <= sum(child[k] != parent[k] for k in parent) <= 3
         assert child.keys() == parent.keys()
 
 
@@ -67,11 +65,11 @@ def test_later_generations_descend_from_active_entries():
     config = P.propose_config(1, []).config
     active = [ArchiveEntry(f"exp-{i:05}", generation=2, config=config) for i in range(6)]
     proposals = [P.propose_config(i, active, explore_trials=10) for i in range(1, 100)]
-    assert all(p.parent_exp_id is None for p in proposals[:10])
+    assert all(p.parent_exp_id is None and p.genome_op == "random" for p in proposals[:10])
     children = [p for p in proposals if p.parent_exp_id]
     assert 0.6 < len(children) / 89 < 0.95
     assert all(c.generation == 3 for c in children)
-    assert any(c.inherit_genomes for c in children)
+    assert all(c.genome_op in ("mutate", "crossover") for c in children)
 
 
 class FakeSim:
@@ -83,7 +81,7 @@ class FakeSim:
         self.max_parallel = 0
         self.max_parallel_per_gpu: Counter[int] = Counter()
         self.lock = threading.Lock()
-        self.banks = []
+        self.genomes = []
         self.configs = []
 
     def render_synthetic(self, out_dir, gpu=0, count=16):
@@ -96,29 +94,37 @@ class FakeSim:
             draw_butterfly(crop.size).save(crop.out)
 
     def run_trial(self, config_path, out_dir, *, gpu, ticks, eval_interval, macro_interval,
-                  genome_bank, export_genome_bank, should_stop):  # fmt: skip
+                  genome, export_genome, should_stop):  # fmt: skip
         config = json.loads(config_path.read_text())
         with self.lock:
             self.running[gpu] += 1
             assert self.running[gpu] <= self.max_per_gpu
             self.max_parallel_per_gpu[gpu] = max(self.max_parallel_per_gpu[gpu], self.running[gpu])
             self.max_parallel = max(self.max_parallel, sum(self.running.values()))
-            self.banks.append(genome_bank)
+            self.genomes.append(genome)
             self.configs.append(config)
         time.sleep(0.05)
         rng = np.random.default_rng(config["seed"])
         frozen = rng.random() < 0.2
+        h, k = P.network_shape(config)
+        if export_genome is not None:
+            g = WorldGenome.random(rng, h, k)
+            g.save(export_genome)
+            ghash = g.digest()
+        else:
+            ghash = WorldGenome.load(genome).digest() if genome else ""
         for i, tick in enumerate(range(eval_interval, ticks + 1, eval_interval)):
             x = 100 if frozen else 100 + 20 * i
             em = world(blob(x, 200), tick, grid=config["grid_size"])
             (out_dir / f"eval_t{tick:06}.flm").write_bytes(em.to_bytes())
-            meta = json.dumps({"adapter_name": "Fake", "compute_shader_hash": "abc"}).encode()
+            meta = json.dumps(
+                {"adapter_name": "Fake", "compute_shader_hash": "abc", "genome_hash": ghash}
+            ).encode()
             (out_dir / f"ckpt_t{tick:06}.flf").write_bytes(
                 b"FLF1" + struct.pack("<I", len(meta)) + meta
             )
             color = tuple(int(v) for v in rng.integers(0, 256, 3))
             draw_butterfly(hue=color).save(out_dir / f"macro_t{tick:06}.png")
-        export_genome_bank.write_bytes(b"bank")
         with self.lock:
             self.running[gpu] -= 1
         return True
@@ -161,11 +167,12 @@ def test_parallel_sweep_and_resume(tmp_path):
     assert data["total_evaluated"] == 20
     assert data["total_early_stopped"] > 0
     assert sim.max_parallel == 2
-    assert any(sim.banks), "children should start from their parent's genomes"
+    assert any(sim.genomes), "children should evolve from their parent's genome.json"
     first = data["entries"][0]
     assert first["adapter_name"] == "Fake" and first["shader_hash"] == "abc"
-    assert first["best_roi"]["speed"] == pytest.approx(0.1, abs=0.01)
-    assert (config.archive_dir / "genome_bank.flgb").read_bytes() == b"bank"
+    assert first["genome_hash"] and first["genome_url"]
+    assert first["best_roi"]["speed"] == pytest.approx(0.125, abs=0.02)
+    assert WorldGenome.load(config.archive_dir / BEST_GENOME).shape == (16, 16)
 
     Sweep(sweep_config(tmp_path, trials=5), sim, MockEmbedder()).run()
     data = check_files(config)
@@ -283,28 +290,28 @@ def test_search_space_sizing_and_overrides():
     for c in configs:
         assert c["grid_size"] == 1024
         assert c["target_pop"] == 1_000_000
-        assert c["max_cells"] == 1_280_000
+        assert c["max_cells"] == 1_150_976
         assert c["initial_pop"] == 48_000
         assert c["init_mode"] == "clonal"
-        assert c["sensor_frame"] == "polarity"
+        assert c["sensor_frame"] == "bilateral"
         assert c["cell_diameter_texels"] == 0.72
         assert c["num_oases"] == 8
         assert c["crowd_max"] == 3.5
 
-    # Mutations must preserve pinned values and still move 2..5 free levers.
+    # Mutations must preserve pinned values and still move 1..3 free levers.
     rng = random.Random(7)
-    parent = P.propose_config(1, []).config  # old 512^2 / <=250k parent
+    parent = P.propose_config(1, []).config  # old 512^2 parent
     for _ in range(30):
         child = P.mutate(parent, rng, space=space)
         assert child["target_pop"] == 1_000_000
         assert child["init_mode"] == "clonal"
-        assert child["sensor_frame"] == "polarity"
+        assert child["sensor_frame"] == "bilateral"
         assert child["num_oases"] == 8
         assert child["crowd_max"] == 3.5
         free = [
             p.name for p in P.PARAMS if p.name not in space.overrides and p.name != "target_pop"
         ]
-        assert 1 <= sum(child[k] != parent[k] for k in free) <= 5
+        assert 1 <= sum(child[k] != parent[k] for k in free) <= 3
 
 
 def test_search_space_custom_range_and_explicit_caps():
@@ -323,7 +330,7 @@ def test_search_space_custom_range_and_explicit_caps():
     # Small target_pop clamps default clonal founders cleanly below max_cells.
     tiny = P.SearchSpace(grid_size=128, min_target_pop=4_000, max_target_pop=4_000)
     c_tiny = P.propose_config(1, [], space=tiny).config
-    assert c_tiny["max_cells"] == 5_120 and c_tiny["initial_pop"] <= c_tiny["target_pop"]
+    assert c_tiny["max_cells"] == 8_192 and c_tiny["initial_pop"] <= c_tiny["target_pop"]
 
     # Explicit ambient_energy override is respected even when num_oases == 0.
     zero_oasis = P.SearchSpace(overrides={"num_oases": 0, "ambient_energy": 0.004})
@@ -368,12 +375,12 @@ def test_genomes_are_only_inherited_between_equal_networks():
             for i in range(1, 41)
         ]
         assert all(p.parent_exp_id for p in proposals)
-        return sum(p.inherit_genomes for p in proposals)
+        return sum(p.genome_op != "random" for p in proposals)
 
-    # The parents predate configurable sizes, i.e. they have 8 fully connected neurons.
-    assert inheriting() == inheriting(rnn_hidden=8) == inheriting(rnn_fan_in=8) > 20
+    # Default developmental parents have 16 fully connected neurons.
+    assert inheriting() == inheriting(rnn_hidden=16) == inheriting(rnn_fan_in=16) == 40
     assert inheriting(rnn_hidden=32) == 0
-    assert inheriting(rnn_fan_in=4) == 0
+    assert inheriting(rnn_fan_in=8) == 0
 
 
 def test_dense_flag_sets_the_fan_in():
@@ -381,7 +388,7 @@ def test_dense_flag_sets_the_fan_in():
         space = cli._build_search_space(cli.build_parser().parse_args(["sweep", *flags]))
         return P.network_shape(P.propose_config(1, [], space=space).config)
 
-    assert network() == network("--dense") == (8, 8)
+    assert network() == network("--dense") == (16, 16)
     assert network("--set", "rnn_hidden=64") == (64, 32)
     assert network("--set", "rnn_hidden=64", "--dense") == (64, 64)
     with pytest.raises(ValueError, match="--dense"):
@@ -424,7 +431,7 @@ def test_workers_per_gpu_runs_parallel_on_one_gpu(tmp_path):
     assert sim.max_parallel_per_gpu[0] == 3
     assert len(sim.configs) == 12
     assert all(c["grid_size"] == 1024 and c["target_pop"] == 500_000 for c in sim.configs)
-    assert all(c["max_cells"] == 640_000 and c["cell_diameter_texels"] == 0.8 for c in sim.configs)
+    assert all(c["max_cells"] == 575_488 and c["cell_diameter_texels"] == 0.8 for c in sim.configs)
     assert all(e["grid_size"] == 1024 for e in data["entries"])
 
 

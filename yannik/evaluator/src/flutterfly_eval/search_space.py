@@ -1,4 +1,4 @@
-"""Search space over `SimConfig` (crates/sim-core/src/config.rs) and the proposal policy."""
+"""Developmental search space over `SimConfig` (crates/sim-core/src/config.rs) and proposal policy."""
 
 from __future__ import annotations
 
@@ -13,23 +13,26 @@ import numpy as np
 from scipy.stats import qmc
 
 from .archive import ArchiveEntry
+from .genome import DEFAULT_FAN_IN, DEFAULT_RNN_HIDDEN, MAX_RNN_HIDDEN, share_recent_ancestor
 
 # Fields that are not listed here keep the defaults of `SimConfig::search_default()`, which serde
 # fills in. The values below are the defaults of the searched fields that have a derived setter.
 _DEFAULT_MORPHOGEN_DECAY = (0.06, 0.030, 0.014, 0.018, 0.008, 0.0038, 0.005, 0.002)
 GRID_SIZE = 512
-MAX_CELLS = 140_000
+#: Cell diameter pinned to match Hero 1M (1024²) so morphogen ranges stay scale-invariant.
+CELL_DIAMETER = 0.68
+MAX_CELLS = 240_000
 #: Hard fixed-slot capacity of `SimConfig::validate` (crates/sim-core/src/config.rs).
 SIM_MAX_CELLS = 4_194_304
-MIN_TARGET_POP = 30_000
-MAX_TARGET_POP = 90_000
-CLONAL_FOUNDERS = 12_000
+MIN_TARGET_POP = 120_000
+MAX_TARGET_POP = 200_000
+CLONAL_FOUNDERS = 24_000
 #: Thermostat scales ambient_energy_eff up to 10x, so even modest ambient floors sustain life.
 MIN_AMBIENT_WITHOUT_OASES = 0.004
 
 # Complete schema of overrideable `SimConfig` fields (crates/sim-core/src/config.rs).
-_INIT_MODES = ("uniform", "clonal", "genome_bank")
-_SENSOR_FRAMES = ("polarity", "cartesian")
+_INIT_MODES = ("uniform", "clonal")
+_SENSOR_FRAMES = ("bilateral", "polar", "cartesian")
 _STRUCTURAL_FIELDS = frozenset({"grid_size", "target_pop", "max_cells", "initial_pop"})
 _MANAGED_FIELDS = frozenset({"preset_name", "seed"})
 _INT_FIELDS = frozenset(
@@ -41,12 +44,9 @@ _INT_FIELDS = frozenset(
         "num_oases",
         "rnn_hidden",
         "rnn_fan_in",
+        "coarse_diff_passes",
     }
 )
-#: Fan-in of `rnn_fan_in = 0` (`DEFAULT_FAN_IN` in crates/sim-core/src/rnn.rs).
-DEFAULT_FAN_IN = 32
-#: Largest `rnn_hidden` (`MAX_RNN_HIDDEN` in crates/sim-core/src/rnn.rs).
-MAX_RNN_HIDDEN = 64
 _FLOAT_FIELDS = frozenset(
     {
         "cell_diameter_texels",
@@ -84,19 +84,30 @@ _FLOAT_FIELDS = frozenset(
         "drag",
         "max_speed",
         "motor_strength",
+        "swirl_strength",
         "chirality_scale",
         "polarity_relax",
+        "polarity_vel_align",
+        "polarity_turn_rate",
         "lenia_dog_weight",
         "lenia_strength",
         "lenia_sigma",
         "crowd_max",
         "crowd_repulsion",
         "emit_strength",
-        "mutations_per_genome",
-        "mutation_step_i8",
-        "trait_mutation_sigma",
+        "turnover_rate",
+        "homeo_beta",
+        "homeo_kp",
+        "homeo_ki",
+        "crowd_birth_inhibit",
+        "energy_birth_weight",
         "epigenetic_asym_sigma",
         "init_weight_std",
+        "init_rec_gain",
+        "init_out_gain",
+        "init_sparsity",
+        "init_leak_min",
+        "init_leak_max",
         "lineage_drift_prob",
     }
 )
@@ -151,25 +162,6 @@ def _morphogen_decay() -> Param:
     )
 
 
-def _chirality(limit: float = 0.6, zero_share: float = 0.6) -> Param:
-    """Exactly 0 (mirror-symmetric physics) for most of the range, signed at both ends."""
-    side = (1.0 - zero_share) / 2.0
-
-    def decode(u: float) -> float:
-        if u < side:
-            return _sig(-limit * (side - u) / side)
-        if u > 1.0 - side:
-            return _sig(limit * (u - 1.0 + side) / side)
-        return 0.0
-
-    def encode(v: float) -> float:
-        if v == 0.0:
-            return 0.5
-        return side - side * -v / limit if v < 0.0 else 1.0 - side + side * v / limit
-
-    return Param("chirality_scale", decode, encode)
-
-
 def _target_pop_param(lo: int = MIN_TARGET_POP, hi: int = MAX_TARGET_POP) -> Param:
     if lo == hi:
         return Param("target_pop", lambda _u, v=lo: v, lambda _v: 0.5, discrete=True)
@@ -184,32 +176,24 @@ def _target_pop_param(lo: int = MIN_TARGET_POP, hi: int = MAX_TARGET_POP) -> Par
 
 
 PARAMS: tuple[Param, ...] = (
-    _choice("init_mode", "clonal", "clonal", "uniform"),
-    _choice("sensor_frame", "polarity", "polarity", "cartesian"),
-    _choice("num_oases", 0, 0, 0, 0, 1, 2, 4),
-    _log("oasis_power", 0.03, 0.18),
-    _log("oasis_radius", 18.0, 80.0),
-    _log("ambient_energy", 0.003, 0.015),
-    _log("uptake_max", 0.030, 0.095),
-    _linear("diff_fine", 0.65, 0.98),
-    _linear("diff_med", 0.60, 1.00),
+    _choice("sensor_frame", "bilateral", "bilateral", "bilateral", "polar", "cartesian"),
+    _choice("init_mode", "uniform", "uniform", "clonal"),
+    _log("turnover_rate", 0.006, 0.028),
+    _linear("crowd_birth_inhibit", 0.40, 2.20),
+    _linear("energy_birth_weight", 0.0, 0.35),
+    _linear("diff_fine", 0.70, 0.98),
+    _linear("diff_med", 0.65, 1.00),
     _linear("diff_coarse", 0.65, 1.00),
+    _choice("coarse_diff_passes", 1, 2, 2, 3),
     _morphogen_decay(),
-    _linear("lenia_strength", 0.45, 1.40),
-    _linear("lenia_dog_weight", 0.0, 0.65),
-    _log("lenia_sigma", 0.30, 0.80),
-    _linear("crowd_max", 0.95, 1.35),
+    _linear("crowd_max", 0.85, 1.35),
     _linear("crowd_repulsion", 1.10, 2.20),
-    _log("motor_strength", 0.08, 0.40),
-    _linear("polarity_relax", 0.0, 0.10),
-    _chirality(),
+    _log("motor_strength", 0.12, 0.42),
+    _linear("swirl_strength", 0.10, 0.85),
+    _linear("polarity_relax", 0.0, 0.12),
+    _linear("polarity_vel_align", 0.0, 0.25),
     _linear("drag", 0.55, 0.90),
-    _log("cost_basal", 0.007, 0.020),
-    _log("emit_strength", 0.15, 0.60),
-    _log("quorum_km", 0.25, 1.10),
-    _log("affinity_gain", 1.80, 4.50),
-    _linear("affinity_bias", 0.15, 0.58),
-    _log("mutations_per_genome", 0.15, 1.20),
+    _log("emit_strength", 0.20, 0.65),
     _target_pop_param(),
 )
 
@@ -222,6 +206,8 @@ def validate_sim_override(key: str, value: object) -> object:
     if key not in SIM_CONFIG_FIELDS:
         raise ValueError(f"unknown SimConfig field {key!r}")
     if key in _ENUM_FIELDS:
+        if key == "sensor_frame" and value == "polarity":
+            value = "bilateral"
         allowed = _ENUM_FIELDS[key]
         if not isinstance(value, str) or value not in allowed:
             raise ValueError(f"{key} must be one of {', '.join(allowed)}, got {value!r}")
@@ -237,6 +223,8 @@ def validate_sim_override(key: str, value: object) -> object:
             raise ValueError(f"{key} must be in 1..{SIM_MAX_CELLS}, got {value}")
         if key == "num_oases" and not 0 <= value <= 8:
             raise ValueError(f"num_oases must be in 0..8, got {value}")
+        if key == "coarse_diff_passes" and not 1 <= value <= 8:
+            raise ValueError(f"coarse_diff_passes must be in 1..8, got {value}")
         if key == "rnn_hidden" and (not 8 <= value <= MAX_RNN_HIDDEN or value % 8):
             raise ValueError(
                 f"rnn_hidden must be a multiple of 8 in 8..{MAX_RNN_HIDDEN}, got {value}"
@@ -271,7 +259,7 @@ def validate_sim_override(key: str, value: object) -> object:
 
 def network_shape(config: Mapping[str, object]) -> tuple[int, int]:
     """Resolved `(rnn_hidden, rnn_fan_in)`; genomes only fit worlds with the same shape."""
-    hidden = int(config.get("rnn_hidden", 8))
+    hidden = int(config.get("rnn_hidden", DEFAULT_RNN_HIDDEN))
     return hidden, int(config.get("rnn_fan_in", 0)) or min(hidden, DEFAULT_FAN_IN)
 
 
@@ -297,9 +285,9 @@ class SearchSpace:
     grid_size: int = GRID_SIZE
     min_target_pop: int = MIN_TARGET_POP
     max_target_pop: int = MAX_TARGET_POP
-    #: Fixed-slot capacity `N_max`; `None` auto-scales as ~1.28 * `target_pop` (up to 4,194,304).
+    #: Fixed-slot capacity `N_max`; `None` auto-scales as ~1.15 * `target_pop` (up to 4,194,304).
     max_cells: int | None = None
-    #: Explicit `initial_pop` for all modes; `None` uses `clonal_founders` or `0.72 * target_pop`.
+    #: Explicit `initial_pop` for all modes; `None` uses `clonal_founders` or `target_pop`.
     initial_pop: int | None = None
     clonal_founders: int = CLONAL_FOUNDERS
     #: Fixed `SimConfig` overrides pinned across Sobol exploration and elite mutation.
@@ -355,8 +343,10 @@ class Proposal:
     generation: int
     parent_exp_id: str | None
     config: dict
-    #: The parent's genome bank should seed this run, if it exists.
-    inherit_genomes: bool = False
+    #: `"random"` (Gen-0 from seed), `"mutate"` (parent genome + Gaussian step), or `"crossover"`.
+    genome_op: str = "random"
+    #: Secondary parent for same-ancestry whole-neuron crossover.
+    parent_b_exp_id: str | None = None
 
 
 def finalize_config(
@@ -364,15 +354,37 @@ def finalize_config(
     *,
     name: str,
     seed: int,
-    genome_seeded: bool = False,
     space: SearchSpace = DEFAULT_SPACE,
 ) -> dict:
-    """Fills the fields that follow from the searched ones."""
-    cfg = copy.deepcopy(config)
+    """Fills scale-invariant developmental defaults and structural sizes."""
+    frame = config.get("sensor_frame", "bilateral")
+    if frame == "polarity":
+        frame = "bilateral"
+    defaults: dict[str, object] = {
+        "cell_diameter_texels": CELL_DIAMETER,
+        "rnn_hidden": DEFAULT_RNN_HIDDEN,
+        "rnn_fan_in": 0,
+        "num_oases": 0,
+        "ambient_energy": 0.008,
+        "lenia_strength": 0.0,
+        "chirality_scale": 0.0,
+        "polarity_turn_rate": 0.0 if frame == "bilateral" else 0.20,
+        "homeo_beta": 2.5,
+        "homeo_kp": 0.40,
+        "homeo_ki": 0.05,
+        "init_weight_std": 0.34,
+        "init_rec_gain": 1.25,
+        "init_out_gain": 1.15,
+        "init_sparsity": 0.20,
+        "init_leak_min": -1.2,
+        "init_leak_max": 1.2,
+    }
+    cfg = defaults | copy.deepcopy(config)
+    cfg["sensor_frame"] = frame
     if space.overrides:
         cfg.update(copy.deepcopy(dict(space.overrides)))
-    if cfg["num_oases"] == 0 and "ambient_energy" not in space.overrides:
-        cfg["ambient_energy"] = max(cfg["ambient_energy"], MIN_AMBIENT_WITHOUT_OASES)
+    if cfg.get("num_oases", 0) == 0 and "ambient_energy" not in space.overrides:
+        cfg["ambient_energy"] = max(float(cfg["ambient_energy"]), MIN_AMBIENT_WITHOUT_OASES)
     if space.min_target_pop == space.max_target_pop:
         cfg["target_pop"] = space.min_target_pop
     else:
@@ -380,18 +392,16 @@ def finalize_config(
             space.min_target_pop, min(space.max_target_pop, int(cfg["target_pop"]))
         )
     target = int(cfg["target_pop"])
-    founders = cfg["init_mode"] == "clonal" or genome_seeded
-    uniform_pop = max(1, round(0.72 * target))
     if space.initial_pop is not None:
         initial_pop = space.initial_pop
-    elif founders:
-        initial_pop = min(space.clonal_founders, uniform_pop)
+    elif cfg.get("init_mode") == "clonal":
+        initial_pop = min(space.clonal_founders, target)
     else:
-        initial_pop = uniform_pop
+        initial_pop = target
     if space.max_cells is not None:
         max_cells = space.max_cells
     else:
-        needed = max(math.ceil(target * 1.28), initial_pop)
+        needed = max(math.ceil(target * 1.15), initial_pop + 4096)
         max_cells = min(SIM_MAX_CELLS, max(1024, math.ceil(needed / 1024) * 1024))
     initial_pop = min(initial_pop, max_cells)
     cfg |= {
@@ -420,10 +430,12 @@ def sobol_point(index: int, seed: int) -> np.ndarray:
 
 
 def mutate(
-    config: dict, rng: random.Random, strength: float = 0.15, space: SearchSpace = DEFAULT_SPACE
+    config: dict, rng: random.Random, strength: float = 0.14, space: SearchSpace = DEFAULT_SPACE
 ) -> dict:
-    """Changes 2 to 5 free levers: Gaussian steps in (log-)scaled space, resampling for choices."""
+    """Changes 1 to 3 physical levers so DNA mutations stay comparable across generations."""
     child = copy.deepcopy(config)
+    if child.get("sensor_frame") == "polarity":
+        child["sensor_frame"] = "bilateral"
     if space.overrides:
         child.update(copy.deepcopy(dict(space.overrides)))
     if space.min_target_pop == space.max_target_pop:
@@ -435,10 +447,13 @@ def mutate(
     mutable = [
         p
         for p in space.params
-        if p.name not in space.overrides
+        if p.name in child
+        and p.name not in space.overrides
         and not (p.name == "target_pop" and space.min_target_pop == space.max_target_pop)
     ]
-    count = min(len(mutable), rng.randint(2, 5))
+    if not mutable:
+        return child
+    count = min(len(mutable), rng.randint(1, 3))
     for param in rng.sample(mutable, count):
         old = child[param.name]
         for _ in range(16):
@@ -450,9 +465,6 @@ def mutate(
                 except ValueError:
                     base_u = rng.random()
                 u = min(max(base_u + rng.gauss(0.0, strength), 0.0), 1.0)
-                # The zero plateau of chirality is wider than a step, so also jump out of it.
-                if param.name == "chirality_scale" and rng.random() < 0.4:
-                    u = rng.random()
             new = param.decode(u)
             if new != old:
                 child[param.name] = new
@@ -483,7 +495,7 @@ def propose_config(
     min_parents: int = 4,
     space: SearchSpace = DEFAULT_SPACE,
 ) -> Proposal:
-    """Trial number `index`: Sobol exploration first, then mostly mutations of archive elites."""
+    """Trial number `index`: Sobol Gen-0 exploration first, then DNA + physics co-evolution."""
     rng = random.Random(f"{base_seed}:{index}")
     exp_id = f"exp-{index:05d}"
     seed = rng.randrange(2**31)
@@ -493,13 +505,39 @@ def propose_config(
     if explore:
         raw = decode(sobol_point(index, base_seed), space=space)
         name = f"g0_{raw['init_mode']}_{raw['sensor_frame']}"
-        return Proposal(exp_id, 0, None, finalize_config(raw, name=name, seed=seed, space=space))
+        return Proposal(
+            exp_id, 0, None, finalize_config(raw, name=name, seed=seed, space=space), "random"
+        )
 
     parent = select_parent(active, rng)
-    raw = mutate(parent.config, rng, space=space)
+    # 55% pure DNA refinement (same physics), 45% co-evolve DNA + 1..3 physics levers.
+    if rng.random() < 0.45:
+        raw = mutate(parent.config, rng, space=space)
+    else:
+        raw = copy.deepcopy(parent.config)
+        if space.overrides:
+            raw.update(copy.deepcopy(dict(space.overrides)))
     generation = parent.generation + 1
-    # Evaluate the draw first: it must not depend on the parent, or resumed sweeps would diverge.
-    inherit = rng.random() < 0.7 and network_shape(raw) == network_shape(parent.config)
-    name = f"g{generation}_{raw['init_mode']}_{raw['sensor_frame']}"
-    config = finalize_config(raw, name=name, seed=seed, genome_seeded=inherit, space=space)
-    return Proposal(exp_id, generation, parent.exp_id, config, inherit)
+    parent_shape = network_shape(parent.config)
+    same_shape = network_shape(raw) == parent_shape
+
+    # Same-ancestry whole-neuron crossover (20% when a compatible kin exists in the archive).
+    parent_b_id: str | None = None
+    genome_op = "mutate" if same_shape else "random"
+    if same_shape and rng.random() < 0.20:
+        parents_map = {e.exp_id: e.parent_exp_id for e in active}
+        kin = [
+            e
+            for e in active
+            if e.exp_id != parent.exp_id
+            and network_shape(e.config) == parent_shape
+            and share_recent_ancestor(parent.exp_id, e.exp_id, parents_map)
+        ]
+        if kin:
+            mate = rng.choice(kin)
+            parent_b_id = mate.exp_id
+            genome_op = "crossover"
+
+    name = f"g{generation}_{raw.get('init_mode', 'uniform')}_{raw.get('sensor_frame', 'bilateral')}"
+    config = finalize_config(raw, name=name, seed=seed, space=space)
+    return Proposal(exp_id, generation, parent.exp_id, config, genome_op, parent_b_id)

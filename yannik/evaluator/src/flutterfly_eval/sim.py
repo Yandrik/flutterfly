@@ -94,7 +94,7 @@ class SimServer:
         copies: int = 4,
         seed: int | None = None,
         warmup_ticks: int = 120,
-        genome_bank: Path | None = None,
+        genome: Path | None = None,
     ) -> None:
         """Transplants a specimen into a hero world whose physics are scaled from `config`.
 
@@ -110,8 +110,8 @@ class SimServer:
             preview_png.parent.mkdir(parents=True, exist_ok=True)
         if seed is not None:
             args += ["--seed", seed]
-        if genome_bank is not None:
-            args += ["--genome-bank", genome_bank]
+        if genome is not None:
+            args += ["--genome", genome]
         output.parent.mkdir(parents=True, exist_ok=True)
         self._call(*args, timeout=600.0 + warmup_ticks)
 
@@ -176,8 +176,8 @@ class SimServer:
         eval_interval: int,
         macro_interval: int,
         keep_checkpoints: int = 4,
-        genome_bank: Path | None = None,
-        export_genome_bank: Path | None = None,
+        genome: Path | None = None,
+        export_genome: Path | None = None,
         should_stop: Callable[[], bool] = lambda: False,
         poll_seconds: float = 0.25,
         timeout: float = 1800.0,
@@ -188,10 +188,10 @@ class SimServer:
             "--ticks", ticks, "--eval-interval", eval_interval, "--macro-interval", macro_interval,
             "--keep-last-checkpoints", keep_checkpoints,
         ]  # fmt: skip
-        if genome_bank:
-            command += ["--genome-bank", genome_bank]
-        if export_genome_bank:
-            command += ["--export-genome-bank", export_genome_bank]
+        if genome:
+            command += ["--genome", genome]
+        if export_genome:
+            command += ["--export-genome", export_genome]
         out_dir.mkdir(parents=True, exist_ok=True)
         log_path = out_dir / "run.log"
         with log_path.open("wb") as log_file:
@@ -229,9 +229,9 @@ class SimServer:
 
 
 def read_container_meta(path: Path) -> dict:
-    """Uncompressed JSON header of a `.flf` or `.flgb` file (crates/sim-core/src/checkpoint.rs)."""
+    """Uncompressed JSON header of a `.flf` or `.flsp` file (crates/sim-core/src/checkpoint.rs)."""
     with path.open("rb") as file:
         magic, length = struct.unpack("<4sI", file.read(8))
-        if magic not in (b"FLF1", b"FLGB"):
+        if magic not in (b"FLF1", b"FLSP"):
             raise ValueError(f"{path}: unexpected magic {magic!r}")
         return json.loads(file.read(length))

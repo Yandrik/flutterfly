@@ -17,7 +17,7 @@ from urllib.parse import quote
 from .archive import _replace, entry_rank_key, media_url
 from .hero import (
     HERO_META,
-    genome_bank_candidates,
+    entry_genome_path,
     load_vlm_ranking,
     replay_config,
     specimen_region,
@@ -305,7 +305,7 @@ def replay_commands(archive_dir: Path, entry: dict) -> str:
     exp_id, tick = entry["exp_id"], entry["tick"]
     run = f"replay/{exp_id}"
     config = shlex.quote(f"{run}/config.json")
-    banks = genome_bank_candidates(archive_dir, entry)
+    genome = entry_genome_path(archive_dir, entry)
     args = [
         ("--preset", config),
         ("--ticks", tick),
@@ -313,18 +313,12 @@ def replay_commands(archive_dir: Path, entry: dict) -> str:
         ("--keep-last-checkpoints", 1),
         ("--out-dir", shlex.quote(run)),
     ]
-    note = ""
-    if banks[0]:
-        args.append(("--genome-bank", _shell_path(banks[0])))
-        if None in banks:
-            note = (
-                "# Most children start from their parent's genomes. If the replay does not end "
-                f"with\n# {entry['live_count']} live cells, run it without --genome-bank.\n"
-            )
+    if genome:
+        args.append(("--genome", _shell_path(genome)))
     return (
         f"mkdir -p {shlex.quote(run)}\n"
         f"cat > {config} <<'JSON'\n{json.dumps(replay_config(entry))}\nJSON\n"
-        f"{note}{_command('target/release/sim-server run', *args)}"
+        f"{_command('target/release/sim-server run', *args)}"
     )
 
 
