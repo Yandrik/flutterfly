@@ -50,6 +50,7 @@ export class Inspector {
     const heading = (Math.atan2(cell.polarity[1], cell.polarity[0]) * 180) / Math.PI;
     this.body.replaceChildren(
       facts([
+        ["Genome", cell.genome === undefined ? "–" : String(cell.genome + 1)],
         ["Lineage", String(cell.lineage_id)],
         ["Energy", fmtFixed(cell.energy, 3)],
         ["Age", fmtInt(cell.age)],
@@ -58,6 +59,7 @@ export class Inspector {
         ["Heading", `${fmtFixed(heading, 0)}°`],
         ["Target density", fmtFixed(cell.target_density, 3)],
       ]),
+      bars("Tissue identity", (cell.identity ?? []).map((v, i) => [`z${i}`, v])),
       bars(`Hidden state (${cell.hidden.length} neurons)`, cell.hidden.map((v, i) => [`h${i}`, v])),
       bars("Affinity", cell.affinity.map((v, i) => [`M${i}`, v])),
     );

@@ -3,7 +3,7 @@
 export type RenderMode = "stained_glass" | "voronoi_dome" | "brightfield";
 export type SensorFrame = "bilateral" | "polar" | "cartesian";
 /** What cell colours show: the persistent tissue identity, or momentary network activity. */
-export type ColorSource = "identity" | "activity";
+export type ColorSource = "identity" | "activity" | "genome";
 /** World field shown as a heatmap: food, morphogens M0..M7, cell density or corpses. */
 export type FieldView =
   | "off"
@@ -203,11 +203,36 @@ export interface Telemetry {
   mean_energy: number;
   life_mu?: number;
   genome_hash?: string;
+  /** Every genome of the world, by genome number. */
+  genomes?: GenomeSummary[];
   non_finite_count: number;
   paused: boolean;
   camera: Camera;
   render_style: RenderStyle;
   physics: Physics;
+}
+
+/** One genome of the running world. */
+export interface GenomeSummary {
+  slot: number;
+  /** Live cells that run it. */
+  cells: number;
+  hash: string;
+}
+
+/** A genome as stored in a `genome.json` file (`WorldGenome` in sim-core). */
+export interface GenomeFile {
+  format_version?: number;
+  rnn_hidden: number;
+  rnn_fan_in: number;
+  weights: number[];
+}
+
+/** Answer to `export_genome`. */
+export interface GenomeMessage {
+  type: "genome";
+  slot: number;
+  genome: GenomeFile;
 }
 
 export interface StatusMessage {
@@ -229,9 +254,13 @@ export interface CellInspect {
   affinity: [number, number, number];
   target_density: number;
   hidden: number[];
+  /** Number of the genome the cell runs. */
+  genome?: number;
+  /** The cell's persistent identity values. */
+  identity?: number[];
 }
 
-export type ServerMessage = Telemetry | StatusMessage | CellInspect;
+export type ServerMessage = Telemetry | StatusMessage | CellInspect | GenomeMessage;
 
 // --- Client -> server JSON --------------------------------------------------------------------
 
@@ -248,6 +277,8 @@ export interface LoadJob {
   hero_target_pop?: number;
   /** Neurons per cell of a `preset` world. */
   rnn_hidden?: number;
+  /** Genomes of the new world (1 to 16). */
+  num_genomes?: number;
 }
 
 /** Cuts an organism out of a checkpoint and transplants copies of it into a new, larger world. */
@@ -269,8 +300,12 @@ export type ClientMessage =
   | { type: "sim_control"; paused?: boolean; target_steps_per_sec?: number; step_once?: boolean }
   | ({ type: "render_style" } & Partial<RenderStyle>)
   | ({ type: "update_physics" } & Partial<Physics>)
-  | { type: "reroll_genome"; seed?: number }
-  | { type: "mutate_genome"; sigma?: number; frac?: number }
+  // Without `slot`, these two act on every genome.
+  | { type: "reroll_genome"; seed?: number; slot?: number }
+  | { type: "mutate_genome"; sigma?: number; frac?: number; slot?: number }
+  | { type: "export_genome"; slot: number }
+  | { type: "import_genome"; slot: number; genome: GenomeFile }
+  | { type: "inject_genome"; slot: number }
   | ({ type: "load_job" } & LoadJob)
   | ({ type: "breed_specimen" } & BreedSpecimen)
   | { type: "save_checkpoint"; name?: string }

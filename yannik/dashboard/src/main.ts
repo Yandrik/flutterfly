@@ -13,6 +13,7 @@ import type {
   BreedSpecimen,
   Camera,
   ClientMessage,
+  GenomeMessage,
   GpuInfo,
   LoadJob,
   ServerMessage,
@@ -21,7 +22,7 @@ import type {
 import { Stage } from "./stage";
 import { StreamControl } from "./stream";
 import { Toasts } from "./toasts";
-import { fmtInt, loadPref, savePref, setText } from "./util";
+import { fmtInt, h, loadPref, savePref, setText } from "./util";
 
 const GPU_POLL_MS = 4000;
 const DRAWER_WIDTH = 336;
@@ -92,6 +93,7 @@ const drawer = new Drawer(
   drawerEl,
   {
     send,
+    error: (message) => toasts.show("error", message),
     selectGpu,
     loadJob,
     saveCheckpoint: (name) => {
@@ -245,6 +247,19 @@ function onLinkState(state: LinkState): void {
   paintNotice();
 }
 
+/** Offers an exported genome as a `genome.json` download, named by slot, size and DNA hash. */
+function saveGenome(msg: GenomeMessage): void {
+  const hash = drawer.genomes.hashOf(msg.slot).slice(0, 8);
+  const name = `genome-${msg.slot + 1}-n${msg.genome.rnn_hidden}${hash ? `-${hash}` : ""}.json`;
+  const url = URL.createObjectURL(new Blob([JSON.stringify(msg.genome)], { type: "application/json" }));
+  const link = h("a", { href: url, download: name });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  toasts.show("ok", `Exported genome ${msg.slot + 1} as ${name}`);
+}
+
 function onMessage(msg: ServerMessage): void {
   switch (msg.type) {
     case "telemetry":
@@ -268,6 +283,9 @@ function onMessage(msg: ServerMessage): void {
         else if (awaitingFocus) focusOrganism(awaitingFocus);
         awaitingFocus = null;
       }
+      break;
+    case "genome":
+      saveGenome(msg);
       break;
     case "cell_inspect":
       inspector.show(msg);

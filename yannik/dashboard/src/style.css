@@ -223,6 +223,37 @@ h2, h3, p, dl, dd { margin: 0; }
 #drawer .note { color: var(--ink-3); font-size: 12px; overflow-wrap: anywhere; }
 #drawer .note:empty { display: none; }
 
+.genome-panel { display: grid; gap: 8px; }
+.genomes { display: grid; gap: 3px; margin: 0; padding: 0; list-style: none; max-height: 232px; overflow-y: auto; }
+.genomes button {
+  position: relative;
+  display: grid;
+  grid-template-columns: 12px 1fr auto 44px;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+}
+/* The share of all cells, drawn as a faint bar behind the row. */
+.genomes button::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--share, 0%);
+  background: rgb(190 205 230 / 0.08);
+  pointer-events: none;
+}
+.genomes button > * { position: relative; }
+.genomes button[aria-pressed="true"] { border-color: var(--lamp); background: rgb(242 199 127 / 0.12); }
+.genomes button.extinct { color: var(--ink-3); }
+.genomes .swatch { width: 12px; height: 12px; border-radius: 3px; box-shadow: 0 0 0 1px var(--line-strong); }
+.genomes button.extinct .swatch { opacity: 0.35; }
+.genomes .cells { font: 12px var(--mono); }
+.genomes .share { font: 12px var(--mono); color: var(--ink-3); text-align: right; }
+
 .subgroup { display: grid; gap: 10px; padding-left: 10px; border-left: 2px solid var(--line-strong); }
 .subgroup[hidden] { display: none; }
 .row { display: flex; gap: 8px; }

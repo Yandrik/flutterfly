@@ -1,4 +1,5 @@
 import { Segmented, Select, Slider, Toggle, fillSelect } from "./controls";
+import { GenomePanel } from "./genomes";
 import { FIELD_OPTIONS } from "./field";
 import type { LinkState } from "./connection";
 import type {
@@ -22,6 +23,8 @@ export const MAX_STEPS = 512;
 
 export interface DrawerActions {
   send(msg: ClientMessage): void;
+  /** Shows a problem to the user. */
+  error(message: string): void;
   selectGpu(id: number): void;
   loadJob(job: LoadJob): void;
   saveCheckpoint(name: string | undefined): void;
@@ -91,6 +94,8 @@ const DEFAULT_PHYSICS: Physics = {
   color_source: "identity",
 };
 
+/** Most genomes one world can hold (MAX_GENOMES in sim-core). */
+const MAX_GENOMES = 16;
 /** Network sizes the engine accepts: multiples of 8 (crates/sim-core/src/rnn.rs). */
 const NEURON_STEP = 8;
 const MAX_NEURONS = 4096;
@@ -150,6 +155,18 @@ export class Drawer {
   });
   private dense = false;
   private readonly neuronsDetail = h("p", { class: "note" });
+  private readonly genomeCount = new Slider({
+    label: "Genomes",
+    min: 1,
+    max: MAX_GENOMES,
+    step: 1,
+    value: 1,
+    format: String,
+    onInput: () => {
+      this.jobTouched = true;
+    },
+  });
+  readonly genomes: GenomePanel;
   private readonly seed = h("input", { id: "seed", type: "number", min: 0, step: 1, value: "42" });
   private readonly checkpoint = h("select", { id: "checkpoint" });
   private readonly checkpointDetail = h("p", { class: "note" });
@@ -247,17 +264,19 @@ export class Drawer {
       DEFAULT_PHYSICS.sensor_frame,
       (sensor_frame) => this.setPhysics({ sensor_frame }),
     );
+    this.genomes = new GenomePanel(actions);
     this.colorSource = new Segmented<ColorSource>(
       "Cell colour",
       [
-        ["identity", "Tissue identity"],
+        ["identity", "Tissue"],
         ["activity", "Activity"],
+        ["genome", "Genome"],
       ],
       DEFAULT_PHYSICS.color_source,
       (color_source) => this.setPhysics({ color_source }),
     );
-    const rerollDna = h("button", { type: "button" }, "Reroll DNA");
-    const mutateDna = h("button", { type: "button" }, "Mutate DNA");
+    const rerollDna = h("button", { type: "button", title: "New random DNA for every genome" }, "Reroll DNA");
+    const mutateDna = h("button", { type: "button", title: "Small changes to every genome" }, "Mutate DNA");
     rerollDna.addEventListener("click", () => actions.send({ type: "reroll_genome" }));
     mutateDna.addEventListener("click", () => actions.send({ type: "mutate_genome", sigma: 0.16, frac: 0.25 }));
     this.quality = new Slider({
@@ -295,6 +314,12 @@ export class Drawer {
           this.physicsSliders.set(key, slider);
           return slider.el;
         }),
+      ),
+      this.section(
+        "Genomes",
+        true,
+        this.genomes.el,
+        h("p", { class: "note" }, "Swatches match Cell colour → Genome. Pick a genome, then act on it; Plant hands it a patch of living cells."),
       ),
       this.world(),
       this.checkpointSection(),
@@ -355,6 +380,7 @@ export class Drawer {
     this.jobTouched = false;
     this.runningPreset = "";
     this.neurons.release();
+    this.genomeCount.release();
   }
 
   setTelemetry(t: Telemetry): void {
@@ -382,7 +408,9 @@ export class Drawer {
       this.dense = t.rnn_dense;
       this.paintNeurons();
     }
-    const job = `${t.preset_name}/${t.seed}/${t.rnn_hidden}`;
+    const genomes = t.genomes ?? [];
+    this.genomes.setGenomes(genomes);
+    const job = `${t.preset_name}/${t.seed}/${t.rnn_hidden}/${genomes.length}`;
     if (!this.jobTouched && job !== this.runningPreset && this.presets.length) {
       this.runningPreset = job;
       const match = this.presets.find(
@@ -391,6 +419,7 @@ export class Drawer {
       if (match) this.preset.value = match.id;
       this.seed.value = String(t.seed);
       this.neurons.sync(t.rnn_hidden);
+      this.genomeCount.sync(Math.max(1, genomes.length));
       this.paintPreset();
     }
   }
@@ -514,6 +543,7 @@ export class Drawer {
         preset: this.preset.value || undefined,
         seed,
         rnn_hidden: this.neurons.current,
+        num_genomes: this.genomeCount.current,
       });
     });
     this.preset.addEventListener("change", () => {
@@ -531,6 +561,8 @@ export class Drawer {
       this.presetDetail,
       this.neurons.el,
       this.neuronsDetail,
+      this.genomeCount.el,
+      h("p", { class: "note" }, "Every cell runs one genome and passes it to its daughters. Applies on launch."),
       h(
         "div",
         { class: "field" },
@@ -623,7 +655,7 @@ export class Drawer {
     const state = n >= 512 ? ` ${(n * 2) / 1024} KiB state per cell; slower ticks and start-up.` : "";
     setText(
       this.neuronsDetail,
-      `${dna} shared DNA, ${fanIn < n ? `fan-in ${fanIn}` : "fully connected"}.${state} Applies on launch.`,
+      `${dna} of DNA per genome, ${fanIn < n ? `fan-in ${fanIn}` : "fully connected"}.${state} Applies on launch.`,
     );
   }
 
