@@ -26,7 +26,9 @@ if [[ "$TORCH_BUILD" == rocm ]]; then
   if ! { [[ -x "$PY" ]] && "$PY" -c 'import sys, torch; sys.exit(not torch.version.hip)' 2>/dev/null; }; then
     echo "Installing the ROCm build of torch from ${ROCM_INDEX} (large, once)..."
     uv sync --project evaluator
-    uv pip install --python "$PY" --index-url "$ROCM_INDEX" "torch==2.15.0" torchvision
+    # The locked CUDA wheel already satisfies torch==2.15.0, so the two have to be reinstalled.
+    uv pip install --python "$PY" --index-url "$ROCM_INDEX" \
+      --reinstall-package torch --reinstall-package torchvision "torch==2.15.0" torchvision
   fi
   # A sync would put the locked CUDA wheel back.
   UV_RUN+=(--no-sync)
