@@ -45,6 +45,7 @@ _INT_FIELDS = frozenset(
         "rnn_hidden",
         "rnn_fan_in",
         "coarse_diff_passes",
+        "identity_init_dims",
     }
 )
 _FLOAT_FIELDS = frozenset(
@@ -109,11 +110,19 @@ _FLOAT_FIELDS = frozenset(
         "init_leak_min",
         "init_leak_max",
         "lineage_drift_prob",
+        "adhesion_strength",
+        "identity_rate",
+        "identity_deadzone",
+        "identity_birth_sigma",
+        "identity_init_sigma",
+        "init_identity_gain",
+        "init_adhesion_std",
     }
 )
 _ENUM_FIELDS: dict[str, tuple[str, ...]] = {
     "init_mode": _INIT_MODES,
     "sensor_frame": _SENSOR_FRAMES,
+    "color_source": ("identity", "activity"),
 }
 _POSITIVE_FLOAT_FIELDS = frozenset({"cell_diameter_texels", "dt"})
 SIM_CONFIG_FIELDS = _INT_FIELDS | _FLOAT_FIELDS | frozenset(_ENUM_FIELDS) | {"decay_morphogens"}
@@ -197,6 +206,12 @@ PARAMS: tuple[Param, ...] = (
     # Slowest hidden-neuron memory of Gen-0 genomes: sigmoid(-1.2) forgets in ~4 ticks,
     # sigmoid(-7) in ~1000. The fastest neurons stay at init_leak_max.
     _linear("init_leak_min", -7.0, -1.2),
+    # Tissue types: how hard cells sort by identity, how fast and how readily a cell's network
+    # changes its identity, and how much the identity retunes behaviour in Gen-0 genomes.
+    _linear("adhesion_strength", 0.0, 1.6),
+    _log("identity_rate", 0.005, 0.12),
+    _linear("identity_deadzone", 0.1, 0.7),
+    _linear("init_identity_gain", 0.3, 2.0),
     _target_pop_param(),
 )
 
@@ -381,6 +396,10 @@ def finalize_config(
         "init_sparsity": 0.20,
         "init_leak_min": -1.2,
         "init_leak_max": 1.2,
+        "adhesion_strength": 0.8,
+        "identity_rate": 0.03,
+        "identity_deadzone": 0.4,
+        "init_identity_gain": 1.0,
     }
     cfg = defaults | copy.deepcopy(config)
     cfg["sensor_frame"] = frame

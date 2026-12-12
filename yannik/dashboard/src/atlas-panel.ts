@@ -29,6 +29,8 @@ const PHYSICS_KEYS: readonly [key: string, label: string][] = [
   ["coarse_diff_passes", "Coarse passes"],
   ["motor_strength", "Motor strength"],
   ["emit_strength", "Emit strength"],
+  ["adhesion_strength", "Tissue adhesion"],
+  ["identity_rate", "Identity change rate"],
   ["drag", "Drag"],
   ["cell_diameter_texels", "Cell diameter"],
 ];

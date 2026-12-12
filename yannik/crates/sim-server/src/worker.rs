@@ -608,6 +608,9 @@ fn handle_client_command(
             lenia_strength,
             oasis_power,
             ambient_energy,
+            adhesion_strength,
+            identity_rate,
+            color_source,
         } => {
             if let Some(v) = sensor_frame {
                 config.sensor_frame = v;
@@ -636,6 +639,15 @@ fn handle_client_command(
             }
             if let Some(v) = ambient_energy {
                 config.ambient_energy = v.clamp(0.0, 0.1);
+            }
+            if let Some(v) = adhesion_strength {
+                config.adhesion_strength = v.clamp(0.0, 4.0);
+            }
+            if let Some(v) = identity_rate {
+                config.identity_rate = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = color_source {
+                config.color_source = v;
             }
             engine.update_config(config.clone());
             None

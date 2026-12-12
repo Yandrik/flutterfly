@@ -2,6 +2,8 @@
 
 export type RenderMode = "stained_glass" | "voronoi_dome" | "brightfield";
 export type SensorFrame = "bilateral" | "polar" | "cartesian";
+/** What cell colours show: the persistent tissue identity, or momentary network activity. */
+export type ColorSource = "identity" | "activity";
 /** World field shown as a heatmap: food, morphogens M0..M7, cell density or corpses. */
 export type FieldView =
   | "off"
@@ -51,6 +53,9 @@ export interface Physics {
   lenia_strength: number;
   oasis_power: number;
   ambient_energy: number;
+  adhesion_strength: number;
+  identity_rate: number;
+  color_source: ColorSource;
 }
 
 // --- HTTP -------------------------------------------------------------------------------------

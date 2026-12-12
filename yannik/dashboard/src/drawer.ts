@@ -12,6 +12,7 @@ import type {
   RenderMode,
   RenderStyle,
   SensorFrame,
+  ColorSource,
   Telemetry,
 } from "./protocol";
 import { FRAME_RATES, QUALITY_MAX, QUALITY_MIN, RESOLUTIONS, type StreamControl } from "./stream";
@@ -54,6 +55,8 @@ const PHYSICS_SPECS: Spec<NumericKey<Physics>>[] = [
   ["lenia_strength", "Lenia density", 0, 1.5, 0.01, 2],
   ["oasis_power", "Oasis power", 0, 1, 0.005, 3],
   ["ambient_energy", "Ambient energy", 0, 0.03, 0.0001, 4],
+  ["adhesion_strength", "Tissue adhesion", 0, 2, 0.01, 2],
+  ["identity_rate", "Identity change rate", 0, 0.2, 0.001, 3],
 ];
 
 // Shown until the first telemetry arrives (RenderConfig / SimConfig defaults in sim-core).
@@ -83,6 +86,9 @@ const DEFAULT_PHYSICS: Physics = {
   lenia_strength: 0,
   oasis_power: 0.08,
   ambient_energy: 0.0035,
+  adhesion_strength: 0.8,
+  identity_rate: 0.03,
+  color_source: "identity",
 };
 
 /** Network sizes the engine accepts: multiples of 8 (crates/sim-core/src/rnn.rs). */
@@ -121,6 +127,7 @@ export class Drawer {
   private readonly styleSliders = new Map<NumericKey<RenderStyle>, Slider>();
   private readonly physicsSliders = new Map<NumericKey<Physics>, Slider>();
   private readonly sensor: Segmented<SensorFrame>;
+  private readonly colorSource: Segmented<ColorSource>;
   private readonly quality: Slider;
 
   private readonly preset = h("select", { id: "preset" });
@@ -240,6 +247,15 @@ export class Drawer {
       DEFAULT_PHYSICS.sensor_frame,
       (sensor_frame) => this.setPhysics({ sensor_frame }),
     );
+    this.colorSource = new Segmented<ColorSource>(
+      "Cell colour",
+      [
+        ["identity", "Tissue identity"],
+        ["activity", "Activity"],
+      ],
+      DEFAULT_PHYSICS.color_source,
+      (color_source) => this.setPhysics({ color_source }),
+    );
     const rerollDna = h("button", { type: "button" }, "Reroll DNA");
     const mutateDna = h("button", { type: "button" }, "Mutate DNA");
     rerollDna.addEventListener("click", () => actions.send({ type: "reroll_genome" }));
@@ -271,6 +287,7 @@ export class Drawer {
         "Physics",
         true,
         this.sensor.el,
+        this.colorSource.el,
         h("div", { class: "row" }, rerollDna, mutateDna),
         ...PHYSICS_SPECS.map((spec) => {
           const [key] = spec;
@@ -358,6 +375,7 @@ export class Drawer {
     this.paintField();
     const frame = (t.physics.sensor_frame as string) === "polarity" ? "bilateral" : t.physics.sensor_frame;
     this.sensor.sync(frame);
+    this.colorSource.sync(t.physics.color_source);
     for (const [key, slider] of this.physicsSliders) slider.sync(t.physics[key]);
 
     if (t.rnn_dense !== this.dense) {

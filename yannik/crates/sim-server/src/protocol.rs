@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sim_core::config::{CameraState, FieldView, RenderConfig, RenderMode, SensorFrame, SimConfig};
+use sim_core::config::{
+    CameraState, ColorSource, FieldView, RenderConfig, RenderMode, SensorFrame, SimConfig,
+};
 use sim_core::{CellInspectInfo, CheckpointMeta, read_checkpoint_meta};
 
 /// 4-byte little-endian magic `"FLFR"` (`0x52464C46`).
@@ -236,6 +238,9 @@ pub struct PhysicsSnapshot {
     pub lenia_strength: f32,
     pub oasis_power: f32,
     pub ambient_energy: f32,
+    pub adhesion_strength: f32,
+    pub identity_rate: f32,
+    pub color_source: ColorSource,
 }
 
 impl From<&SimConfig> for PhysicsSnapshot {
@@ -250,6 +255,9 @@ impl From<&SimConfig> for PhysicsSnapshot {
             lenia_strength: c.lenia_strength,
             oasis_power: c.oasis_power,
             ambient_energy: c.ambient_energy,
+            adhesion_strength: c.adhesion_strength,
+            identity_rate: c.identity_rate,
+            color_source: c.color_source,
         }
     }
 }
@@ -374,6 +382,9 @@ pub enum ClientMessage {
         lenia_strength: Option<f32>,
         oasis_power: Option<f32>,
         ambient_energy: Option<f32>,
+        adhesion_strength: Option<f32>,
+        identity_rate: Option<f32>,
+        color_source: Option<ColorSource>,
     },
     RerollGenome {
         seed: Option<u64>,
