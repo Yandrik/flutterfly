@@ -1,4 +1,5 @@
 @echo off
+rem Extra arguments go to sim-server serve, e.g. start_flutterfly.cmd --genomes 4 --rnn-hidden 32
 setlocal
 
 cd /d "%~dp0"

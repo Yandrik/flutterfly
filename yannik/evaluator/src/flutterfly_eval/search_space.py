@@ -44,6 +44,7 @@ _INT_FIELDS = frozenset(
         "num_oases",
         "rnn_hidden",
         "rnn_fan_in",
+        "num_genomes",
         "coarse_diff_passes",
         "identity_init_dims",
     }
@@ -246,6 +247,11 @@ def validate_sim_override(key: str, value: object) -> object:
         if key == "rnn_hidden" and (not 8 <= value <= MAX_RNN_HIDDEN or value % 8):
             raise ValueError(
                 f"rnn_hidden must be a multiple of 8 in 8..{MAX_RNN_HIDDEN}, got {value}"
+            )
+        if key == "num_genomes" and value != 1:
+            # A trial scores, archives and breeds exactly one genome.
+            raise ValueError(
+                f"num_genomes must be 1 in a sweep, which runs one genome per world, got {value}"
             )
         if key == "rnn_fan_in" and (not 0 <= value <= MAX_RNN_HIDDEN or value % 4):
             raise ValueError(

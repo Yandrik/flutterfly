@@ -8,6 +8,9 @@ source ./launch_args.sh
 if [[ -n "$NEURONS" ]]; then
   ARGS+=(--rnn-hidden "$NEURONS")
 fi
+if [[ -n "$GENOMES" ]]; then
+  ARGS+=(--genomes "$GENOMES")
+fi
 
 GPUS="${FLUTTERFLY_GPUS:-0}"
 BIND="${FLUTTERFLY_BIND:-0.0.0.0:8080}"
@@ -20,7 +23,7 @@ echo "Building dashboard..."
   pnpm build
 )
 
-echo "Starting sim-server on http://${BIND} (GPU ${GPUS}, preset=${PRESET}, archive=${ARCHIVE_DIR})..."
+echo "Starting sim-server on http://${BIND} (GPU ${GPUS}, preset=${PRESET}, archive=${ARCHIVE_DIR}${GENOMES:+, genomes=${GENOMES}})..."
 exec cargo run --release -p sim-server -- serve \
   --gpus "$GPUS" \
   --bind "$BIND" \

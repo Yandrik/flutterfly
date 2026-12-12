@@ -9,6 +9,12 @@ source ./launch_args.sh
 if [[ -n "$NEURONS" ]]; then
   ARGS+=(--set "rnn_hidden=$NEURONS")
 fi
+# A sweep scores one genome per world. Worlds with several are for viewing its winners together.
+if [[ -n "$GENOMES" && "$GENOMES" != 1 ]]; then
+  echo "--genomes is for ./start_flutterfly.sh: a sweep runs one genome per world (got '${GENOMES}')." >&2
+  echo "Start the server with --genomes ${GENOMES} and import the winners' genome.json files there." >&2
+  exit 2
+fi
 
 echo "Building sim-server..."
 cargo build --release -p sim-server

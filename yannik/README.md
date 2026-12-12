@@ -93,7 +93,7 @@ Networks above 64 neurons run a looped shader instead of the unrolled one and ke
 
 #### Tissue identity
 
-Every cell carries 16 persistent identity values (32 bytes) next to its fast network state. They start at zero, daughters inherit them, and only the cell's own network changes them, slowly. All cells still share one DNA, which
+Every cell carries 16 persistent identity values (32 bytes) next to its fast network state. They start at zero, daughters inherit them, and only the cell's own network changes them, slowly. All cells of a genome still share one DNA, which
 
 - reads the cell's identity, the average identity of its neighbours, and how well the cell fits in among them,
 - pushes the identity through 16 extra outputs (weak pushes inside `identity_deadzone` do nothing; `identity_rate` sets the speed),
@@ -104,6 +104,31 @@ The first four identity values also drive adhesion: cells move toward neighbourh
 By default a cell's colour shows its identity (grey while undifferentiated, one stable colour per tissue). **Physics → Cell colour → Activity** (`color_source = "activity"`) shows the momentary network activity instead, as before. **Tissue adhesion** and **Identity change rate** can be changed live in the same section.
 
 Checkpoints, specimens and genomes from before tissue identity no longer load.
+
+#### Several genomes
+
+A world holds 1 to 16 genomes (1 by default). Each cell runs one of them and passes it to its daughters; nothing mutates inside a world, so the genomes compete as they are. A genome is the whole DNA, including its own identity maps and adhesion matrix, and its size depends only on the neuron count and fan-in. Food, signals, crowding and the identity of neighbours are shared, and cells cannot sense which genome a neighbour runs.
+
+Set the number with **World → Genomes** in the dashboard (applied on the next launch), `--genomes N` on `serve` and `run`, or `num_genomes` in a JSON preset:
+
+```sh
+./start_flutterfly.sh --genomes 4      # Windows: start_flutterfly.cmd --genomes 4
+```
+
+A uniform start gives every cell a random genome; a clonal start gives each founder colony one genome in turn. Genome 1 is the DNA a one-genome world with the same seed would have.
+
+The dashboard's **Genomes** section lists every genome with its colour, live cell count and share. Pick one, then:
+
+- **Export** downloads it as `genome-<number>-n<neurons>-<hash>.json`, the same format as a sweep's `genome.json`.
+- **Import** replaces it with a genome file. Its cells run the new DNA from the next tick and keep their state. A file for another neuron count or fan-in is refused.
+- **Reroll** and **Mutate** change that genome only. **Reroll DNA** and **Mutate DNA** under Physics change all of them.
+- **Plant** hands a patch of living cells (about 2 % of the population, at least 200) to that genome, with blank network state and identity. A genome can die out; this brings it back.
+
+**Physics → Cell colour → Genome** (`color_source = "genome"`) paints every cell in its genome's colour, and the cell inspector shows a cell's genome.
+
+Sweeps still run one genome per world, so `run_eval.sh` and `--set num_genomes=...` refuse more. To let winners compete, start a world with several genomes and import their `genome.json` files. DNA launched from the Discovery Atlas and transplanted specimens go into genome 1.
+
+Checkpoints hold all genomes of their world, and checkpoints from one-genome worlds load as before.
 
 #### Field heatmap
 
@@ -160,11 +185,12 @@ Key `sweep` sizing & override flags (all default to the `512²` / `80k–250k` s
 
 #### Separate archives
 
-`run_eval.sh` builds `sim-server` and runs a sweep. It and `start_flutterfly.sh` both take `--tag NAME` and `--neurons N`, which pick the folders `archive[-NAME][-nN]` and `checkpoints[-NAME][-nN]` (`-nN-dense` with `--dense`); without either, the plain `archive` and `checkpoints`. All other flags are passed on to `flutterfly-eval sweep` or `sim-server serve`:
+`run_eval.sh` builds `sim-server` and runs a sweep. It and `start_flutterfly.sh` both take `--tag NAME` and `--neurons N`, which pick the folders `archive[-NAME][-nN]` and `checkpoints[-NAME][-nN]` (`-nN-dense` with `--dense`); without either, the plain `archive` and `checkpoints`. `start_flutterfly.sh` also takes `--genomes N` (see [Several genomes](#several-genomes)), which keeps the same folders. All other flags are passed on to `flutterfly-eval sweep` or `sim-server serve`:
 
 ```sh
 ./run_eval.sh --tag wings --neurons 64 --trials 300 --workers-per-gpu 4   # sweep into archive-wings-n64
 ./start_flutterfly.sh --tag wings --neurons 64                           # view it
+./start_flutterfly.sh --tag wings --neurons 64 --genomes 4               # view it with room for four genomes
 ```
 
 ### 4. Direct Headless Trials & Video Export
@@ -191,7 +217,7 @@ yannik/
 ├── evaluator/           # Python SigLIP + symmetry discovery sweep, VLM judge, hero breeder, report
 ├── start_flutterfly.sh  # Linux/macOS build-and-run launcher
 ├── run_eval.sh          # Linux/macOS sweep launcher
-├── launch_args.sh       # --tag and --neurons handling shared by both scripts
+├── launch_args.sh       # --tag, --neurons and --genomes handling shared by both scripts
 ├── start_flutterfly.cmd # Windows build-and-run launcher
 └── spec.md              # Architecture and mathematical specification
 ```
