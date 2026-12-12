@@ -41,7 +41,7 @@ class Checks(unittest.TestCase):
             cfg=discover.mutate(launch.DEFAULT,rng);launch.validate(cfg,found);self.assertEqual(cfg['affinity'],0);self.assertEqual(cfg['controller_mode'],0)
     def test_shader_host_layout(self):
         root=Path(__file__).resolve().parents[1];import re
-        def params(p):return re.search(r'struct Params \{([^}]+)\}',p.read_text()).group(1).replace(' ','')
+        def params(p):return re.search(r'struct Params \{([^}]+)\}',p.read_text()).group(1).strip().rstrip(',').replace(' ','').replace('\n','')
         self.assertEqual(params(root/'src/main.rs'),params(root/'src/sim.wgsl'))
         self.assertEqual(len(params(root/'src/main.rs').split(',')),49)
 if __name__=='__main__':unittest.main(verbosity=2)

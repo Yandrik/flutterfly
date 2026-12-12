@@ -1,0 +1,25 @@
+{
+  "release": "0.19.0",
+  "baseline": "FLUTTER_Windows_v0.18_Environment_Lab.zip",
+  "unchanged_sha256": {
+    "Cargo.toml": "42d16403163af751dd64e7526abcacfef61a7b2611f116ca3785326460a85105",
+    "Cargo.lock": "98466af9f5d9286ddebbcc229813f6497b39def6687ad0fb1bd5b6113efed4ba",
+    "src/sim.wgsl": "8f2a0df0d901d451080706d61615d5c80b2ef0367070d13aaa5ec7000daeb760",
+    "src/live.wgsl": "1c543a63b887e596817e611f8d3d152826524fc277df336ae39e1d91b667ae0f"
+  },
+  "source_sha256": {
+    "src/main.rs": "d9a1e35c989ef898fca2198283f91a1537dc2be75eb771e8edd060a4998538db",
+    "src/checkpoint.rs": "16eaf1bbe6965236e4e9278e4c6033095d90409816b68d17dd5413d5f486ffa9",
+    "tools/config.py": "15fca73722d52e43c2a56de4b993ced5a029bc91704a6dfcca358acade0deb0e",
+    "tools/discover.py": "f40ffc97c146106f439aec9f251e4de8c35c9fe0de2171a08f6ad873b87e0d09",
+    "web/app.js": "e0383aa1990af150c7e2b632918382569a8b89c7bd3c1c19ea3163083aedc5c0",
+    "web/environments.js": "e2ab8a5544936b5b473f9cf36c310d4f22009bea7723c422422db829488490a5"
+  },
+  "validation": {
+    "portable_reference_scripts": 13,
+    "chromium_mock_manager": "pass",
+    "node_shuffle_checks": "pass",
+    "native_compilation": "not run",
+    "gpu": "not run"
+  }
+}

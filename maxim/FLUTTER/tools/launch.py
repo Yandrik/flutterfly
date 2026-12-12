@@ -69,7 +69,9 @@ def stop_process(proc):
 
 
 # Type, bounds, default, human-readable label. Server is authoritative.
-from config import SCHEMA, DEFAULT, TEMPLATE, PRESETS, MORPHOLOGY, SPARSE_MORPHOLOGY, LEGACY_MORPHOLOGY, PEER_BASELINE, POLAR_BASELINE, STRUCTURAL_BASELINE
+from config import SCHEMA, DEFAULT, TEMPLATE, REFERENCE_TEMPLATE, PRESETS, MORPHOLOGY, SPARSE_MORPHOLOGY, LEGACY_MORPHOLOGY, PEER_BASELINE, POLAR_BASELINE, STRUCTURAL_BASELINE
+
+from environments import catalog
 
 def validate(raw, found):
     if not isinstance(raw,dict) or set(raw)-set(DEFAULT): raise ValueError('Unknown configuration field')
@@ -80,6 +82,9 @@ def validate(raw, found):
             raise ValueError(f'{k}: expected {typ.__name__} between {lo} and {hi}')
         c[k]=typ(v)
     if type(c['record_snapshots']) is not bool:raise ValueError('record_snapshots must be boolean')
+    if c['genome_groups'] and c['founder_mode']:raise ValueError('Choose grouped genomes or legacy clonal initialization, not both')
+    if c['medium_flow'] and not (c['native_fields'] and c['sensor_frame']==3 and c['cic']):
+        raise ValueError('Medium field memory requires native fields, gradient motor and CIC')
     if c['resource_decay']==1 or (c['sensor_frame']==3 and not c['polar_signals']):raise ValueError('Gradient motor requires polar field; resource lifetime must be 0 or at least 2')
     if c['native_fields'] and c['grid']%8: raise ValueError('Native multiresolution fields require world width divisible by 8')
     if -1<c['mutation_budget']<0: raise ValueError('Mutation budget must be -1 (legacy rate) or nonnegative')
@@ -198,6 +203,59 @@ class Manager:
         return self.status()
     def universe_status(self):
         with self.lock:return dict(self.universe)
+    def checkpoint_path(self,identifier):
+        if not isinstance(identifier,str) or len(identifier)>128:raise ValueError('Invalid checkpoint selection')
+        parts=identifier.split('/')
+        run_id=r'\d{8}-\d{6}-\d{6}'
+        if len(parts)==2 and re.fullmatch(run_id,parts[0]) and parts[1]=='world.flcp':
+            path=self.root/parts[0]/parts[1]
+        elif (len(parts)==4 and parts[0]=='universe' and re.fullmatch(run_id,parts[1])
+              and re.fullmatch(r'trial-\d{4}',parts[2]) and parts[3]=='world.flcp'):
+            path=self.root/parts[0]/parts[1]/parts[2]/parts[3]
+        else:raise ValueError('Checkpoint must be selected from the local checkpoint list')
+        resolved=path.resolve(strict=True)
+        if self.root.resolve() not in resolved.parents or not resolved.is_file():
+            raise ValueError('Checkpoint is outside the local run archive')
+        with resolved.open('rb') as f:header=f.read(10)
+        if len(header)!=10 or header[:6]!=b'FLCP01':raise ValueError('Checkpoint header is incomplete')
+        return resolved,int.from_bytes(header[6:10],'little')
+    def checkpoints(self):
+        found=[]
+        for path in self.root.glob('*/world.flcp'):
+            try:
+                with path.open('rb') as f:header=f.read(10)
+                if len(header)==10 and header[:6]==b'FLCP01':
+                    try:config=json.loads((path.parent/'config.json').read_text(encoding='utf-8'))
+                    except (OSError,ValueError):config=None
+                    found.append({'id':f'{path.parent.name}/world.flcp','run':path.parent.name,
+                                  'tick':int.from_bytes(header[6:10],'little'),'bytes':path.stat().st_size,
+                                  'source':'run','config':config})
+            except OSError:pass
+        for path in self.root.glob('universe/*/trial-*/world.flcp'):
+            try:
+                with path.open('rb') as f:header=f.read(10)
+                if len(header)==10 and header[:6]==b'FLCP01':
+                    try:config=json.loads((path.parent/'config.json').read_text(encoding='utf-8'))
+                    except (OSError,ValueError):config=None
+                    found.append({'id':f'universe/{path.parent.parent.name}/{path.parent.name}/world.flcp',
+                                  'run':path.parent.parent.name,'trial':int(path.parent.name[6:]),
+                                  'tick':int.from_bytes(header[6:10],'little'),'bytes':path.stat().st_size,
+                                  'source':'universe','config':config})
+            except OSError:pass
+        return sorted(found,key=lambda c:(c['run'],c.get('trial',-1)),reverse=True)[:500]
+    def universe_searches(self):
+        rows=[]
+        for manifest_path in sorted((self.root/'universe').glob('*/search.json'),reverse=True):
+            try:
+                manifest=json.loads(manifest_path.read_text(encoding='utf-8'));folder=manifest_path.parent
+                completed=sum(1 for p in folder.glob('trial-*/result.json'))
+                rows.append({'run':folder.name,'trials':manifest.get('trials',0),'completed':completed,
+                             'checkpoints':bool(manifest.get('checkpoints',False)),
+                             'search_seed':manifest.get('search_seed'),'seed_policy':manifest.get('seed_policy'),
+                             'exploration':manifest.get('exploration'),'base':manifest.get('base'),
+                             'compatible_manifest':all(k in manifest for k in ('engine_sha256','search_sha256','manager_sha256','checkpoints'))})
+            except (OSError,ValueError):pass
+        return rows[:100]
     def _stop_universe(self):
         if self.universe_thread and self.universe_thread.is_alive():
             self.universe_cancel.set();self.universe_thread.join(12)
@@ -210,38 +268,86 @@ class Manager:
         trials=raw.get('trials',12);ticks=raw.get('ticks',20000);search_seed=raw.get('search_seed',701);seed_policy=raw.get('seed_policy','vary');exploration=raw.get('exploration','wide')
         if type(search_seed) is not int or not 0<=search_seed<=2147483647 or seed_policy not in ('vary','fixed') or exploration not in ('wide','focused'):raise ValueError('Invalid search seed or exploration mode')
         if type(trials) is not int or not 1<=trials<=1000 or type(ticks) is not int or not 1000<=ticks<=1000000:raise ValueError('Search requires 1–1000 trials and 1,000–1,000,000 ticks per trial')
+        checkpoints=raw.get('checkpoints',False);resume_run=raw.get('resume_run')
+        if type(checkpoints) is not bool:raise ValueError('checkpoints must be boolean')
         base,ids=validate(raw.get('config',{}),self.found)
-        base.update(ticks=ticks,every=max(100,ticks//80),perturb='none',intervention_tick=0,target_mode=0,slot=0,controller_mode=0)
+        base.update(ticks=ticks,every=max(100,ticks//80),perturb='none',intervention_tick=0,target_mode=0,slot=0)
         # At most one search worker per selected adapter index. Physical adapter aliasing is possible.
         ids=list(dict.fromkeys(ids))
+        import hashlib,discover
+        manifest=dict(base=base,adapters=ids,trials=trials,search_seed=search_seed,
+                      seed_policy=seed_policy,exploration=exploration,checkpoints=checkpoints,
+                      novelty_radius=discover.NOVELTY_RADIUS,
+                      engine_sha256=hashlib.sha256(Path(self.engine).read_bytes()).hexdigest(),
+                      search_sha256=hashlib.sha256(Path(discover.__file__).read_bytes()).hexdigest(),
+                      manager_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+        previous_trials=0
+        if resume_run is not None:
+            if not isinstance(resume_run,str) or not re.fullmatch(r'\d{8}-\d{6}-\d{6}',resume_run):
+                raise ValueError('Choose a search from the local archive list')
+            folder=(self.root/'universe'/resume_run).resolve(strict=True)
+            if (self.root/'universe').resolve() not in folder.parents:raise ValueError('Search path is outside the local archive')
+            try:previous=json.loads((folder/'search.json').read_text(encoding='utf-8'))
+            except (OSError,ValueError) as e:raise ValueError('Search manifest is missing or corrupt') from e
+            comparable={k:v for k,v in manifest.items() if k!='trials'}
+            saved={k:v for k,v in previous.items() if k!='trials'}
+            if not all(k in previous for k in ('engine_sha256','search_sha256','manager_sha256','checkpoints')) or saved!=comparable:
+                raise ValueError('Search settings or build identity differ; this archive cannot be continued with the current setup')
+            previous_trials=previous.get('trials',0)
+            if trials<previous_trials:raise ValueError('Continuation target must be at least the existing planned trial count')
+            for i in range(previous_trials):
+                trial=folder/f'trial-{i:04d}'
+                if trial.exists() and not (trial/'result.json').exists():
+                    raise ValueError(f'Trial {i} is incomplete; preserve it outside the search folder before continuing')
+        else:
+            folder=self.root/'universe'/datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+            folder.mkdir(parents=True,exist_ok=False)
+        manifest['trials']=trials
         with self.command:
             self._stop();self._stop_universe()
-            folder=self.root/'universe'/datetime.now().strftime('%Y%m%d-%H%M%S-%f');folder.mkdir(parents=True)
+            (folder/'search.json').write_text(json.dumps(manifest,indent=2),encoding='utf-8')
             self.universe_cancel=threading.Event()
             with self.lock:
                 self.universe_folder=folder;self.universe=dict(phase='running',completed=0,trials=trials,workers=len(ids),candidates=[],recent=[],message='Searching independent worlds',run=folder.name)
-            self.universe_thread=threading.Thread(target=self.universe_worker,args=(base,ids,trials,folder,self.universe_cancel,search_seed,seed_policy,exploration),daemon=True);self.universe_thread.start()
+            self.universe_thread=threading.Thread(target=self.universe_worker,args=(base,ids,trials,folder,self.universe_cancel,search_seed,seed_policy,exploration,checkpoints,previous_trials),daemon=True);self.universe_thread.start()
         return self.universe_status()
-    def universe_worker(self,base,ids,trials,folder,cancel,search_seed=701,seed_policy='vary',exploration='wide'):
+    def universe_worker(self,base,ids,trials,folder,cancel,search_seed=701,seed_policy='vary',exploration='wide',checkpoints=False,previous_trials=0):
         import concurrent.futures,random,discover
         rng=random.Random(search_seed);archive={};rows=[];seen=set()
         def update(**data):
             with self.lock:self.universe.update(data)
+        def expose():
+            discover.write_archive(folder,rows,archive)
+            champs=discover.representative_rows(archive)
+            def compact(row):
+                item={k:row[k] for k in ('id','config','score','population','generation','background_coverage','dense_fraction','void_fraction_4','neighbor_retention_all','max_rim_track_span','search_regime','valid','status','error','archive_decision','nearest_distance') if k in row}
+                if row.get('checkpoint') and checkpoints:item['checkpoint_id']=f'universe/{folder.name}/trial-{row["id"]:04d}/world.flcp'
+                return item
+            update(completed=len(rows),candidates=[compact(row) for row in champs],recent=[compact(row) for row in reversed(rows[-24:])],message=f'{len(rows)} / {trials} attempts · {len(archive)} niches · {sum(r["status"]=="failed" for r in rows)} failed')
         try:
-            (folder/'search.json').write_text(json.dumps(dict(base=base,adapters=ids,trials=trials,search_seed=search_seed,seed_policy=seed_policy,exploration=exploration,novelty_radius=discover.NOVELTY_RADIUS),indent=2),encoding='utf-8')
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(ids)) as pool:
                 for offset in range(0,trials,len(ids)):
                     if cancel.is_set():break
                     jobs=[]
-                    for j,adapter in enumerate(ids[:trials-offset]):
+                    end=min(trials,offset+len(ids))
+                    for j,adapter in enumerate(ids[:end-offset]):
                         i=offset+j;c,parent,label=discover.candidate(base,i,archive,rng,seen,seed_policy,exploration)
-                        jobs.append((label,pool.submit(discover.run_trial,self.engine,folder,i,adapter,c,parent['id'] if parent else None,7200,cancel)))
+                        trial=folder/f'trial-{i:04d}'
+                        if i<previous_trials and (trial/'result.json').is_file():
+                            row=json.loads((trial/'result.json').read_text(encoding='utf-8'))
+                            expected=c|{'adapters':f'{adapter},{adapter},{adapter}'}
+                            if row.get('config')!=expected:raise RuntimeError(f'Replayed configuration differs at trial {i}')
+                            jobs.append((label,row))
+                        elif trial.exists():
+                            raise RuntimeError(f'Incomplete trial {i}; preserve its files outside the search folder before retrying')
+                        else:
+                            jobs.append((label,pool.submit(discover.run_trial,self.engine,folder,i,adapter,c,parent['id'] if parent else None,7200,cancel,checkpoints)))
                     for label,job in jobs:
-                        row=job.result();row['search_regime']=label;rows.append(row);discover.archive_update(archive,row);(folder/row['path']/'result.json').write_text(json.dumps(row,indent=2),encoding='utf-8')
-                    discover.write_archive(folder,rows,archive)
-                    champs=discover.representative_rows(archive)
-                    def compact(row):return {k:row[k] for k in ('id','config','score','population','generation','background_coverage','dense_fraction','void_fraction_4','neighbor_retention_all','max_rim_track_span','search_regime','valid','status','error','archive_decision','nearest_distance') if k in row}
-                    update(completed=len(rows),candidates=[compact(row) for row in champs],recent=[compact(row) for row in reversed(rows[-24:])],message=f'{len(rows)} / {trials} attempts · {len(archive)} niches · {sum(r["status"]=="failed" for r in rows)} failed')
+                        if not isinstance(job,dict):row=job.result()
+                        else:row=job
+                        row['search_regime']=label;rows.append(row);discover.archive_update(archive,row)
+                        (folder/row['path']/'result.json').write_text(json.dumps(row,indent=2),encoding='utf-8')
+                    expose()
             update(phase='stopped' if cancel.is_set() else 'completed')
         except Exception as e:update(phase='failed',message=str(e))
     def universe_preview(self,run,idx):
@@ -250,6 +356,12 @@ class Manager:
             folder=self.universe_folder
         try:return (folder/f'trial-{idx:04d}'/'preview.png').read_bytes()
         except OSError:return None
+    def universe_motion(self,run,idx):
+        with self.lock:
+            if self.universe.get('run')!=run or not any(c['id']==idx for c in self.universe['candidates']+self.universe.get('recent',[])):return None
+            folder=self.universe_folder
+        try:return (folder/f'trial-{idx:04d}'/'motion.svg').read_bytes()
+        except OSError:return None
     def stop(self):
         with self.command:self._stop_universe();self._stop()
     def _stop(self):
@@ -257,17 +369,31 @@ class Manager:
             self.cancel.set();self.thread.join(12)
             if self.thread.is_alive():raise RuntimeError('Engine still stopping; try again in a moment.')
     def start(self,raw):
-        c,ids=validate(raw,self.found)
+        if not isinstance(raw,dict):raise ValueError('Expected run configuration')
+        save_checkpoint=raw.get('save_checkpoint',False)
+        resume_id=raw.get('resume_checkpoint')
+        if type(save_checkpoint) is not bool:raise ValueError('save_checkpoint must be boolean')
+        config={k:v for k,v in raw.items() if k not in ('save_checkpoint','resume_checkpoint')}
+        c,ids=validate(config,self.found)
+        resume_path=None;resume_tick=None
+        if resume_id is not None:
+            resume_path,resume_tick=self.checkpoint_path(resume_id)
+            if c['ticks'] and c['ticks']<resume_tick:raise ValueError('Run end tick is before the selected checkpoint')
+            if c['perturb']!='none' and c['intervention_tick']<resume_tick:
+                raise ValueError('Schedule the intervention at or after the selected checkpoint tick')
         with self.command:
             self._stop_universe();self._stop()
             run=datetime.now().strftime('%Y%m%d-%H%M%S-%f')
             folder=self.root/run;folder.mkdir(parents=True);out=folder/'out';out.mkdir()
             (out/'view.settings').write_text('20 0',encoding='ascii')
             (folder/'config.json').write_text(json.dumps(c|{'resolved_adapters':ids},indent=2),encoding='utf-8')
+            recovery={'save_checkpoint':save_checkpoint,'resume_checkpoint':resume_id,
+                      'resume_tick':resume_tick}
+            (folder/'recovery.json').write_text(json.dumps(recovery,indent=2),encoding='utf-8')
             with self.lock:
                 self.out=out;self.log=None;self.stream=None;self.state={'phase':'starting','message':'Preparing experiment','run':run,'config':c,'selection':ids,'view_mode':'live'}
             self.cancel=threading.Event()
-            self.thread=threading.Thread(target=self.worker,args=(c,ids,folder,out,self.cancel),daemon=True);self.thread.start()
+            self.thread=threading.Thread(target=self.worker,args=(c,ids,folder,out,self.cancel,resume_path,resume_tick,save_checkpoint),daemon=True);self.thread.start()
         return self.status()
     def execute(self,args,log,cancel,on_frame=None,stream=None):
         with self.lock:self.log=log
@@ -287,12 +413,20 @@ class Manager:
                         self.update(phase='running',message='GPU simulation running');announced=True
                 return proc.returncode
             finally:stop_process(proc)
-    def worker(self,c,ids,folder,out,cancel):
+    def worker(self,c,ids,folder,out,cancel,resume_path=None,resume_tick=None,save_checkpoint=False):
         try:
             key=tuple(ids)
             # Validate actual ecological configuration as well as the adapter selection.
             key=key+tuple(c[k] for k in list(SCHEMA)[8:] if k not in ('intervention_tick','weight_index','target_mode'))
-            if key not in self.validated:
+            if resume_path is not None:
+                self.update(phase='validating',message='Verifying checkpoint compatibility and restored twins')
+                smoke=folder/'restore-check';smoke.mkdir()
+                sc=c|dict(ticks=max(1,resume_tick),every=max(1,resume_tick),perturb='none',intervention_tick=0,target_mode=0,slot=0)
+                code=self.execute(engine_args(self.engine,sc,ids,smoke)+['--resume',str(resume_path),'--final-only-files'],folder/'restore-check.log',cancel)
+                frame=read_frame(smoke)
+                if cancel.is_set():self.update(phase='stopped',message='Stopped');return
+                if code!=0 or not smoke_ok(frame,max(1,resume_tick)):raise RuntimeError('Checkpoint is incompatible with this build or configuration; see restore-check.log.')
+            elif key not in self.validated:
                 self.update(phase='validating',message=f'Running {SMOKE_TICKS}-tick no-op GPU validation')
                 smoke=folder/'smoke';smoke.mkdir()
                 sc=c|dict(grid=24,initial=64,capacity=128,slot=0,ticks=SMOKE_TICKS,every=24,perturb='none',intervention_tick=0,target_mode=0)
@@ -304,6 +438,8 @@ class Manager:
             stream=FrameStream()
             with self.lock:self.stream=stream
             args=engine_args(self.engine,c,ids,out)+['--stream-port',str(stream.port)]
+            if resume_path is not None:args+=['--resume',str(resume_path)]
+            if save_checkpoint:args+=['--checkpoint',str(folder/'world.flcp')]
             if c['record_snapshots']:args+=['--record-snapshots']
             else:args+=['--analysis-min-ms','750']
             try:code=self.execute(args,folder/'simulation.log',cancel,out,stream)
@@ -330,23 +466,32 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local():return self.reply({'error':'Invalid host'},403)
         m=self.server.manager;u=urlsplit(self.path)
         if u.path in ('/','/index.html'):return self.reply((ROOT/'web'/'index.html').read_bytes(),kind='text/html; charset=utf-8')
-        assets={'/app.js':('app.js','text/javascript; charset=utf-8'),'/optics.js':('optics.js','text/javascript; charset=utf-8'),'/morphology.js':('morphology.js','text/javascript; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8')}
+        assets={'/app.js':('app.js','text/javascript; charset=utf-8'),'/environments.js':('environments.js','text/javascript; charset=utf-8'),'/optics.js':('optics.js','text/javascript; charset=utf-8'),'/morphology.js':('morphology.js','text/javascript; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8')}
         if u.path in assets:
             name,kind=assets[u.path];return self.reply((ROOT/'web'/name).read_bytes(),kind=kind)
-        if u.path=='/api/meta':return self.reply({'version':'0.16.0','schema':{k:[v[0].__name__,*v[1:]] for k,v in SCHEMA.items()},'presets':[{'name':n,'description':d,'config':DEFAULT|p} for n,d,p in PRESETS],'initial':m.initial,'defaults':DEFAULT,'adapters':{i:v[2] for i,v in m.found.items()},'token':m.token,'architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4}})
+        if u.path in ('/reference/peer-128.json','/reference/peer-512.json','/reference/peer-128-fixed-ambient.json'):
+            return self.reply((ROOT/'web'/u.path.lstrip('/')).read_bytes(),kind='application/json; charset=utf-8')
+        if u.path=='/api/meta':return self.reply({'version':'0.20.0','environments':catalog(),'schema':{k:[v[0].__name__,*v[1:]] for k,v in SCHEMA.items()},'presets':[{'name':n,'description':d,'config':DEFAULT|p} for n,d,p in PRESETS],'initial':m.initial,'defaults':DEFAULT,'adapters':{i:v[2] for i,v in m.found.items()},'token':m.token,'architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4}})
         if u.path=='/api/universe':return self.reply(m.universe_status())
+        if u.path=='/api/universe/searches':return self.reply(m.universe_searches())
+        if u.path=='/api/checkpoints':return self.reply(m.checkpoints())
         if u.path=='/api/universe/preview':
             q=parse_qs(u.query)
             try:data=m.universe_preview(q['run'][0],int(q['id'][0]))
             except (KeyError,ValueError,IndexError):data=None
             return self.reply(data,kind='image/png') if data is not None else self.reply({'error':'No preview'},404)
+        if u.path=='/api/universe/motion':
+            q=parse_qs(u.query)
+            try:data=m.universe_motion(q['run'][0],int(q['id'][0]))
+            except (KeyError,ValueError,IndexError):data=None
+            return self.reply(data,kind='image/svg+xml; charset=utf-8') if data is not None else self.reply({'error':'No motion preview'},404)
         if u.path=='/api/status':return self.reply(m.status())
         if u.path=='/api/report':
             with m.lock:out=m.out;run=m.state['run'];stream=m.stream
             if not out or parse_qs(u.query).get('run')!=[run]:return self.reply({'error':'No current run'},404)
             buf=io.BytesIO()
             with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as z:
-                for f in (out.parent/'config.json',out.parent/'simulation.log',out.parent/'smoke.log',out/'latest.json',out/'performance.json'):
+                for f in (out.parent/'config.json',out.parent/'recovery.json',out.parent/'simulation.log',out.parent/'smoke.log',out.parent/'restore-check.log',out/'latest.json',out/'performance.json'):
                     try:z.writestr(str(f.relative_to(out.parent)),f.read_bytes())
                     except OSError:pass
                 if stream and not (out/'latest.json').exists():
@@ -407,7 +552,7 @@ def main():
     print(listing.stdout,flush=True);(root/'adapters.txt').write_text(listing.stdout,encoding='utf-8')
     if listing.returncode:raise RuntimeError('GPU enumeration failed')
     found=parse_adapters(listing.stdout)
-    initial=(DEFAULT if a.legacy_start else TEMPLATE).copy()
+    initial=(DEFAULT if a.legacy_start else REFERENCE_TEMPLATE).copy()
     initial.update({k:getattr(a,k) for k in DEFAULT if getattr(a,k) is not None})
     if a.intervention_tick is None and (initial['perturb']=='none' or (initial['ticks'] and initial['ticks']<initial['intervention_tick'])):initial['intervention_tick']=0
     validate(initial,found)

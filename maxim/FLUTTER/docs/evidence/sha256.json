@@ -1,0 +1,20 @@
+{
+  "Cargo.lock": "98466af9f5d9286ddebbcc229813f6497b39def6687ad0fb1bd5b6113efed4ba",
+  "../../yannik/dashboard/pnpm-lock.yaml": "da395f7e965da6713570cc45eba059c4efffdb25787a858c350fcfdedaad47a2",
+  "../../yannik/crates/sim-core/src/rnn.rs": "632dcd1112f9624b928d361857ce01d6fe66fc6bb83c43178bdd883a3da2ec67",
+  "../../yannik/crates/sim-core/shaders/bloom.wgsl": "1956997bb5e50d7d926d08307d66439f840943787e1a21a981ea1495cf2d3c1e",
+  "../../yannik/crates/sim-core/shaders/cell_sense_rnn.wgsl": "d80cee8f19569650997b278d44ed517f39b83cf7074390da066dce9a5d517bd6",
+  "../../yannik/crates/sim-core/shaders/cell_uptake_demand.wgsl": "8652123c86e271fd9508a9e0885e1205d6d6e1279599f6abb574153aa1d0adb2",
+  "../../yannik/crates/sim-core/shaders/composite.wgsl": "4afb776151881e4dd7c8b12cacd64c0d35dfb99973455e89eb023c0cd04096b2",
+  "../../yannik/crates/sim-core/shaders/eval_map.wgsl": "6fb7c3dc41623e6097d496649888b519e430c3f2166623b0fe46e3fdf9f8fbcc",
+  "../../yannik/crates/sim-core/shaders/field_contours.wgsl": "ada59a8e3af77cf5a364ee199102635a2bed8900de115cb3f95b3497ebeff69d",
+  "../../yannik/crates/sim-core/shaders/field_resolve.wgsl": "41e56f3bee93104c31bbd625bc9804ac8f9f8fcaf0c08674661e9caa10e3fb1d",
+  "../../yannik/crates/sim-core/shaders/field_step.wgsl": "a5558070cfc1ca17b4bd2841fee3352a255becc97bc7c9da27ad5b484800fc30",
+  "../../yannik/crates/sim-core/shaders/lifecycle_apply.wgsl": "9c3627f24ca8d69738dc724f172bcd65d93118e9cb15c173c7c4cb735a36efc3",
+  "../../yannik/crates/sim-core/shaders/lifecycle_scan.wgsl": "38b20d4e2a7aa2da0e3c61b9c27e0d6b69f8e910cfd286d8d5be01b85d9f6291",
+  "../../yannik/crates/sim-core/shaders/macro_lod.wgsl": "3a4a010bc9662376d76e91cca89ad9ab40b1e10fec5448cab345aa310c7f1ea4",
+  "../../yannik/crates/sim-core/shaders/voronoi_shade.wgsl": "7ca4150464bad3a055f362dbf09ae22b3b5e88f85bc1e86645b5f5f2ab73cae6",
+  "../../yannik/crates/sim-core/shaders/voronoi_splat.wgsl": "d79bdb7613d646739c4f3fe07eb6d622537916f37fcef0e60351b0e3f09a6465",
+  "src/live.wgsl": "a6e20e3d062865405257aa3f30bb4362d510d4014fc3ca006fa7b779c2e07db3",
+  "src/sim.wgsl": "83731d369c6f46df549e5d20bda5d438e02eb4ffbd47bdedf9f20c0e5012188b"
+}

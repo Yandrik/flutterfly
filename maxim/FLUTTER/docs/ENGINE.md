@@ -1,3 +1,5 @@
+> **Historical release notes.** See [current integration](INTEGRATION.md) and [hardware verification](BASELINE_BENCHMARKS.md) for the updated engine, checkpoint support and measured results.
+
 # Engine contract — 0.14
 
 ## Baseline and scope
@@ -52,7 +54,7 @@ Retained-neighbor overlay: bounded spatial hash and sampled pairs within 1.4 fie
 
 ## Performance and scaling
 
-Software slot limit is now 32,768; actual GPU allocation and binding limits still apply. Equal-density 64² (1536 founders/3072 slots), 128² (6144/12288), 192² (13824/27648). Automatic hotspot counts scale as 3, 12, 27 respectively; UI resize also adjusts immigration interval. Existing source motion, population regulation and other nonlinear processes mean these are not exact scale-equivalent ecologies. At 192² and eight neurons, weights plus four ecological genes occupy about 71.4 MB per world, before state and field buffers. Larger widths may exceed adapter binding limits. The 48-byte live projection remains unchanged. No measured throughput improvement is claimed. GPU profiling, packed weights, compact state, sharding and true async readback remain future work.
+The configured slot ceiling is 1,000,000. Adapter binding and free-memory limits still apply. Genome storage can use two FP32 bindings; cell, field, reduction, birth and live buffers must each fit one binding. H8 has a lossless 168-byte device cell record by default; H16's lossless 200-byte record is opt-in. Both reconstruct the canonical 392-byte cell and retain the 48-byte FLV1 live projection. GPU timestamp profiling and bounded asynchronous staging rings are available; see [PERFORMANCE.md](PERFORMANCE.md). The latest matched G128 run measured compact H8 +18.05% median throughput and compact H16 −8.00%; the prior run measured +15.71% and −9.17%. H16 remains opt-in. Scale-equivalent ecology is not guaranteed because source motion, population and other nonlinear processes change with the world.
 
 ## Source boundaries
 
@@ -62,6 +64,6 @@ Software slot limit is now 32,768; actual GPU allocation and binding limits stil
 
 The 0.14 ecology contract above remains unchanged. See [PERFORMANCE.md](PERFORMANCE.md) for the host transport, sampling and recording changes.
 
-## 0.16 host and discovery changes
+## Historical 0.16 host and discovery changes
 
-No shader or ecological-default changes. Compact live packet layout remains unchanged. Same-adapter packs and copies are grouped into a single synchronous readback; `--ungrouped-live` provides a control. Capacity stays at 32,768 slots per world. Discovery uses varied/fixed seed policies and wide/focused exploration with a separate reproducible search seed, then normalized outcome-feature competition. Archive scores remain outside the cell simulation. See PERFORMANCE.md and VALIDATION.md.
+The original 0.16 checkpoint introduced same-adapter grouped copies and varied/fixed discovery seeds; its 32,768 software capacity and synchronous staging description are historical. Current readback rings, GPU layout, capacity, exact checkpoints and browser search-continuation details are documented in [PERFORMANCE.md](PERFORMANCE.md), [INTEGRATION.md](INTEGRATION.md) and [ROADMAP.md](ROADMAP.md).

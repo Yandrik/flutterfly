@@ -40,7 +40,7 @@ def score(config,frame,records):
     living=pop>=max(8,config['initial']*.05)
     active=turnover>=.05 or activity>=.025
     valid=living and active and len(signatures)>=4 and ticks==config['ticks']
-    quality=0.38*activity+0.36*lag+0.18*min(1,turnover/3)+0.08*min(1,w['lineages']/max(1,config['initial']*.1))-0.20*saturation
+    quality=0.38*activity+0.36*lag+0.18*min(1,turnover/3)+0.08*min(1,w['lineages']/max(1,(min(config['genome_groups'],config['initial']) if config.get('genome_groups') else config['initial'])*.1))-0.20*saturation
     return dict(valid=valid,score=quality,activity=activity,lag=lag,turnover=turnover,density_gini=density_gini,resource_gini=resource_gini,saturation=saturation,population=pop,generation=w['generations'],births=w['births'],deaths=w['deaths'],immigrants=w.get('immigrants',0),immigration_energy=w.get('immigration_energy',0),lineages=w['lineages'],ticks=ticks,ticks_per_second=frame.get('wall_ticks_per_second',0),samples=len(signatures),descriptor=[min(7,int(density_gini*8)),min(7,int(min(turnover/4,1)*8))])
 
 
@@ -59,15 +59,64 @@ def read_records(path):
     return [{k:v for k,v in r.items() if k!='morphology_points'} for r in iter_records(path)]
 
 
+def write_motion_preview(log_path,output_path,grid,max_frames=6,max_cells=700):
+    """Write a bounded, founder-coloured SVG playback from committed samples."""
+    sample_count=sum(1 for r in iter_records(log_path) if r.get('morphology_points') is not None)
+    if sample_count<2:return False
+    targets=sorted({round(i*(sample_count-1)/(max_frames-1)) for i in range(max_frames)}) if max_frames>1 else [sample_count-1]
+    wanted=set(targets);frames=[];sample_index=0
+    for record in iter_records(log_path):
+        points=record.get('morphology_points')
+        if points is None:continue
+        if sample_index in wanted:
+            stride=max(1,math.ceil(len(points)/max_cells))
+            dots=[]
+            for p in points:
+                if p[0]%stride:continue
+                founder=p[6] if len(p)>6 else p[0]
+                x=(float(p[2])%grid)/grid*256;y=(float(p[3])%grid)/grid*256
+                hue=(int(founder)*137.508)%360
+                dots.append(f'<circle cx="{x:.2f}" cy="{y:.2f}" r="1.35" fill="hsl({hue:.1f},68%,68%)"/>')
+            frames.append((int(record.get('tick',0)),''.join(dots),len(dots)))
+        sample_index+=1
+    if len(frames)<2:return False
+    duration=max(1.0,len(frames)*0.7);n=len(frames);parts=[]
+    for i,(tick,dots,count) in enumerate(frames):
+        eps=min(0.0001,1/(n*1000));start=max(eps,i/n);end=min(1-eps,(i+1)/n)
+        key_times=';'.join(f'{v:.6f}' for v in (0,start,end,1))
+        parts.append(f'<g opacity="0"><animate attributeName="opacity" calcMode="discrete" values="0;1;0;0" keyTimes="{key_times}" dur="{duration:.2f}s" repeatCount="indefinite"/>{dots}</g>')
+    ticks=', '.join(str(tick) for tick,_,_ in frames)
+    total=sum(count for _,_,count in frames)
+    svg=(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">'
+         f'<title id="title">Founder-coloured motion preview</title><desc id="desc">Periodic positions sampled at ticks {html.escape(ticks)}; up to {max_cells} cells per frame, {total} rendered samples total. Colours identify founder lineage.</desc>'
+         '<rect width="256" height="256" fill="#071016"/>'+'<g stroke="#20313a" stroke-width="0.6" fill="none"><rect x="0.3" y="0.3" width="255.4" height="255.4"/></g>'
+         +''.join(parts)+'</svg>')
+    output_path.write_text(svg,encoding='utf-8')
+    return True
+
+
 def mutate(base,rng):
     c=dict(base)
     choices={'niche_strength':[0,25,55,90,140], 'chemistry_strength':[0,25,45,65,85], 'age_cost':[0,30,60,100], 'division_cost':[0,64,128,256], 'trait_mutation':[.02,.06,.12], 'directional_signals':[0,1], 'ambient':[0,1,2,3,4,6], 'immigration_period':[0,8,12,24,48], 'smooth_transport':[0,1], 'cic':[1], 'supply':[35,50,65,75,90,110,140], 'basal':[6,8,10,12,15], 'crowd':[0,1,2,3,4], 'source_radius':[3,4,5,7,9], 'source_period':[500,1000,2000,3000,6000], 'pulse_period':[0,500,1200,2400], 'morphogen_scale':[0,1,2,3], 'signal_diff':[8,16,32], 'signal_decay':[8,16,32,64], 'reserve_diff':[16,32,64], 'reserve_decay':[64,128,256,512], 'donation':[0,1], 'pressure':[0,15,25,40,65], 'birth_density':[0,2,3,4,6], 'brain_period':[1,2,4], 'memory_percent':[25,50,100], 'sensor_frame':[0,1,2,3] if c.get('polar_signals') else [0,1,2], 'signal_cost':[0,1], 'mutation_budget':[.3,.6,.8364,1.5,3], 'alignment_strength':[0,20,60,100,150], 'polar_decay':[8,16,32,64,128], 'polar_turn':[5,15,35,60], 'mutation_step':[.06,.12,.2], 'resource_decay':[0,96,192,384,768]}
+    if c.get('controller_mode')!=0:
+        for key in ('mutation_budget','mutation_step','trait_mutation'):
+            choices.pop(key,None)
+        if c.get('controller_mode')==1 and not c.get('immigration_period'):
+            choices.pop('immigration_period',None)
     if c.get('native_fields'):
         choices.pop('morphogen_scale',None);choices.pop('smooth_transport',None)
+    # Ignore disabled axes and fixed choices. Every selected axis changes.
+    if c.get('medium_flow'):
+        choices.pop('sensor_frame',None)
+    if not c.get('polar_signals'):
+        for key in ('alignment_strength','polar_decay','polar_turn'):
+            choices.pop(key,None)
+    choices = {k:[v for v in values if v != c.get(k)] for k,values in choices.items()}
+    choices = {k:v for k,v in choices.items() if v}
     for k in rng.sample(list(choices),rng.randint(2,5)):
         c[k]=rng.choice(choices[k])
     # Preserve core field-only neural motion and endogenous evolution; ablations are separate.
-    c.update(affinity=0,chemotaxis=0,controller_mode=0,perturb='none',intervention_tick=0,target_mode=0,slot=0)
+    c.update(affinity=0,chemotaxis=0,perturb='none',intervention_tick=0,target_mode=0,slot=0)
     return c
 
 
@@ -94,12 +143,33 @@ def candidate(base,index,archive,rng,seen,seed_policy='vary',exploration='wide')
         if exploration=='wide' and (index<=len(REGIMES) or rng.random()<.65):
             label,delta=REGIMES[(index-1)%len(REGIMES)]
             c=base|delta
-            if index>len(REGIMES):c=mutate(c,rng)
+            if index<=len(REGIMES):
+                # One stratum per regime with a coprime permutation for the
+                # second axis. Neither axis is pinned by a regime.
+                n=len(REGIMES)
+                c['move_cost']=4+(index-1)
+                c['memory_percent']=60+5*((3*(index-1))%n)+rng.randrange(5)
+            else:
+                c=mutate(c,rng)
         else:
             if archive and rng.random()<.7:parent=rng.choice(sorted(archive.values(),key=lambda r:r['id']))
             c=mutate(parent['config'] if parent else base,rng);label='Archive variation' if parent else 'Template variation'
         if seed_policy=='vary':c['seed']=rng.randrange(2147483648)
-    def key(c):return tuple(sorted((k,v) for k,v in c.items() if k not in ('adapters','record_snapshots')))
+    # Keep explicit genome allocation and inheritance policy fixed across trials.
+    c.update(genome_groups=base.get('genome_groups',0),founder_mode=base.get('founder_mode',0),controller_mode=base.get('controller_mode',0))
+    if c['controller_mode']!=0:
+        for name in ('mutation_budget','mutation_step','trait_mutation','mutation_rate'):
+            c[name]=base[name]
+    if c['controller_mode']==1 and not base.get('immigration_period'):
+        c['immigration_period']=0
+    def key(c):
+        ignore={'adapters','record_snapshots','seed'}
+        if c.get('native_fields'):ignore.update(('smooth_transport','morphogen_scale'))
+        if c.get('mutation_budget',-1)>=0:ignore.add('mutation_rate')
+        if c.get('controller_mode')!=0:ignore.update(('mutation_budget','mutation_rate','mutation_step','trait_mutation'))
+        if not c.get('polar_signals'):ignore.update(('alignment_strength','polar_turn','polar_decay'))
+        if not c.get('donation'):ignore.update(('reserve_diff','reserve_decay'))
+        return tuple(sorted((k,v) for k,v in c.items() if k not in ignore))
     # Guard against identical proposals, including fixed-seed searches.
     for _ in range(32):
         if key(c) not in seen:break
@@ -122,13 +192,15 @@ def representative_rows(archive,limit=24):
     return chosen
 
 
-def run_trial(engine,folder,index,adapter,config,parent,timeout,cancel=None):
+def run_trial(engine,folder,index,adapter,config,parent,timeout,cancel=None,checkpoint=False):
     trial=folder/f'trial-{index:04d}';trial.mkdir();out=trial/'out';out.mkdir();log=trial/'simulation.log'
     # Config is directly importable for the three-world UI. Trial itself uses one world.
     c=config|{'adapters':f'{adapter},{adapter},{adapter}'}
     (trial/'config.json').write_text(json.dumps(c,indent=2),encoding='utf-8')
     args=launch.engine_args(engine,c,[adapter],out)+["--final-only-files"]
     args.remove('--verify-weights')
+    args.append('--hash-genomes')
+    if checkpoint:args.extend(['--checkpoint',str(trial/'world.flcp')])
     row={'id':index,'parent':parent,'adapter':adapter,'path':trial.name,'config':c}
     try:
         with log.open('wb') as f:
@@ -143,6 +215,8 @@ def run_trial(engine,folder,index,adapter,config,parent,timeout,cancel=None):
             finally:launch.stop_process(proc)
         frame=launch.read_frame(out)
         if code or not frame:raise RuntimeError(f'engine exit {code}; inspect simulation.log')
+        row.update(state_hash=frame['worlds'][0]['state_hash'],genome_hash=frame.get('final_genome_hash'))
+        if checkpoint:row['checkpoint']='world.flcp'
         records=read_records(log)
         row.update(score(c,frame,records),status='complete')
         row.update(morphology_study.measure(iter_records(log),c['grid']))
@@ -184,6 +258,7 @@ def run_trial(engine,folder,index,adapter,config,parent,timeout,cancel=None):
         row['descriptor']=[min(5,int(max(0,v)*6)) for v in (profile['dense_fraction'],profile['void_fraction_4'],row['features'][3],row['features'][5])]
         from preview import write_preview
         write_preview(trial/'preview.png',frame['worlds'][0]['points'],c['grid'])
+        write_motion_preview(log,trial/'motion.svg',c['grid'])
     except Exception as e:
         row.update(valid=False,status='failed',error=str(e))
     (trial/'result.json').write_text(json.dumps(row,indent=2),encoding='utf-8');return row
@@ -228,6 +303,13 @@ def thumbnail(folder,row):
     except (KeyError,TypeError,ValueError,ZeroDivisionError):return ''
 
 
+def archive_links(folder,row):
+    name=html.escape(row['path']);base=folder/row['path'];links=[f'<a href="{name}/config.json" download>Replay config</a>',f'<a href="{name}/result.json">Metrics</a>']
+    if (base/'motion.svg').is_file():links.append(f'<a href="{name}/motion.svg">Motion preview</a>')
+    if (base/'world.flcp').is_file():links.append(f'<a href="{name}/world.flcp" download>Exact checkpoint</a>')
+    return ' · '.join(links)
+
+
 def write_archive(folder,rows,archive):
     (folder/'results.json').write_text(json.dumps(rows,indent=2),encoding='utf-8')
     champs=representative_rows(archive,limit=24)
@@ -237,25 +319,41 @@ def write_archive(folder,rows,archive):
         wr=csv.DictWriter(f,fieldnames=fields,extrasaction='ignore');wr.writeheader();wr.writerows(rows)
     cards=[]
     for row in champs:
-        name=html.escape(row['path']);cards.append(f'<article>{thumbnail(folder,row)}<h2>#{row["id"]:04d} · {row["score"]:.3f}</h2><p>{row["population"]:,} cells · Gen {row["generation"]} · {row["ticks_per_second"]:.1f} t/s</p><p>Background {row.get("background_coverage",0):.1%} · dense groups {row.get("dense_fraction",0):.1%}</p><p>Seed {row["config"]["seed"]} · {html.escape(row.get("search_regime",""))} · bin {row["descriptor"]}</p><a href="{name}/config.json" download>Replay config</a> · <a href="{name}/result.json">Metrics</a></article>')
-    page='<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>FLUTTER discovery archive</title><style>body{font:14px system-ui;background:#0b1016;color:#d7e4e8;margin:24px}h1{font-size:26px}h2{font-size:15px}p{color:#a7b7c1;margin:8px 0}main{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}article{background:#131e28;border:1px solid #2b404a;padding:12px;border-radius:8px}svg,.preview{width:100%;border-radius:4px;image-rendering:auto}a{color:#80ead1}</style><h1>FLUTTER · Discovery archive</h1>'+f'<p>{len(rows)} attempts · {len(archive)} retained phenotype niches · {len(champs)} shown · final snapshots only. Heuristic screening for mixed-density worlds and persistence; optical thumbnails are not membrane validation.</p><p>Import a replay config in the observatory, choose three adapter indices, set an intervention and start a matched experiment. Close the search first if using the same GPU.</p><p><a href="results.csv">All results (CSV)</a> · <a href="archive.json">Archive (JSON)</a></p><main>'+(''.join(cards) if cards else '<p>No eligible candidates yet.</p>')+'</main>'
-    attempts=''.join(f'<tr><td>#{r["id"]:04d}</td><td>{html.escape(r.get("search_regime",""))}</td><td>{r["config"]["seed"]}</td><td>{html.escape(r.get("archive_decision",r["status"]))}</td><td><a href="{html.escape(r["path"])}/config.json">config</a> · <a href="{html.escape(r["path"])}/result.json">metrics</a></td></tr>' for r in rows)
+        links=archive_links(folder,row);cards.append(f'<article>{thumbnail(folder,row)}<h2>#{row["id"]:04d} · {row["score"]:.3f}</h2><p>{row["population"]:,} cells · Gen {row["generation"]} · {row["ticks_per_second"]:.1f} t/s</p><p>Background {row.get("background_coverage",0):.1%} · dense groups {row.get("dense_fraction",0):.1%}</p><p>Seed {row["config"]["seed"]} · {html.escape(row.get("search_regime",""))} · bin {row["descriptor"]}</p>{links}</article>')
+    page='<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>FLUTTER discovery archive</title><style>body{font:14px system-ui;background:#0b1016;color:#d7e4e8;margin:24px}h1{font-size:26px}h2{font-size:15px}p{color:#a7b7c1;margin:8px 0}main{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}article{background:#131e28;border:1px solid #2b404a;padding:12px;border-radius:8px}svg,.preview{width:100%;border-radius:4px;image-rendering:auto}a{color:#80ead1}</style><h1>FLUTTER · Discovery archive</h1>'+f'<p>{len(rows)} attempts · {len(archive)} retained phenotype niches · {len(champs)} shown · final snapshots only. Heuristic screening for mixed-density worlds and persistence; optical thumbnails are not membrane validation.</p><p>Import a replay config in the observatory, choose three adapter indices, set an intervention and start a matched experiment. Close the search first if using the same GPU.</p><p><a href="results.csv">All results (CSV)</a> · <a href="archive.json">Archive (JSON)</a> · <a href="search.json">Build and search manifest</a></p><main>'+(''.join(cards) if cards else '<p>No eligible candidates yet.</p>')+'</main>'
+    attempts=''.join(f'<tr><td>#{r["id"]:04d}</td><td>{html.escape(r.get("search_regime",""))}</td><td>{r["config"]["seed"]}</td><td>{html.escape(r.get("archive_decision",r["status"]))}</td><td>{archive_links(folder,r)}</td></tr>' for r in rows)
     page+='<h2>All attempts</h2><table style="width:100%;text-align:left;border-spacing:12px 6px"><thead><tr><th>Trial</th><th>Regime</th><th>Seed</th><th>Disposition</th><th>Files</th></tr></thead><tbody>'+attempts+'</tbody></table>'
     (folder/'atlas.html').write_text(page,encoding='utf-8')
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--engine',type=Path,default=ROOT/'target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe');p.add_argument('--adapters',default='auto');p.add_argument('--trials',type=int,default=12);p.add_argument('--ticks',type=int,default=8000);p.add_argument('--every',type=int,default=250);p.add_argument('--seed',type=int,default=42);p.add_argument('--search-seed',type=int,default=701);p.add_argument('--seed-policy',choices=('vary','fixed'),default='vary');p.add_argument('--exploration',choices=('wide','focused'),default='wide');p.add_argument('--timeout',type=int,default=1800);p.add_argument('--base',type=Path);p.add_argument('--output',type=Path);p.add_argument('--grid',type=int);p.add_argument('--initial',type=int);p.add_argument('--capacity',type=int);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--checkpoints',action='store_true',help='Keep exact world A per trial (large)')
+    p.add_argument('--resume-search',type=Path,help='Extend a compatible completed search')
+    p.add_argument('--engine',type=Path,default=ROOT/'target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe');p.add_argument('--adapters',default='auto');p.add_argument('--trials',type=int,default=12);p.add_argument('--ticks',type=int,default=8000);p.add_argument('--every',type=int,default=250);p.add_argument('--seed',type=int,default=42);p.add_argument('--search-seed',type=int,default=701);p.add_argument('--seed-policy',choices=('vary','fixed'),default='vary');p.add_argument('--exploration',choices=('wide','focused'),default='wide');p.add_argument('--timeout',type=int,default=1800);p.add_argument('--base',type=Path);p.add_argument('--output',type=Path);p.add_argument('--grid',type=int);p.add_argument('--initial',type=int);p.add_argument('--capacity',type=int);a=p.parse_args()
     if not 1<=a.trials<=10000 or a.timeout<1 or a.every<1 or a.ticks//a.every<4:p.error('Require 1..10000 trials, positive timeout and at least four analysis intervals.')
     engine=str(a.engine.resolve(strict=True));listing=subprocess.run([engine,'--list-adapters'],cwd=ROOT,capture_output=True,text=True,check=True);found=launch.parse_adapters(listing.stdout+'\n'+listing.stderr)
     ids=[launch.choose_adapters(found)[0]] if a.adapters=='auto' else list(dict.fromkeys(int(v) for v in a.adapters.split(',')))
     for i in ids:launch.choose_adapters(found,f'{i},{i},{i}')
-    base=launch.TEMPLATE.copy()
+    base=launch.REFERENCE_TEMPLATE.copy()
     if a.base:
         obj=json.loads(a.base.read_text(encoding='utf-8'));base.update({k:v for k,v in obj.items() if k in launch.DEFAULT})
-    base.update({k:getattr(a,k) for k in ('grid','initial','capacity') if getattr(a,k) is not None});base.update(ticks=a.ticks,every=a.every,seed=a.seed,perturb='none',intervention_tick=0,target_mode=0,slot=0,controller_mode=0,affinity=0,chemotaxis=0,adapters=f'{ids[0]},{ids[0]},{ids[0]}');launch.validate(base,found)
-    folder=(a.output or ROOT/'discovery'/datetime.now().strftime('%Y%m%d-%H%M%S-%f')).resolve();folder.mkdir(parents=True,exist_ok=False);rng=random.Random(a.search_seed);archive={};rows=[];seen=set();cancel=threading.Event()
-    (folder/'search.json').write_text(json.dumps({'base':base,'search_seed':a.search_seed,'adapters':ids,'trials':a.trials,'seed_policy':a.seed_policy,'exploration':a.exploration,'descriptor':'12 normalized numeric features, nearest phenotype RMS distance', 'novelty_radius':NOVELTY_RADIUS,'score':'heuristic-v2 mixed-density + activity + retention'},indent=2),encoding='utf-8')
+    base.update({k:getattr(a,k) for k in ('grid','initial','capacity') if getattr(a,k) is not None});base.update(ticks=a.ticks,every=a.every,seed=a.seed,perturb='none',intervention_tick=0,target_mode=0,slot=0,affinity=0,chemotaxis=0,adapters=f'{ids[0]},{ids[0]},{ids[0]}');launch.validate(base,found)
+    folder=(a.resume_search or a.output or ROOT/'discovery'/datetime.now().strftime('%Y%m%d-%H%M%S-%f')).resolve();rng=random.Random(a.search_seed);archive={};rows=[];seen=set();cancel=threading.Event()
+    import hashlib
+    manifest=dict(base=base,search_seed=a.search_seed,adapters=ids,seed_policy=a.seed_policy,
+                  exploration=a.exploration,checkpoints=a.checkpoints,novelty_radius=NOVELTY_RADIUS,
+                  engine_sha256=hashlib.sha256(Path(engine).read_bytes()).hexdigest(),
+                  search_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+    if a.resume_search:
+        previous=json.loads((folder/'search.json').read_text(encoding='utf-8'))
+        planned=previous.pop('trials')
+        if a.trials<planned or any(int(t.name[6:])>=a.trials for t in folder.glob('trial-*') if t.name[6:].isdigit()):
+            p.error('Resume requires at least the previous trial count')
+        if previous!=manifest:p.error('Search parameters or build changed')
+    else:
+        folder.mkdir(parents=True,exist_ok=False)
+        (folder/'search.json').write_text(json.dumps(manifest|dict(trials=a.trials),indent=2),encoding='utf-8')
     print('Discovery output:',folder,flush=True)
     # Synchronous rounds keep candidate selection independent of GPU completion order.
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(ids)) as pool:
@@ -264,10 +362,25 @@ def main():
                 jobs=[]
                 for j,adapter in enumerate(ids[:a.trials-offset]):
                     i=offset+j;c,parent,label=candidate(base,i,archive,rng,seen,a.seed_policy,a.exploration)
-                    jobs.append((label,pool.submit(run_trial,engine,folder,i,adapter,c,parent['id'] if parent else None,a.timeout,cancel)))
+                    trial=folder/f'trial-{i:04d}'
+                    if a.resume_search and trial.exists():
+                        if not (trial/'result.json').exists():
+                            p.error(f'Incomplete trial {i}. Preserve its files outside the search folder before retrying.')
+                        row=json.loads((trial/'result.json').read_text(encoding='utf-8'))
+                        if row['config']!=c|{'adapters':f'{adapter},{adapter},{adapter}'}:
+                            p.error(f'Replayed configuration differs at {i}')
+                        row['search_regime']=label
+                        jobs.append((label,row))
+                    else:
+                        jobs.append((label,pool.submit(run_trial,engine,folder,i,adapter,c,parent['id'] if parent else None,a.timeout,cancel,a.checkpoints)))
                 for label,job in jobs:
+                    if isinstance(job,dict):
+                        rows.append(job)
+                        archive_update(archive,job)
+                        continue
                     row=job.result();row['search_regime']=label;rows.append(row);archive_update(archive,row);(folder/row['path']/'result.json').write_text(json.dumps(row,indent=2),encoding='utf-8');print(f"Trial {row['id']:04d}: {row['status']} score={row.get('score','n/a')} archive={len(archive)}",flush=True)
-                write_archive(folder,rows,archive)
+                if any(not isinstance(job,dict) for _,job in jobs) or offset+len(jobs)==a.trials:
+                    write_archive(folder,rows,archive)
         except KeyboardInterrupt:
             cancel.set();print("Cancelling active trials; completed results retained.",flush=True)
     print('Open',folder/'atlas.html',flush=True)

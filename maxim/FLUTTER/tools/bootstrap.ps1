@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Observatory','Study','Discover','Benchmark')][string]$Task = 'Observatory',
-    [ValidateSet('Structural','Polar','Peer','Cohesion','Extended','Basic')][string]$Study = 'Structural',
+    [ValidateSet('Structural','Polar','Peer','Cohesion','Extended','Basic','Reference')][string]$Study = 'Structural',
     [string]$Seeds = '42,43,101',
     [ValidateRange(1,1000)][int]$Trials = 24,
     [ValidateRange(0,2147483647)][int]$SearchSeed = 701,
@@ -12,8 +12,8 @@ param(
     [ValidateSet('8','16','32','64')][int]$HiddenSize = 16,
     [string]$Adapters = '',
     [ValidateRange(8,1024)][int]$Grid = 64,
-    [ValidateRange(1,32768)][int]$Initial = 256,
-    [ValidateRange(1,32768)][int]$Capacity = 3072,
+    [ValidateRange(1,1000000)][int]$Initial = 256,
+    [ValidateRange(1,1000000)][int]$Capacity = 3072,
     [ValidateRange(0,2147483647)][int]$Ticks = 0,
     [ValidateRange(1,2147483647)][int]$Every = 100,
     [ValidateRange(0,2147483647)][int]$Seed = 42,

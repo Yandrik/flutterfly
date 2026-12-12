@@ -54,6 +54,6 @@ class PolarChecks(unittest.TestCase):
         s=(ROOT/'src/sim.wgsl').read_text();h=(ROOT/'src/main.rs').read_text()
         self.assertIn('!is_polar_channel(c)',s);self.assertIn('cells[j].a[16]*polar/(1.0+length(polar))',s)
         self.assertIn('cfg.polar_signals==1u && cfg.alignment_strength>0u',s)
-        self.assertIn('self.mutation_budget/self.parameters() as f32',h)
-        self.assertIn('id*98u',(ROOT/'src/live.wgsl').read_text())
+        self.assertIn('self.mutation_budget/self.parameters()asf32',re.sub(r'\s+','',h))
+        self.assertIn('id*CELL_STRIDE_WORDS',(ROOT/'src/live.wgsl').read_text())
 if __name__=='__main__':unittest.main(verbosity=2)

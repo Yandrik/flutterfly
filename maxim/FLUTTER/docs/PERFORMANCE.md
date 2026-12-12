@@ -1,35 +1,44 @@
-# Performance checkpoint 0.16
+# GPU performance and architecture — December 2026
 
-## Current changes and measured results
+The original v0.15/v0.16 measurements remain in [BASELINE_BENCHMARKS.md](BASELINE_BENCHMARKS.md). This page describes changes measured after that baseline. Raw matched runs and build hashes are preserved in [architecture-compact.json](evidence/architecture-compact.json), [memory-final.json](evidence/memory-final.json) and [sharded-capacity.json](evidence/sharded-capacity.json).
 
-The simulation shaders and ecological configuration defaults are unchanged from v0.15. The host groups compact live readbacks on each physical adapter: A/B/C on one adapter use one submission/map/wait for the packed frame rather than three. Distinct adapters retain separate operations. This still synchronizes GPU/CPU and uses a larger combined staging region. `--ungrouped-live` restores the previous path; a small validation run compares the complete packed wire packet against the original full-state path. The benchmark includes a sixth mode, `ungrouped-live`, to isolate this optimization. Native tests and actual state/hash equivalence must be checked locally.
+## Per-pass timestamp profiling
 
-The discovery scorer streams morphology records instead of retaining every sample, and the same-density uniform references are processed one at a time. The pair search visits each occupied-bin pair once; brute-force tests check identical periodic neighbor pairs. The browser caches unchanged field rasters, uses a bounded cache for repeated uniform-reference calculations, avoids unnecessary terminal live polling and reports CPU draw time.
+Run the release engine with `--gpu-profile`. If the adapter supports `TIMESTAMP_QUERY`, the engine excludes 16 warmup ticks, records 32 ticks, and reports GPU timestamp duration per compute pass with sample counts, mean and p50/p95/p99. Timestamp reads are collected after simulation; the engine does not wait at every tick. Unsupported adapters report `enabled:false`.
 
-A synthetic portable CPU profile (8,192 cells, grid 128, 32 samples; see `CPU_PROFILE.json`) measured median pair-search time 65.67 → 57.40 ms, and peak traced Python allocation for scoring-log parsing 78.23 → 4.43 MiB. The parser-only result excludes the second streaming morphology pass, is not total process RSS, and is not a GPU or end-to-end speedup. Reproduce with `python tests/profile_cpu.py --help` (compare against v0.15 as documented by that script).
+The local RTX 4050 Vulkan adapter supports timestamp queries. A separate three-world G24 profile smoke measured H8 median pass times of 33.44 µs for `propose`, 30.18 µs for `settle`, 8.03 µs for `diffuse`, 4.93 µs for `finalize`, and 3.04–4.54 µs for the common lifecycle/field passes. Each ordinary pass had 96 samples (3 worlds × 32 ticks); conditional immigration had only 3 samples at 39.78 µs. H8 live host-readback p50/p95/p99 was 1.49/33.81/33.81 ms and analytical readback was 1.49/2.88/2.88 ms. H16 live readback was 6.36/38.77/38.77 ms and analytical readback 2.97/4.76/4.76 ms. These short profiles show tail latency; use repeated matched runs for stronger latency claims. See the raw per-pass distributions in the evidence JSON.
 
-## Previous checkpoint (0.15)
+## Lossless cell record layout
 
-## Behavior contract
-Both WGSL shader files are byte-identical to 0.14. Ecology defaults, neural architecture, seed and tick ordering are preserved by design. Independent worlds sharing a GPU are encoded into one command buffer per tick rather than one each. Distinct adapters remain separate. Cross-version GPU state equality has not been tested here; final state/genome hashes in the benchmark provide a local check of alternate host paths, not a proof of cross-version equivalence.
+Canonical host snapshots and FLCP01 checkpoints remain 392 bytes per cell. The device record can omit unused recurrent lanes while compacting and expanding each record at readback or upload:
 
-## Interactive transport
-The manager opens a loopback TCP listener with a random producer token. Frames consist of kind byte, little-endian length and payload. One latest analytics JSON and one compact FLV1 binary live frame are retained per run. A maximum frame size is enforced. The synchronous transport can still backpressure; this is not zero-copy or asynchronous GPU readback. Interactive snapshots are throttled to at least 750 ms apart in addition to the tick interval unless recording is enabled; early intervention, pause and final samples bypass this. Sampled diagnostics and group tracking can therefore differ even for identical physics. Recording saves the latest analytical JSON and summary logs, not a sequence of full frames or checkpoints. Config, control flags, logs, final performance report and small GPU smoke-test artifacts still use disk. Export before restarting or closing the manager. Study/discovery retains exact tick summaries and final frame. Live payload stays at 48 bytes per slot.
+|Width|Device stride|Default|G128 median throughput|GPU allocation across three worlds|Change vs full|
+|---|---:|---|---:|---:|---:|
+|H8|168 B|Compact|611.37 ticks/s|116,453,976 B|+18.05% throughput; −6.62% allocation|
+|H16|200 B|Full; compact is opt-in|331.60 ticks/s|228,520,536 B|−8.00% throughput; −3.00% allocation|
 
-## Host and rendering changes
-- Grouped same-adapter submissions; `--legacy-submit` switches back for matched tests.
-- Direct cell decoding instead of duplicate full cell-vector allocation. Hidden-state serialization uses fixed inline storage.
-- Final genome comparisons stream 4 MiB chunks rather than reading three full arrays at once. Pairwise byte equality is preserved; optional FNV digest for benchmark comparison.
-- Control-file polling at 50 ms, browser playback buffer capped at 12 instead of 64, cached interpolation pairs, hidden-tab polling suspended. Neighbor-link analysis only runs when enabled.
-- Soft overview uses subpixel coverage approximation for biological points. Motion coherence uses local velocity-vector agreement and sample count. Tracked groups colors actual detected density components and highlights persistent IDs. Both are sampled analytics, not physical bonds, and do not affect the engine.
+Each arm had one excluded 64-tick warmup and three alternating, isolated 800-tick repetitions on adapter 0. All full and compact outcomes had identical state and full-genome hashes: H8 `b0bdd830382444ab` / `f3fcc0131c01a1ee`; H16 `4ea65087fe17ff3f` / `41271a96c14bab0e`. Quick live-packet comparisons were byte-identical. Compact H16 is not the default because it regressed throughput. The refreshed run changed H8 from +15.71% to +18.05% and H16 from −9.17% to −8.00%, so these are run-specific medians rather than a stable forecast.
 
-## Benchmark
-Stop other workloads on the same GPU. Run:
+Compact state does not change slot order, fields, identities, RNG addresses, genome arithmetic, or the 48-byte-per-slot FLV1 wire. Packed or quantized weights remain separate, unimplemented experiments.
 
-```powershell
-.\Start-FLUTTER.cmd -Task Benchmark -Grid 128 -Initial 6144 -Capacity 12288 -HiddenSize 8 -Ticks 4000 -Every 200 -Repeat 1
-```
+## Asynchronous readback rings and memory
 
-Compare headless, legacy full-record live readback, packed file live readback, packed in-memory stream, per-world legacy submission, and ungrouped live readback. All three worlds use the same adapter and no intervention. Exact tick-based analytics retained. Check `all_complete`, `compared_state_hash_match`, `median_ticks_per_second` in summary.json; results.csv contains timings, bytes and submissions. Benchmark runs without browser, and stage timing is CPU wall time including waits, not GPU timestamps. No speedup claimed until measured on hardware.
+Live, analytical and other copies use separate six-slot staging rings keyed by copy size and class. `map_async` starts immediately after the copy submission. Live samples can remain pending for up to two frames; analytical snapshots schedule across all worlds before retirement. Rings stop growing at six busy slots and fail with an explicit bounded-queue message if the consumer does not retire pending work.
 
-Future work: GPU timestamps, asynchronous double-buffered readback, smaller analytical binary summaries, GPU-side reductions, active-slot compaction, coalesced neural layouts and weight sharding. Treat any simulation arithmetic changes as separate controlled experiments.
+Readback p50/p95/p99 measures host time from scheduling the mapped copy until completion. It includes queue delay and CPU waiting; it is not GPU kernel time. One H8 4,000-tick memory sample on G128 reproduced the preserved `ea90bbff1bd3b86a` state and `7677a548a001217d` genome hashes, reported 2,405.90 ticks/s, 289,107,968 B peak working set, 1,954 MiB maximum sampled board usage, 38,817,992 B engine buffer allocation and 9,977,856 B staging allocation. It is one current-build observation, not a before/after improvement claim.
+
+Engine buffer totals exclude driver heaps and other applications. Staging bytes are reported separately. The manager's streamed frames are still host-serialized JSON; the 48-byte FLV1 live packet remains unchanged.
+
+## Genome shards and capacity
+
+When the logical genome exceeds one adapter binding, the shader accesses two adjacent FP32 genome storage bindings through deterministic logical offsets. The full genome remains a contiguous logical sequence for checkpoint files, FNV digest and intervention indexing. A shader with one shard compiles direct accessors; the additional branch is used only for two-shard worlds. Current limit is two storage bindings, each bounded by the selected adapter's reported storage-buffer and buffer-size limits. Cells, fields, reductions, births and live staging each still need to fit a single binding. The software limit is 1,000,000 slots, not a guarantee that every width or adapter can allocate that capacity.
+
+The local RTX 4050 Vulkan run at H8/capacity 840,000 used two shards for 2.171 GB of logical genomes. It allocated 2.360 GB of GPU buffers and 147.8 MB of staging, completed tick 1, and produced state/genome hashes `ee306602f4e3d8d6` / `328ee931f94c60d8`. This validates the sharded allocation and logical read/hash path; it is not a speed or long-run biology result. H16/H32/H64 support is subject to the same 4 GiB aggregate genome ceiling and per-buffer constraints.
+
+## Not adopted
+
+- Tick batch defaults stay at 1. Existing matched batch-8 evidence did not establish a throughput gain.
+- No GPU-side reduction, persistent uniform buffer, scan allocation or active-cell compaction change has been adopted. First use measured pass/CPU timings to identify its target bottleneck.
+- Prefix-scan allocation changes lifecycle outcomes and must be treated as an ecological experiment.
+- Quantization remains separate from lossless state compaction and requires FP32 controls over multiple evolutionary cycles.
+- No server results exist yet. See the EPYC/R9700 plan in [ROADMAP.md](ROADMAP.md).

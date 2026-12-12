@@ -1,12 +1,12 @@
 """Simulation configuration schema and reproducible historical templates."""
 SCHEMA = {
     'grid': (int,8,1024,64,'Field resolution'),
-    'initial': (int,1,32768,256,'Founding cells / world'),
-    'capacity': (int,1,32768,3072,'Cell capacity / world'),
+    'initial': (int,1,1000000,256,'Founding cells / world'),
+    'capacity': (int,1,1000000,3072,'Cell capacity / world'),
     'ticks': (int,0,2147483647,100000,'Tick limit (0 = until stopped)'),
     'every': (int,1,2147483647,100,'Snapshot interval'),
     'seed': (int,0,2147483647,42,'Random seed'),
-    'slot': (int,0,32767,0,'Perturbed founding slot'),
+    'slot': (int,0,999999,0,'Perturbed founding slot'),
     'delta': (float,-0.1,0.1,0.001,'Perturbation magnitude'),
     'supply': (int,0,400,75,'Resource supply (%)'),
     'basal': (int,1,128,10,'Basal energy cost'),
@@ -57,7 +57,10 @@ SCHEMA = {
     'native_fields': (int,0,1,0,'Field solver'),
     'source_count': (int,0,48,3,'Hotspot count (0 = area-scaled)'),
     'resource_decay': (int,0,4096,0,'External energy lifetime (divisor; 0 = off)'),
-    'founder_mode': (int,0,1,0,'Founder genome initialization'),
+    'founder_mode': (int,0,1,0,'Legacy founder initialization'),
+    'genome_groups': (int,0,64,0,'Distinct founding genomes (0 = unique per cell)'),
+    'medium_flow': (int,0,2,0,'Medium field (0 instant, 1 density, 2 flow)'),
+    'daughter_noise': (int,-1,100,-1,'Daughter memory noise (% amplitude, -1 resets)'),
     'mutation_budget': (float,-1,64,-1,'Expected neural mutations / birth'),
 }
 DEFAULT = {k:v[3] for k,v in SCHEMA.items()} | {'perturb':'weight','adapters':'auto','record_snapshots':False}
@@ -86,7 +89,24 @@ MORPHOLOGY = STRUCTURAL_BASELINE | dict(sensor_frame=3,hidden_size=8,brain_perio
     ambient=2, resource_decay=192, immigration_period=48, supply=120,
     niche_strength=90, chemistry_strength=65, mutation_budget=.6, source_radius=6, source_count=0)
 TEMPLATE = DEFAULT | MORPHOLOGY
+# Peer v2026-12 source uses ambient-only clonal ecology. Approximate numerical mapping
+# (1024 integer units per nominal peer energy), NOT identical physics or nutrient history.
+REFERENCE_ENV = TEMPLATE | dict(supply=0, ambient=6, resource_mode=2,
+    source_count=0, source_radius=44, source_period=3000, pulse_period=0, resource_decay=125,
+    basal=11, uptake=49, move_cost=15, crowd=0, age_cost=0, division_cost=225,
+    donation=0, immigration_period=0, birth_density=0, daughter_noise=8,
+    signal_diff=4, signal_decay=32, medium_flow=0, pressure=12, niche_strength=90,
+    affinity=0, chemotaxis=0, alignment_strength=0, polar_signals=1,
+    controller_mode=0, genome_groups=0, founder_mode=0)
+REFERENCE_TEMPLATE = REFERENCE_ENV | dict(grid=128, initial=625, capacity=5000,
+    hidden_size=16, seed=42, ticks=0, perturb='none', intervention_tick=0)
+REFERENCE_SINGLE = REFERENCE_TEMPLATE | dict(genome_groups=1, controller_mode=1,
+    mutation_budget=0, trait_mutation=0)
+
 PRESETS = [
+    ('Reference (mapped)','Peer clonal resource schedule mapped to integer FLUTTER units, with local geometry. Physics and lifecycle differ; exact native config is downloadable.', REFERENCE_TEMPLATE),
+    ('Reference · single genome','Same mapped environment, one frozen founding genome, no immigration. No intervention.', REFERENCE_SINGLE),
+    ('Reference · no custom cohesion','Single-genome reference with passive density preference, pressure and direct alignment disabled. Neural motor remains active.', REFERENCE_SINGLE | dict(niche_strength=0,pressure=0,affinity=0,chemotaxis=0,alignment_strength=0)),
     ('Morphology lab','Polar gradient motor, finite-lived resources and native density. Look for self-maintained groups separated by voids.', MORPHOLOGY),
     ('Structural fields (v0.13)','Previous native-grid ecology with Cartesian motor and unlimited external energy lifetime.', STRUCTURAL_BASELINE),
     ('Clonal founders','Identical founding genomes, distinct individual identities. Mutations and immigration remain configurable.', MORPHOLOGY | dict(founder_mode=1,immigration_period=0)),

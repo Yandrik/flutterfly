@@ -1,10 +1,13 @@
 // NPF-WGPU-6: independent neural particle field prototype. See README for deviations.
 const F: u32 = 16u;
+const MEDIUM_FLOW: u32 = 0u;
+const DAUGHTER_NOISE: i32 = -1;
 const H: u32 = 64u;
 const I: u32 = 51u;
 const O: u32 = 18u;
 const P: u32 = 8594u;
 const GENE_STRIDE: u32 = P+4u;
+const WEIGHT_SHARD_FLOATS: u32 = 0u;
 const NONE: u32 = 0xffffffffu;
 const ECAP: i32 = 4096;
 struct Params { grid: u32, cap: u32, tick: u32, seed: u32, supply: u32, basal: u32, move_cost: u32, crowd: u32, max_age: u32, mutation_rate: f32, mutation_step: f32, signal_decay: u32, resource_mode: u32, donation: u32, uptake: u32, signal_diff: u32, pressure: u32, affinity: u32, chemotaxis: u32, reach: u32, source_period: u32, source_radius: u32, reserve_diff: u32, reserve_decay: u32, morphogen_scale: u32, sensor_frame: u32, brain_period: u32, memory_percent: u32, birth_density: u32, controller_mode: u32, pulse_period: u32, signal_cost: u32, cic: u32, ambient: u32, immigration_period: u32, smooth_transport: u32, directional_signals: u32, niche_strength: u32, chemistry_strength: u32, age_cost: u32, division_cost: u32, trait_mutation: f32, polar_signals: u32, alignment_strength: u32, polar_turn: u32, polar_decay: u32, native_fields: u32, resource_decay: u32, source_count: u32 }
@@ -23,11 +26,13 @@ struct Accum {
 struct Birth { winner: atomic<u32>, target_slot: u32 }
 @group(0) @binding(0) var<uniform> cfg: Params;
 @group(0) @binding(1) var<storage,read_write> cells: array<Cell>;
-@group(0) @binding(2) var<storage,read_write> weights: array<f32>;
-@group(0) @binding(3) var<storage,read_write> old_field: array<Texel>;
-@group(0) @binding(4) var<storage,read_write> mid_field: array<Texel>;
-@group(0) @binding(5) var<storage,read_write> acc: array<Accum>;
-@group(0) @binding(6) var<storage,read_write> birth: array<Birth>;
+@group(0) @binding(2) var<storage,read_write> weights0: array<f32>;
+@group(0) @binding(3) var<storage,read_write> weights1: array<f32>;
+@group(0) @binding(4) var<storage,read_write> old_field: array<Texel>;
+@group(0) @binding(5) var<storage,read_write> mid_field: array<Texel>;
+@group(0) @binding(6) var<storage,read_write> acc: array<Accum>;
+@group(0) @binding(7) var<storage,read_write> birth: array<Birth>;
+// GENOME_ACCESSORS
 fn hash32(v: u32) -> u32 {
     var x = v; x = (x ^ (x >> 16u)) * 0x7feb352du;
     x = (x ^ (x >> 15u)) * 0x846ca68bu; return x ^ (x >> 16u);
@@ -113,11 +118,37 @@ fn native_location(j:u32)->vec3<u32> {
     let stride=select(8u,2u,j<level_offset(8u));let g=cfg.grid/stride;let id=j-level_offset(stride);
     return vec3<u32>(id%g,id/g,stride);
 }
+// Medium lanes 1..3 contain density and signed velocity sums. Transport
+// uses integer periodic edge flux, then loses 1/8 (away from zero).
+fn carry_medium(j:u32,x:u32,y:u32,c:u32)->i32 {
+    // Keep both operands nonnegative even at the seam. Negative remainder
+    // in the signed index path gave incorrect neighbors on a 12-wide level.
+    let g=cfg.grid/2u;
+    let row=level_offset(2u)+y*g;
+    let col=level_offset(2u)+x;
+    let west=row+(x+g-1u)%g;
+    let east=row+(x+1u)%g;
+    let north=col+((y+g-1u)%g)*g;
+    let south=col+((y+1u)%g)*g;
+    let v=old_field[j].v[c];
+    let z=v-4*(v/16)+old_field[west].v[c]/16+old_field[east].v[c]/16
+        +old_field[north].v[c]/16+old_field[south].v[c]/16;
+    let loss=(abs(z)+7)/8;
+    return z-select(-loss,loss,z>=0);
+}
 fn native_diffuse(j:u32) {
     let loc=native_location(j);let x=i32(loc.x);let y=i32(loc.y);let stride=loc.z;
     if stride==2u && cfg.sensor_frame==3u {
-        let fx=x*2;let fy=y*2;
-        mid_field[j].v[1]=old_field[wrap_index(fx,fy)].v[1]+old_field[wrap_index(fx+1,fy)].v[1]+old_field[wrap_index(fx,fy+1)].v[1]+old_field[wrap_index(fx+1,fy+1)].v[1];
+        if MEDIUM_FLOW>0u {
+            mid_field[j].v[1]=carry_medium(j,loc.x,loc.y,1u);
+            if MEDIUM_FLOW==2u {
+                mid_field[j].v[2]=carry_medium(j,loc.x,loc.y,2u);
+                mid_field[j].v[3]=carry_medium(j,loc.x,loc.y,3u);
+            }
+        } else {
+            let fx=x*2;let fy=y*2;
+            mid_field[j].v[1]=old_field[wrap_index(fx,fy)].v[1]+old_field[wrap_index(fx+1,fy)].v[1]+old_field[wrap_index(fx,fy+1)].v[1]+old_field[wrap_index(fx+1,fy+1)].v[1];
+        }
     }
     let n=level_index(x,y-1,stride);let s=level_index(x,y+1,stride);let w=level_index(x-1,y,stride);let e=level_index(x+1,y,stride);
     for(var c=6u;c<=14u;c++){
@@ -136,6 +167,18 @@ fn polar_axis(j:u32)->vec2<f32> {return unit_or(vec2<f32>(cells[j].polarity_x,ce
 // Keep the vector direction intact at high concentrations: unlike scalar RNN
 // observations, this pair is not independently clamped before normalization.
 fn polar_texel(id:u32)->vec2<f32> {return vec2<f32>(f32(mid_field[id].v[13]),f32(mid_field[id].v[14]))/512.0;}
+// Interpolate momentum and mass together before normalizing. The floor
+// reduces the influence of vanishing traces. No passive velocity force.
+fn sample_flow(pos:vec2<f32>)->vec2<f32> {
+    let fp=level_footprint(pos,2u);
+    var flow=vec3<f32>(0.0);
+    for(var k=0u;k<4u;k++){
+        let j=fp.ids[k];
+        let weight=f32(portion(256u,fp,k))/256.0;
+        flow+=weight*vec3<f32>(f32(mid_field[j].v[2]),f32(mid_field[j].v[3]),f32(mid_field[j].v[1]));
+    }
+    return flow.xy/max(2048.0,flow.z);
+}
 fn sample_polar(pos:vec2<f32>)->vec2<f32> {
     let p=floor(pos);let q=fract(pos);let x=i32(p.x);let y=i32(p.y);
     let a=polar_texel(wrap_index(x,y));let b=polar_texel(wrap_index(x+1,y));
@@ -164,13 +207,13 @@ fn field_slope(pos: vec2<f32>, channel_id: u32, radius: f32) -> vec2<f32> {
 // Independent genes, inherited separately from neural weights. No direct neighbor queries.
 fn traits(id:u32) -> vec4<f32> {
     let b=id*GENE_STRIDE+P;
-    return vec4<f32>(weights[b],weights[b+1u],weights[b+2u],weights[b+3u]);
+    return vec4<f32>(weight_at(b),weight_at(b+1u),weight_at(b+2u),weight_at(b+3u));
 }
 fn medium_density(pos:vec2<f32>)->f32 {
     let v=pos*0.5;let p=floor(v);let q=fract(v);let x=i32(p.x);let y=i32(p.y);
     let a=f32(mid_field[level_index(x,y,2u)].v[1]);let b=f32(mid_field[level_index(x+1,y,2u)].v[1]);
     let c=f32(mid_field[level_index(x,y+1,2u)].v[1]);let d=f32(mid_field[level_index(x+1,y+1,2u)].v[1]);
-    return mix(mix(a,b,q.x),mix(c,d,q.x),q.y)/(4.0*f32(density_units()));
+    return mix(mix(a,b,q.x),mix(c,d,q.x),q.y)/(4.0*f32(density_units())*select(1.0,7.0,MEDIUM_FLOW>0u));
 }
 fn density_potential(pos:vec2<f32>) -> f32 {
     let fine=local_density(pos);
@@ -346,15 +389,15 @@ fn propose(@builtin(global_invocation_id) gid: vec3<u32>) {
     if cfg.sensor_frame==3u {let axis=polar_axis(j);obs[49]=dot(vel,axis)/0.5;obs[50]=dot(vel,vec2<f32>(-axis.y,axis.x))/0.5;}
     let base=j*GENE_STRIDE; var nh: array<f32,64>;
     for(var k=0u;k<H;k++) {
-        var z=weights[base+H*(I+H)+k];
-        for(var q=0u;q<I;q++){z+=weights[base+k*I+q]*obs[q];}
-        for(var q=0u;q<H;q++){z+=weights[base+H*I+k*H+q]*cells[j].h[q];}
+        var z=weight_at(base+H*(I+H)+k);
+        for(var q=0u;q<I;q++){z+=weight_at(base+k*I+q)*obs[q];}
+        for(var q=0u;q<H;q++){z+=weight_at(base+H*I+k*H+q)*cells[j].h[q];}
         nh[k]=select(mix(cells[j].h[k],squash(z),f32(cfg.memory_percent)/100.0),squash(z),cfg.memory_percent==100u);
     }
     let outbase=base+H*(I+H+1u);
     for(var k=0u;k<O;k++){
-        var z=weights[outbase+O*H+k];
-        for(var q=0u;q<H;q++){z+=weights[outbase+k*H+q]*nh[q];}
+        var z=weight_at(outbase+O*H+k);
+        for(var q=0u;q<H;q++){z+=weight_at(outbase+k*H+q)*nh[q];}
         cells[j].a[k]=squash(z);
     }
     cells[j].h=nh;
@@ -417,7 +460,8 @@ fn settle(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Neural output 16 is a signed susceptibility, not compulsory flocking.
     // No external target direction or partner identity. Old field is immutable during settle.
     if cfg.polar_signals==1u && cfg.alignment_strength>0u {
-        let polar=sample_polar(pos);
+        var polar=sample_polar(pos);
+        if MEDIUM_FLOW==2u {polar=sample_flow(pos);}
         velocity=clamp(velocity+0.0025*f32(cfg.alignment_strength)*cells[j].a[16]*polar/(1.0+length(polar)),vec2<f32>(-0.5),vec2<f32>(0.5));
     }
     if cfg.sensor_frame==3u {velocity=velocity/max(1.0,length(velocity)/0.5);}
@@ -506,11 +550,19 @@ fn spawn(@builtin(global_invocation_id) gid: vec3<u32>) {
     child.x=wrap_pos(child.x+(rand01(key^91u)-0.5)*1.0);
     child.y=wrap_pos(child.y+(rand01(key^173u)-0.5)*1.0);
     child.born=cfg.tick+1u;child.age=0u;child.generation+=1u;child.demand=0u;
-    for(var k=0u;k<H;k++){child.h[k]=0.0;}
+    // Experimental inheritance. A separate random stream leaves mutation
+    // draws unchanged. Only the daughter receives the bounded perturbation.
+    for(var k=0u;k<H;k++){
+        if DAUGHTER_NOISE < 0 {child.h[k]=0.0;}
+        else if DAUGHTER_NOISE > 0 {
+            let noise=2.0*rand01(key ^ hash32(0xd4710000u+k))-1.0;
+            child.h[k]=clamp(child.h[k]+noise*f32(DAUGHTER_NOISE)*0.01,-1.0,1.0);
+        }
+    }
     for(var k=0u;k<O;k++){child.a[k]=0.0;}
     cells[dst]=child;
     for(var k=0u;k<P;k++){
-        let r=hash32(key^hash32(k+1u));var w=weights[j*GENE_STRIDE+k];
+        let r=hash32(key^hash32(k+1u));var w=weight_at(j*GENE_STRIDE+k);
         if cfg.controller_mode==2u {
             // Fresh random offspring: same initialization bounds, no inherited weights.
             var scale=0.0;
@@ -519,9 +571,9 @@ fn spawn(@builtin(global_invocation_id) gid: vec3<u32>) {
             else if k>=H*(I+H+1u) && k<H*(I+H+1u)+O*H {scale=inverseSqrt(f32(H));}
             w=(2.0*rand01(r)-1.0)*scale;
         } else if cfg.controller_mode==0u && rand01(r)<cfg.mutation_rate {w=clamp(w+(rand01(r^0xa531u)-0.5)*cfg.mutation_step,-2.0,2.0);}
-        weights[dst*GENE_STRIDE+k]=w;
+        weight_store(dst*GENE_STRIDE+k,w);
     }
-    for(var k=0u;k<4u;k++){let r=rand01(key^hash32(0x5e71u+k));var gene=weights[j*GENE_STRIDE+P+k];if cfg.controller_mode==2u {gene=2.0*r-1.0;}else if cfg.controller_mode==0u {gene=clamp(gene+(2.0*r-1.0)*cfg.trait_mutation,-1.0,1.0);}weights[dst*GENE_STRIDE+P+k]=gene;}
+    for(var k=0u;k<4u;k++){let r=rand01(key^hash32(0x5e71u+k));var gene=weight_at(j*GENE_STRIDE+P+k);if cfg.controller_mode==2u {gene=2.0*r-1.0;}else if cfg.controller_mode==0u {gene=clamp(gene+(2.0*r-1.0)*cfg.trait_mutation,-1.0,1.0);}weight_store(dst*GENE_STRIDE+P+k,gene);}
 }
 // Optional external founder injection. Separate from reproduction counters.
 // Each successful arrival adds exactly 2048 external energy units. No preferential placement.
@@ -543,21 +595,42 @@ fn immigrate(@builtin(global_invocation_id) gid:vec3<u32>) {
         if k<H*I {scale=inverseSqrt(f32(I));}
         else if k<H*(I+H) {scale=0.5*inverseSqrt(f32(H));}
         else if k>=H*(I+H+1u) && k<H*(I+H+1u)+O*H {scale=inverseSqrt(f32(H));}
-        weights[dst*GENE_STRIDE+k]=(2.0*rand01(rv)-1.0)*scale;
+        weight_store(dst*GENE_STRIDE+k,(2.0*rand01(rv)-1.0)*scale);
     }
-    for(var k=0u;k<4u;k++){weights[dst*GENE_STRIDE+P+k]=2.0*rand01(key^hash32(0x5e71u+k))-1.0;}
+    for(var k=0u;k<4u;k++){weight_store(dst*GENE_STRIDE+P+k,2.0*rand01(key^hash32(0x5e71u+k))-1.0);}
 }
 @compute @workgroup_size(64)
 fn deposit(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j=gid.x;if j>=cfg.cap || cells[j].alive==0u {return;}
     let fp=footprint(vec2<f32>(cells[j].x,cells[j].y));
-    for(var k=0u;k<select(1u,4u,cfg.cic==1u);k++){atomicAdd(&acc[fp.ids[k]].density,portion(density_units(),fp,k));}
+    for(var k=0u;k<select(1u,4u,cfg.cic==1u);k++){
+        let mass=portion(density_units(),fp,k);
+        atomicAdd(&acc[fp.ids[k]].density,mass);
+        if MEDIUM_FLOW>0u {
+            // Collapse the same four fine contributions into 2x2 blocks.
+            let id=fp.ids[k];
+            let m=level_offset(2u)+(id/cfg.grid/2u)*(cfg.grid/2u)+(id%cfg.grid)/2u;
+            atomicAdd(&acc[m].density,mass);
+            if MEDIUM_FLOW==2u {
+                atomicAdd(&acc[m].signal[0],i32(round(2.0*f32(mass)*cells[j].vx)));
+                atomicAdd(&acc[m].signal[1],i32(round(2.0*f32(mass)*cells[j].vy)));
+            }
+        }
+    }
 }
 @compute @workgroup_size(64)
 fn finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j=gid.x;if j>=field_slots() {return;}
     if j>=cfg.grid*cfg.grid {
-        let stride=native_location(j).z;let limit=i32(8192u*stride*stride);
+        let loc=native_location(j);
+        let stride=loc.z;let limit=i32(8192u*stride*stride);
+        if stride==2u && MEDIUM_FLOW>0u {
+            old_field[j].v[1]=mid_field[j].v[1]+i32(atomicLoad(&acc[j].density));
+            if MEDIUM_FLOW==2u {
+                old_field[j].v[2]=mid_field[j].v[2]+atomicLoad(&acc[j].signal[0]);
+                old_field[j].v[3]=mid_field[j].v[3]+atomicLoad(&acc[j].signal[1]);
+            }
+        }
         for(var c=6u;c<=14u;c++){if signal_stride(c)==stride {old_field[j].v[c]=clamp(mid_field[j].v[c]+atomicLoad(&acc[j].signal[c-2u]),-limit,limit);}}
         return;
     }
@@ -574,7 +647,7 @@ fn commit_density(@builtin(global_invocation_id) gid:vec3<u32>) {
     old_field[j].v[1]=i32(atomicLoad(&acc[j].density));
 }
 
-// Display-only reconstruction of coarse concentrations into the fine committed view.
+// Display-only reconstruction of coarse concentrations into the fine scratch view.
 // The native grid remains authoritative and is included in exact state comparisons.
 @compute @workgroup_size(64)
 fn project_coarse(@builtin(global_invocation_id) gid:vec3<u32>){
@@ -585,6 +658,6 @@ fn project_coarse(@builtin(global_invocation_id) gid:vec3<u32>){
         let p=pos/f32(stride);let q=fract(p);let x=i32(floor(p.x));let y=i32(floor(p.y));
         let a=f32(old_field[level_index(x,y,stride)].v[c]);let b=f32(old_field[level_index(x+1,y,stride)].v[c]);
         let d=f32(old_field[level_index(x,y+1,stride)].v[c]);let e=f32(old_field[level_index(x+1,y+1,stride)].v[c]);
-        old_field[j].v[c]=i32(round(mix(mix(a,b,q.x),mix(d,e,q.x),q.y)/f32(stride*stride)));
+        mid_field[j].v[c]=i32(round(mix(mix(a,b,q.x),mix(d,e,q.x),q.y)/f32(stride*stride)));
     }
 }

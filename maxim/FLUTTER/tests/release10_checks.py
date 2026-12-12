@@ -24,7 +24,7 @@ class Checks(unittest.TestCase):
         packed=[words[i] for i in (5,7,6,0,1,2,3,4,9,8,93)]+[0]
         self.assertEqual(len(struct.pack('<12I',*packed)),48)
         self.assertEqual(packed,[5,7,6,0,1,2,3,4,9,8,93,0])
-        shader=(ROOT/'src/live.wgsl').read_text();self.assertIn('a+93u',shader);self.assertIn('id*98u',shader)
+        shader=(ROOT/'src/live.wgsl').read_text();self.assertIn('CELL_ACTION_OFFSET: u32 = 93u',shader);self.assertIn('CELL_STRIDE_WORDS: u32 = 98u',shader);self.assertIn('a+CELL_ACTION_OFFSET',shader);self.assertIn('id*CELL_STRIDE_WORDS',shader)
     def test_template(self):
         base=launch.TEMPLATE;self.assertEqual(base['directional_signals'],0)
         arms=study.arms(42,20000,200,cohesion=True);self.assertEqual(len(arms),2)

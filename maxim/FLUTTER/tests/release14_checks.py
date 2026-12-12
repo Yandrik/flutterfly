@@ -32,7 +32,7 @@ class Release14(unittest.TestCase):
         for grid,count in [(64,3),(96,7),(128,12),(192,27)]:
             ratio=(grid/64)**2;cfg=t|dict(grid=grid,initial=round(t['initial']*ratio),capacity=round(t['capacity']*ratio));launch.validate(cfg,FOUND)
             self.assertEqual(min(48,max(1,(3*grid*grid+2048)//4096)),count)
-        for cfg in [dict(resource_decay=1),dict(polar_signals=0),dict(capacity=32769),dict(source_count=49)]:
+        for cfg in [dict(resource_decay=1),dict(polar_signals=0),dict(capacity=1000001),dict(source_count=49)]:
             with self.assertRaises(ValueError):launch.validate(t|cfg,FOUND)
         old=launch.DEFAULT|launch.STRUCTURAL_BASELINE;launch.validate(old,FOUND);self.assertEqual(old['resource_decay'],0);self.assertEqual(old['source_count'],3);self.assertEqual(old['sensor_frame'],2)
         arms=study.arms(42,20000,200,structural=True);self.assertEqual(len(arms),6)

@@ -21,8 +21,8 @@ assert len(re.findall(r'\w+\s*:\s*\w+',wgsl_params))==49
 assert 'h: array<f32,64>, a: array<f32,18>' in shader
 assert 'v: array<i32,16>' in shader
 assert 'signal: array<atomic<i32>,13>' in shader
-assert 'chunks_exact(392)' in host and 'chunks_exact(64)' in host
-assert 'field_slots()*80' in host and 'field_slots()*64' in host
+assert 'const CELL_CANONICAL_BYTES: usize = 392;' in host and 'chunks_exact(CELL_CANONICAL_BYTES)' in host and 'chunks_exact(64)' in host
+assert 'field_slots()*80' in re.sub(r'\s+','',host) and 'field_slots()*64' in re.sub(r'\s+','',host)
 rng=random.Random(837)
 # Independent pool arbitration. Deposits can never fund a withdrawal in the same tick.
 for _ in range(10000):

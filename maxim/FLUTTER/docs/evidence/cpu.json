@@ -1,0 +1,22 @@
+{
+  "cells": 8192,
+  "grid": 128,
+  "samples": 32,
+  "repeat": 3,
+  "pair_set_equal": true,
+  "pair_seconds": {
+    "v15": 0.09822050000002491,
+    "v16": 0.11572280000109458
+  },
+  "log_parsing": {
+    "v15": {
+      "peak_mib": 78.226975440979,
+      "parse_seconds": 1.5589276999999129
+    },
+    "v16": {
+      "peak_mib": 4.550947189331055,
+      "parse_seconds": 2.0482784999985597
+    }
+  },
+  "notes": "Synthetic uniform population; peak Python allocation measured for scoring-log parse only. v16 streams a second pass for morphology, which is not included in these memory/time numbers. Not GPU or end-to-end throughput."
+}

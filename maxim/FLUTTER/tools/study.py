@@ -6,7 +6,17 @@ import launch, discover
 ROOT=launch.ROOT
 
 
-def arms(seed,ticks,every,extended=False,scale=None,cohesion=False,peer=False,polar=False,structural=False):
+def arms(seed,ticks,every,extended=False,scale=None,cohesion=False,peer=False,polar=False,structural=False,reference=False):
+    if reference:
+        from config import REFERENCE_SINGLE
+        base=REFERENCE_SINGLE|dict(seed=seed,ticks=ticks,every=every,perturb='none',intervention_tick=0,target_mode=0,slot=0)
+        if scale:base.update(scale)
+        return [('reference single genome',base),
+                ('no preferred-density force',base|dict(niche_strength=0)),
+                ('no pressure',base|dict(pressure=0)),
+                ('no extra cohesion',base|dict(niche_strength=0,pressure=0,alignment_strength=0,affinity=0,chemotaxis=0)),
+                ('direct alignment enabled',base|dict(alignment_strength=60)),
+                ('no inherited daughter memory',base|dict(daughter_noise=-1))]
     base=launch.TEMPLATE|dict(seed=seed,ticks=ticks,every=every,perturb='none',intervention_tick=0,target_mode=0,slot=0)
     if scale:base.update(scale)
     if structural:return [('main ecology',base),('legacy transport',base|{'native_fields':0}),('no alignment response',base|{'alignment_strength':0}),('Cartesian motor',base|{'sensor_frame':2}),('non-decaying external energy',base|{'resource_decay':0}),('clonal founders',base|{'founder_mode':1})]
@@ -35,7 +45,7 @@ def write_report(folder,rows):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--engine',type=Path,default=ROOT/'target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe');p.add_argument('--adapters',default='auto');p.add_argument('--seeds',default='42');p.add_argument('--ticks',type=int,default=20000);p.add_argument('--every',type=int,default=200);p.add_argument('--timeout',type=int,default=1800);p.add_argument('--output',type=Path);p.add_argument('--grid',type=int);p.add_argument('--initial',type=int);p.add_argument('--capacity',type=int);p.add_argument('--extended',action='store_true',help='Add five matched controls for immigration, ambient energy, coupling, transport and directional secretion');p.add_argument('--cohesion',action='store_true',help='Focused two-arm directional secretion comparison');p.add_argument('--peer',action='store_true',help='Matched ablations of new peer-inspired ecology and compact controller');p.add_argument('--polar',action='store_true',help='Matched directional field and gradient ablations');p.add_argument('--structural',action='store_true',help='Native three-grid solver versus legacy and no alignment');a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--engine',type=Path,default=ROOT/'target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe');p.add_argument('--adapters',default='auto');p.add_argument('--seeds',default='42');p.add_argument('--ticks',type=int,default=20000);p.add_argument('--every',type=int,default=200);p.add_argument('--timeout',type=int,default=1800);p.add_argument('--output',type=Path);p.add_argument('--grid',type=int);p.add_argument('--initial',type=int);p.add_argument('--capacity',type=int);p.add_argument('--extended',action='store_true',help='Add five matched controls for immigration, ambient energy, coupling, transport and directional secretion');p.add_argument('--cohesion',action='store_true',help='Focused two-arm directional secretion comparison');p.add_argument('--peer',action='store_true',help='Matched ablations of new peer-inspired ecology and compact controller');p.add_argument('--polar',action='store_true',help='Matched directional field and gradient ablations');p.add_argument('--structural',action='store_true',help='Native three-grid solver versus legacy and no alignment');p.add_argument('--reference',action='store_true',help='Frozen single-genome reference; isolate preferred density, pressure, alignment and daughter memory');a=p.parse_args()
     seeds=list(dict.fromkeys(int(x) for x in a.seeds.split(',')))
     if not seeds or any(not 0<=s<=2147483647 for s in seeds) or a.every<1 or a.ticks//a.every<4 or a.timeout<1:p.error('Require valid seeds, positive timeout and at least four sample intervals.')
     engine=str(a.engine.resolve(strict=True));listing=subprocess.run([engine,'--list-adapters'],cwd=ROOT,capture_output=True,text=True,check=True);found=launch.parse_adapters(listing.stdout+'\n'+listing.stderr)
@@ -47,9 +57,9 @@ def main():
     for seed_index,seed in enumerate(seeds):
         # Each matched seed stays on one physical adapter; never confound arm with adapter.
         adapter=ids[seed_index%len(ids)]
-        for label,c in arms(seed,a.ticks,a.every,a.extended,scale,a.cohesion,a.peer,a.polar,a.structural):
+        for label,c in arms(seed,a.ticks,a.every,a.extended,scale,a.cohesion,a.peer,a.polar,a.structural,a.reference):
             launch.validate(c|{'adapters':f'{adapter},{adapter},{adapter}'},found);jobs.append((len(jobs),adapter,label,c))
-    (folder/'protocol.json').write_text(json.dumps({'template':arms(seeds[0],a.ticks,a.every,a.extended,scale,a.cohesion,a.peer,a.polar,a.structural)[0][1],'seeds':seeds,'ticks':a.ticks,'every':a.every,'adapters':ids,'arms':[n for n,c in arms(seeds[0],a.ticks,a.every,a.extended,scale,a.cohesion,a.peer,a.polar,a.structural)],'notes':'Same seed/adapter for each matched set. No intervention or cell fitness.'},indent=2),encoding='utf-8')
+    (folder/'protocol.json').write_text(json.dumps({'template':arms(seeds[0],a.ticks,a.every,a.extended,scale,a.cohesion,a.peer,a.polar,a.structural,a.reference)[0][1],'seeds':seeds,'ticks':a.ticks,'every':a.every,'adapters':ids,'arms':[n for n,c in arms(seeds[0],a.ticks,a.every,a.extended,scale,a.cohesion,a.peer,a.polar,a.structural,a.reference)],'notes':'Same seed/adapter for each matched set. No intervention or cell fitness.'},indent=2),encoding='utf-8')
     cancel=threading.Event();rows=[]
     def worker(adapter):
         for i,_,label,c in (j for j in jobs if j[1]==adapter):

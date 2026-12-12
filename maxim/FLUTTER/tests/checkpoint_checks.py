@@ -39,8 +39,8 @@ class CheckpointChecks(unittest.TestCase):
         for i in range(100):
             c=discover.mutate(launch.TEMPLATE,random.Random(i));launch.validate(c,FOUND);self.assertEqual(c['morphogen_scale'],launch.TEMPLATE['morphogen_scale']);self.assertEqual(c['smooth_transport'],launch.TEMPLATE['smooth_transport'])
     def test_source_contract(self):
-        s=(ROOT/'src/sim.wgsl').read_text();h=(ROOT/'src/main.rs').read_text()
-        self.assertIn('level_footprint(port_pos,signal_stride(c+2u))',s);self.assertIn('native_diffuse(j)',s);self.assertIn('o.field_slots()*64',h);self.assertIn('if i==11{continue;}',h);self.assertIn('project_coarse',s)
+        s=(ROOT/'src/sim.wgsl').read_text();h=re.sub(r'\s+','',(ROOT/'src/main.rs').read_text())
+        self.assertIn('level_footprint(port_pos,signal_stride(c+2u))',s);self.assertIn('native_diffuse(j)',s);self.assertIn('o.field_slots()*64',h);self.assertIn('ifi==11{continue;}',h);self.assertIn('project_coarse',s)
         self.assertEqual(list(ROOT.glob('*.cmd')),[ROOT/'Start-FLUTTER.cmd'])
         for n in ['app.js','optics.js','morphology.js','style.css']: self.assertTrue((ROOT/'web'/n).is_file())
 if __name__=='__main__':unittest.main(verbosity=2)
