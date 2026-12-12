@@ -730,8 +730,13 @@ impl ViewerState {
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(
                                             &mut self.config.sensor_frame,
-                                            SensorFrame::Polarity,
-                                            "Polarity (Symmetric)",
+                                            SensorFrame::Bilateral,
+                                            "Bilateral (O(2) Symmetric)",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.config.sensor_frame,
+                                            SensorFrame::Polar,
+                                            "Polar (SO(2) Chiral)",
                                         );
                                         ui.selectable_value(
                                             &mut self.config.sensor_frame,

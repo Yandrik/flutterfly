@@ -39,6 +39,10 @@ pub struct Tier0Metrics {
     pub field_gini: f32,
     pub occupied_bin_fraction: f32,
     pub unique_dominant_lineages: u32,
+    /// Global polar alignment order parameter `|sum(v_i)| / sum(|v_i|) in [0, 1]`.
+    /// High values (> 0.65) identify global Vicsek flocking rivers rather than discrete organisms.
+    #[serde(default)]
+    pub polar_order: f32,
 }
 
 /// CPU-side 256x256 coarse world summary ready for Python connected-component tracking (`FLM1`).
@@ -315,6 +319,15 @@ fn build_map(engine: &SimEngine, bins: &[EvalBin]) -> EvalMap {
     lineages.sort_unstable();
     lineages.dedup();
 
+    let sum_vx: f64 = bins.iter().map(|b| f64::from(b.vx_fixed)).sum();
+    let sum_vy: f64 = bins.iter().map(|b| f64::from(b.vy_fixed)).sum();
+    let sum_speed = total(|b| b.speed_fixed) as f64;
+    let polar_order = if sum_speed > 1e-6 {
+        (sum_vx.hypot(sum_vy) / sum_speed).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+
     let metrics = Tier0Metrics {
         tick: engine.tick(),
         live_count: stats.live_count,
@@ -324,11 +337,12 @@ fn build_map(engine: &SimEngine, bins: &[EvalBin]) -> EvalMap {
         non_finite_count: stats.non_finite_count,
         // Summed over the binned cells instead of `SimStats`: those sums miss this tick's
         // daughters and are still zero right after seeding.
-        mean_speed: mean(total(|b| b.speed_fixed) as f64, cells, VEL_SCALE),
+        mean_speed: mean(sum_speed, cells, VEL_SCALE),
         mean_energy: mean(total(|b| b.energy_fixed) as f64, cells, ENERGY_SCALE),
         field_gini: gini(bins.iter().map(|b| b.count).collect()),
         occupied_bin_fraction: occupied().count() as f32 / bins.len() as f32,
         unique_dominant_lineages: lineages.len() as u32,
+        polar_order,
     };
     EvalMap {
         width: EVAL_MAP_SIZE,
@@ -473,8 +487,17 @@ mod tests {
                 assert_eq!(m.non_finite_count, 0);
                 assert_eq!(m.target_pop, 50_000);
                 let n = live.len() as f64;
-                let speed = live.iter().map(|c| f64::from(c.vel[0].hypot(c.vel[1])));
-                assert!((f64::from(m.mean_speed) - speed.sum::<f64>() / n).abs() < 1e-3);
+                let speed: f64 = live.iter().map(|c| f64::from(c.vel[0].hypot(c.vel[1]))).sum();
+                assert!((f64::from(m.mean_speed) - speed / n).abs() < 1e-3);
+                let svx: f64 = live.iter().map(|c| f64::from(c.vel[0])).sum();
+                let svy: f64 = live.iter().map(|c| f64::from(c.vel[1])).sum();
+                let want_polar = if speed > 1e-6 { svx.hypot(svy) / speed } else { 0.0 };
+                assert!(
+                    (f64::from(m.polar_order) - want_polar).abs() < 5e-3,
+                    "polar_order {} != {}",
+                    m.polar_order,
+                    want_polar
+                );
                 let energy = live.iter().map(|c| f64::from(c.energy));
                 assert!((f64::from(m.mean_energy) - energy.sum::<f64>() / n).abs() < 1e-2);
                 let occupied = bins.iter().filter(|b| !b.is_empty()).count();

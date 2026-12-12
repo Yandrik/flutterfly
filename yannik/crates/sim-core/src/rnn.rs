@@ -14,6 +14,8 @@ use crate::layout::{CELL_HIDDEN, RNN_INPUTS, RNN_OUTPUTS};
 
 /// Largest network the single-pass shader supports.
 pub const MAX_RNN_HIDDEN: u32 = 64;
+/// Default hidden neuron count for shared developmental DNA.
+pub const DEFAULT_RNN_HIDDEN: u32 = 16;
 /// Default fan-in; networks up to this size are fully connected.
 const DEFAULT_FAN_IN: u32 = 32;
 /// WebGPU guaranteed minimum `max_uniform_buffer_binding_size` (64 KiB).
@@ -37,11 +39,11 @@ pub struct RnnShape {
 }
 
 impl Default for RnnShape {
-    /// Default network shape for Commit B (will move to 16 in Commit D).
+    /// Default developmental network shape: `32 -> 16 (dense) -> 24`.
     fn default() -> Self {
         Self {
-            hidden: CELL_HIDDEN,
-            fan_in: CELL_HIDDEN,
+            hidden: DEFAULT_RNN_HIDDEN,
+            fan_in: DEFAULT_RNN_HIDDEN,
         }
     }
 }
@@ -352,15 +354,16 @@ mod tests {
     #[test]
     fn shape_limits_and_defaults() {
         let default = RnnShape::default();
-        assert_eq!(RnnShape::new(8, 0).unwrap(), default);
-        assert_eq!((default.weight_vec4s(), default.hidden_ext_words()), (104, 0));
+        assert_eq!(RnnShape::new(16, 0).unwrap(), default);
+        assert_eq!((default.weight_vec4s(), default.hidden_ext_words()), (302, 4));
+        assert_eq!(RnnShape::new(8, 0).unwrap().weight_vec4s(), 138);
         for (hidden, fan_in) in [(32, 32), (40, 32), (64, 32)] {
             assert_eq!(RnnShape::new(hidden, 0).unwrap().fan_in(), fan_in);
         }
         let dense = RnnShape::new(64, 64).unwrap();
-        assert_eq!((dense.fan_in(), dense.weight_vec4s()), (64, 1700));
+        assert_eq!((dense.fan_in(), dense.weight_vec4s()), (64, 1958));
         assert_eq!(dense.hidden_ext_words(), 28);
-        assert_eq!(RnnShape::new(64, 32).unwrap().weight_vec4s(), 1188);
+        assert_eq!(RnnShape::new(64, 32).unwrap().weight_vec4s(), 1446);
         assert!(dense.weight_vec4s() * 16 <= MAX_UNIFORM_BYTES);
         for (hidden, fan_in) in [(0, 0), (4, 0), (12, 0), (72, 0), (16, 2), (16, 6), (16, 20)] {
             assert!(RnnShape::new(hidden, fan_in).is_err(), "{hidden} {fan_in}");

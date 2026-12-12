@@ -6,8 +6,8 @@ use crate::config::{CameraState, RenderConfig, SimConfig};
 // Core Architectural Constants (must match WGSL shaders bit-for-bit)
 // ============================================================================
 
-pub const RNN_INPUTS: u32 = 24;
-pub const RNN_OUTPUTS: u32 = 16;
+pub const RNN_INPUTS: u32 = 32;
+pub const RNN_OUTPUTS: u32 = 24;
 /// Hidden activations stored inside `Cell`, which is also the smallest network. Larger networks
 /// keep the rest in a separate buffer; see `rnn::RnnShape` for the sizes that follow from it.
 pub const CELL_HIDDEN: u32 = 8;
@@ -240,9 +240,15 @@ pub struct SimUniforms {
     pub homeo_ki: f32,
     pub crowd_birth_inhibit: f32,
     pub energy_birth_weight: f32,
+
+    // vec4 #18: swirl & polarity dynamics
+    pub swirl_strength: f32,
+    pub polarity_vel_align: f32,
+    pub polarity_turn_rate: f32,
+    pub _pad_u3: f32,
 }
 
-const _: () = assert!(std::mem::size_of::<SimUniforms>() == 18 * 16);
+const _: () = assert!(std::mem::size_of::<SimUniforms>() == 19 * 16);
 
 impl SimUniforms {
     pub fn from_config(cfg: &SimConfig, tick: u32) -> Self {
@@ -342,6 +348,11 @@ impl SimUniforms {
             homeo_ki: cfg.homeo_ki,
             crowd_birth_inhibit: cfg.crowd_birth_inhibit,
             energy_birth_weight: cfg.energy_birth_weight,
+
+            swirl_strength: cfg.swirl_strength,
+            polarity_vel_align: cfg.polarity_vel_align,
+            polarity_turn_rate: cfg.polarity_turn_rate,
+            _pad_u3: 0.0,
         }
     }
 }

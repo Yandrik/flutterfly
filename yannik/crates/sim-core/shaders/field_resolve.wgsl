@@ -24,6 +24,7 @@ struct SimUniforms {
     emit_strength: f32, turnover_rate: f32, homeo_beta: f32, homeo_kp: f32,
     epigenetic_asym_sigma: f32, lineage_drift_prob: f32, num_scan_blocks: u32, num_super_blocks: u32,
     quorum_km: f32, homeo_ki: f32, crowd_birth_inhibit: f32, energy_birth_weight: f32,
+    swirl_strength: f32, polarity_vel_align: f32, polarity_turn_rate: f32, pad_u3: f32,
 }
 
 // 64-byte cell slot, mirrors `Cell` in layout.rs.

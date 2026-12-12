@@ -1537,7 +1537,9 @@ fn initial_fine_a(cfg: &SimConfig) -> Vec<[f32; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::SensorFrame;
     use crate::gpu::GpuContext;
+    use crate::layout::RNN_OUTPUTS;
     use wgpu::naga;
 
     fn block<'a>(source: &'a str, name: &str) -> Option<&'a str> {
@@ -1665,15 +1667,15 @@ mod tests {
             ];
             let expected = if gpu.info.driver_info == "580.178.04" {
                 [
-                    "2ee78dfe2dd9e90d98cf057f26ba55d7af871be700dfae9143a55cbe55afcf3a",
-                    "84d17628d0f27821915ac066a52e4dccb9dc7705e5df9cb46faca474fd19a1ad",
+                    "665da1e35c8a94ce3b0b00092f35dc0af01274be6e807f86b84c55d20f5006e2",
+                    "5faaa4428f8599088e4857e69f5a31292b262af267d24d1d7d202943a8becfaa",
                 ]
             } else if gpu.info.name.contains("RAPHAEL")
                 && gpu.info.driver_info.starts_with("Mesa 26.1.6")
             {
                 [
-                    "7363f77009623929b5adc364250a8767d761b67437ef057f6026204b6a3af678",
-                    "4e6d0f89b05c161b2c6a9c7cc36de48e53ca25e4262ca75451667bbf3f586b34",
+                    "ed148d33af1436462ce117b9985e10d03e65493838884aa15c80376a388956a5",
+                    "0a7bb97ccec27d03334f1dd513bfbcc46e741bcac970b9f861991c4202e98905",
                 ]
             } else {
                 eprintln!("no reference for {} / {}", gpu.info.name, gpu.info.driver_info);
@@ -1759,8 +1761,13 @@ mod tests {
                     for (i, (a, b)) in hidden(&after, slot).iter().zip(&next).enumerate() {
                         assert!((a - b).abs() < 2e-4, "{shape}: cell {slot} h{i} {a} != {b}");
                     }
-                    let readout: f32 = next.iter().zip(&w_out[15 * n..]).map(|(h, wt)| h * wt).sum();
-                    dividing += u32::from(b_out[15] + readout * gain_out > 0.0);
+                    let out_idx = RNN_OUTPUTS as usize - 1;
+                    let readout: f32 = next
+                        .iter()
+                        .zip(&w_out[out_idx * n..])
+                        .map(|(h, wt)| h * wt)
+                        .sum();
+                    dividing += u32::from(b_out[out_idx] + readout * gain_out > 0.0);
                 }
                 let requests = after.stats.birth_requests;
                 assert!(
@@ -1768,6 +1775,63 @@ mod tests {
                     "{shape}: {dividing} cells should divide, {requests} did"
                 );
             }
+
+            // Verify non-zero input weights reach all 32 inputs (specifically the tail vec4 `x.h`,
+            // lanes 28..31, catching any silent input truncation).
+            let tail_cfg = SimConfig {
+                grid_size: 64,
+                max_cells: 1024,
+                target_pop: 256,
+                initial_pop: 64,
+                sensor_frame: SensorFrame::Cartesian,
+                turnover_rate: 0.0,
+                drag: 0.0,
+                motor_strength: 0.0,
+                crowd_repulsion: 0.0,
+                lenia_strength: 0.0,
+                ..small()
+            };
+            let shape = tail_cfg.rnn_shape().unwrap();
+            let at = shape.offsets();
+            let mut g_zero = WorldGenome::zero(shape);
+            // Set b_leak = +10 so leak factor sigma(10) ~ 1.0, revealing full input drive in 1 tick.
+            for idx in at.b_leak as usize * 4..at.w_out as usize * 4 {
+                g_zero.weights[idx] = 10.0;
+            }
+            let mut g_tail = g_zero.clone();
+            // Neuron 0's W_in spans `0..8` vec4s (`x.a..x.h`); weight lane 30 (`x.h.z` = flow_vec.x).
+            g_tail.weights[7 * 4 + 2] = 4.0;
+            let mut sim0 = SimEngine::new_with_genome(
+                gpu.device.clone(),
+                gpu.queue.clone(),
+                tail_cfg.clone(),
+                g_zero,
+            )
+            .unwrap();
+            let mut sim1 = SimEngine::new_with_genome(
+                gpu.device.clone(),
+                gpu.queue.clone(),
+                tail_cfg,
+                g_tail,
+            )
+            .unwrap();
+            let mut st = sim0.download_state();
+            // Uniform flow across the whole grid (`fine_a.z = 1.0`) so `x.h.z = flow_vec.x > 0`.
+            for texel in &mut st.fine_a {
+                texel[2] = 1.0;
+            }
+            sim0.upload_state(&st).unwrap();
+            let mut st1 = st.clone();
+            st1.genome = sim1.genome().clone();
+            sim1.upload_state(&st1).unwrap();
+            sim0.step(1);
+            sim1.step(1);
+            let h0 = unpack2x16snorm(sim0.download_state().cells[0].hidden_packed[0])[0];
+            let h1 = unpack2x16snorm(sim1.download_state().cells[0].hidden_packed[0])[0];
+            assert!(
+                (h1 - h0).abs() > 0.5,
+                "tail input x.h.z did not drive neuron 0: h0={h0} h1={h1}"
+            );
         }
     }
 
@@ -1780,7 +1844,7 @@ mod tests {
             sim.step(5);
             sim.update_config(dense.clone());
             assert_eq!(sim.rnn_shape(), RnnShape::default());
-            assert_eq!(sim.config().rnn_hidden, 8);
+            assert_eq!(sim.config().rnn_hidden, 16);
 
             for cfg in [dense, sparse] {
                 sim.reset(cfg.clone()).unwrap();
@@ -2051,7 +2115,7 @@ mod tests {
                 *last = 1.2;
             }
             sim.set_genome(hot_genome).unwrap();
-            sim.step(300);
+            sim.step(700);
             let s = sim.read_stats();
             assert_eq!(s.non_finite_count, 0);
             assert!(
@@ -2181,6 +2245,150 @@ mod tests {
                 ..base.clone()
             };
             assert!(unstable.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn bilateral_frame_preserves_exact_mirror_symmetry() {
+        let cfg = SimConfig {
+            grid_size: 64,
+            max_cells: 1024,
+            target_pop: 512,
+            initial_pop: 512,
+            sensor_frame: SensorFrame::Bilateral,
+            chirality_scale: 0.0,
+            turnover_rate: 0.0,
+            num_oases: 0,
+            ambient_energy: 0.01,
+            swirl_strength: 0.60,
+            polarity_vel_align: 0.20,
+            polarity_turn_rate: 0.35,
+            motor_strength: 0.35,
+            cost_basal: 0.0,
+            cost_move: 0.0,
+            cost_emit: 0.0,
+            divide_threshold: 1e6,
+            ..SimConfig::search_default()
+        };
+        let g = cfg.grid_size as f32;
+        for gpu in gpus().into_iter().take(1) {
+            let mut bi = engine(&gpu, &cfg);
+            let mut state = bi.download_state();
+            // Build 256 exact mirror pairs across x = G/2 on a uniform nutrient grid.
+            for texel in &mut state.fine_a {
+                *texel = [1.0, 0.0, 0.0, 0.0];
+            }
+            for cell in &mut state.cells {
+                cell.flags_color = 0;
+            }
+            let pairs = 256usize;
+            for i in 0..pairs {
+                let r = pcg4d([0xBEEF, i as u32, 1, 2])
+                    .map(|v| (v >> 8) as f32 / 16_777_216.0);
+                // Keep cells away from x = 0 and x = G/2 seams so wrap stays symmetric.
+                let x = 6.0 + r[0] * (g * 0.5 - 12.0);
+                let y = 6.0 + r[1] * (g - 12.0);
+                let ang = TAU * r[2];
+                let pol = [ang.cos(), ang.sin()];
+                let vel = [0.2 * (r[3] - 0.5), 0.2 * (r[0] - 0.5)];
+                let h_pack = [
+                    pack2x16snorm(0.25 * (r[0] - 0.5), 0.25 * (r[1] - 0.5)),
+                    pack2x16snorm(0.25 * (r[2] - 0.5), 0.25 * (r[3] - 0.5)),
+                    pack2x16snorm(-0.2 * (r[0] - 0.5), 0.2 * (r[2] - 0.5)),
+                    pack2x16snorm(0.2 * (r[1] - 0.5), -0.2 * (r[3] - 0.5)),
+                ];
+                let left = Cell {
+                    pos: [x, y],
+                    vel,
+                    polarity: pol,
+                    energy: 2.0,
+                    age: 20.0 + 10.0 * r[1],
+                    hidden_packed: h_pack,
+                    traits_packed: [pack2x16snorm(0.3, -0.2), pack2x16snorm(0.1, 0.4)],
+                    lineage_id: 1,
+                    flags_color: ALIVE_BIT | 0x0080_A0C0,
+                };
+                let right = Cell {
+                    pos: [g - x, y],
+                    vel: [-vel[0], vel[1]],
+                    polarity: [-pol[0], pol[1]],
+                    ..left
+                };
+                state.cells[2 * i] = left;
+                state.cells[2 * i + 1] = right;
+                for row in 0..state.shape.hidden_ext_words() as usize {
+                    let base = row * state.cells.len();
+                    state.hidden_ext[base + 2 * i] = h_pack[row % 4];
+                    state.hidden_ext[base + 2 * i + 1] = h_pack[row % 4];
+                }
+            }
+            bi.upload_state(&state).unwrap();
+            let before_x0 = state.cells[0].pos[0];
+            bi.step(30);
+            let after_bi = bi.download_state();
+            assert_eq!(after_bi.stats.non_finite_count, 0);
+
+            let mut max_disp = 0.0f32;
+            for i in 0..pairs {
+                let l = &after_bi.cells[2 * i];
+                let r = &after_bi.cells[2 * i + 1];
+                max_disp = max_disp.max((l.pos[0] - state.cells[2 * i].pos[0]).abs());
+                let dx_sym = ((l.pos[0] + r.pos[0]) - g).rem_euclid(g);
+                let dx_err = dx_sym.min(g - dx_sym);
+                let dy_err = (l.pos[1] - r.pos[1]).abs();
+                let dy_err = dy_err.min(g - dy_err);
+                assert!(
+                    dx_err < 5e-3 && dy_err < 5e-3,
+                    "pair {i} broke bilateral pos symmetry: L={:?} R={:?}",
+                    l.pos,
+                    r.pos
+                );
+                assert!(
+                    (l.vel[0] + r.vel[0]).abs() < 5e-3 && (l.vel[1] - r.vel[1]).abs() < 5e-3,
+                    "pair {i} broke bilateral vel symmetry: L={:?} R={:?}",
+                    l.vel,
+                    r.vel
+                );
+                assert!(
+                    (l.polarity[0] + r.polarity[0]).abs() < 5e-3
+                        && (l.polarity[1] - r.polarity[1]).abs() < 5e-3,
+                    "pair {i} broke bilateral polarity symmetry: L={:?} R={:?}",
+                    l.polarity,
+                    r.polarity
+                );
+            }
+            assert!(
+                max_disp > 0.05 && (after_bi.cells[0].pos[0] - before_x0).abs() > 1e-4,
+                "cells barely moved ({max_disp}); symmetry test would be vacuous"
+            );
+
+            // Contrast: Polar frame MUST break mirror symmetry on the exact same initial world.
+            let polar_cfg = SimConfig {
+                sensor_frame: SensorFrame::Polar,
+                ..cfg.clone()
+            };
+            let mut po = SimEngine::new_with_genome(
+                gpu.device.clone(),
+                gpu.queue.clone(),
+                polar_cfg,
+                state.genome.clone(),
+            )
+            .unwrap();
+            po.upload_state(&state).unwrap();
+            po.step(30);
+            let after_po = po.download_state();
+            let max_asym = (0..pairs)
+                .map(|i| {
+                    let l = &after_po.cells[2 * i];
+                    let r = &after_po.cells[2 * i + 1];
+                    let dx_sym = ((l.pos[0] + r.pos[0]) - g).rem_euclid(g);
+                    dx_sym.min(g - dx_sym).max((l.pos[1] - r.pos[1]).abs())
+                })
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_asym > 0.05,
+                "Polar frame failed to break mirror symmetry (max_asym={max_asym})"
+            );
         }
     }
 

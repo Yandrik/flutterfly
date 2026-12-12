@@ -25,17 +25,21 @@ impl InitMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SensorFrame {
-    /// Reflection-invariant (|grad c|, p . grad c) -- bilateral symmetry is the default attractor.
-    Polarity,
-    /// Raw Cartesian (dc/dx, dc/dy) -- unlocks anisotropic geometric/circuit/dripping regimes.
+    /// Exact O(2) reflection-invariant `(|v|, p . v)` -- bilateral butterflies & mirror organisms.
+    #[serde(alias = "polarity")]
+    Bilateral,
+    /// Full SO(2) body-frame `(p . v, p_perp . v)` -- chiral vortices, pinwheels & spirals.
+    Polar,
+    /// Raw world-frame Cartesian `(v.x, v.y)` -- anisotropic geometric circuits & dripping webs.
     Cartesian,
 }
 
 impl SensorFrame {
     pub fn as_u32(self) -> u32 {
         match self {
-            Self::Polarity => 0,
-            Self::Cartesian => 1,
+            Self::Bilateral => 0,
+            Self::Polar => 1,
+            Self::Cartesian => 2,
         }
     }
 }
@@ -168,10 +172,16 @@ pub struct SimConfig {
     pub max_speed: f32,
     /// Motor force scale.
     pub motor_strength: f32,
-    /// Chirality perpendicular turning scale (0.0 = exact reflection symmetry).
+    /// Contour-following tangential swirl force scale (`swirl_D_med, swirl_M3/M6/M7`).
+    pub swirl_strength: f32,
+    /// Chirality perpendicular turning scale in `Bilateral` mode (`0.0` = exact O(2) symmetry).
     pub chirality_scale: f32,
     /// Polarity relaxation rate toward local blurred momentum field.
     pub polarity_relax: f32,
+    /// Speed-weighted polarity alignment toward current velocity direction (guarded at `v = 0`).
+    pub polarity_vel_align: f32,
+    /// Active RNN turning torque rate (active in `Polar`/`Cartesian`, gated by chirality in `Bilateral`).
+    pub polarity_turn_rate: f32,
     /// Difference-of-Gaussians weight w_dog in U = D_fine - w_dog * D_med.
     pub lenia_dog_weight: f32,
     /// Particle-Lenia density preference strength kappa_dens.
@@ -239,9 +249,9 @@ impl SimConfig {
             dt: 1.0,
 
             init_mode: InitMode::Uniform,
-            sensor_frame: SensorFrame::Polarity,
+            sensor_frame: SensorFrame::Bilateral,
 
-            rnn_hidden: 8,
+            rnn_hidden: 16,
             rnn_fan_in: 0,
 
             diff_fine: 0.90,
@@ -283,10 +293,13 @@ impl SimConfig {
             drag: 0.75,
             max_speed: 0.55,
             motor_strength: 0.22,
+            swirl_strength: 0.45,
             chirality_scale: 0.0, // Pure reflection-symmetric default for bilateral organisms
             polarity_relax: 0.03,
+            polarity_vel_align: 0.10,
+            polarity_turn_rate: 0.15,
             lenia_dog_weight: 0.10,
-            lenia_strength: 0.95,
+            lenia_strength: 0.0,
             lenia_sigma: 0.50,
             crowd_max: 1.05,
             crowd_repulsion: 1.75,
