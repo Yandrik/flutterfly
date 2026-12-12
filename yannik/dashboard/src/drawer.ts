@@ -87,7 +87,7 @@ const DEFAULT_PHYSICS: Physics = {
 
 /** Network sizes the engine accepts: multiples of 8 (crates/sim-core/src/rnn.rs). */
 const NEURON_STEP = 8;
-const MAX_NEURONS = 64;
+const MAX_NEURONS = 4096;
 /** Other neurons each neuron listens to, unless the server runs with `--dense`. */
 const DEFAULT_FAN_IN = 32;
 
@@ -127,10 +127,14 @@ export class Drawer {
   private readonly presetDetail = h("p", { class: "note" });
   private readonly neurons = new Slider({
     label: "Neurons per cell",
-    min: NEURON_STEP,
-    max: MAX_NEURONS,
-    step: NEURON_STEP,
+    // Logarithmic track: fine steps for small networks, coarse ones towards 4096.
+    min: Math.log2(NEURON_STEP),
+    max: Math.log2(MAX_NEURONS),
+    step: 0.01,
     value: 16,
+    toPosition: Math.log2,
+    fromPosition: (p) =>
+      Math.min(MAX_NEURONS, Math.max(NEURON_STEP, Math.round(2 ** p / NEURON_STEP) * NEURON_STEP)),
     format: String,
     onInput: () => {
       this.jobTouched = true;
@@ -595,9 +599,12 @@ export class Drawer {
     const fanIn = this.dense ? n : Math.min(n, DEFAULT_FAN_IN);
     const floats = n * (32 + fanIn + 24 + 2) + 24;
     const kib = (floats * 4) / 1024;
+    const dna = kib < 1024 ? `${kib.toFixed(1)} KiB` : `${(kib / 1024).toFixed(1)} MiB`;
+    // Each cell keeps 2 bytes of state per neuron.
+    const state = n >= 512 ? ` ${(n * 2) / 1024} KiB state per cell; slower ticks and start-up.` : "";
     setText(
       this.neuronsDetail,
-      `${kib.toFixed(1)} KiB shared DNA, ${fanIn < n ? `fan-in ${fanIn}` : "fully connected"}. Applies on launch.`,
+      `${dna} shared DNA, ${fanIn < n ? `fan-in ${fanIn}` : "fully connected"}.${state} Applies on launch.`,
     );
   }
 

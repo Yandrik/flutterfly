@@ -146,18 +146,10 @@ impl GpuContext {
                 .max_storage_buffer_binding_size
                 .min(2 * 1024 * 1024 * 1024 - 256),
             max_buffer_size: al.max_buffer_size.min(4 * 1024 * 1024 * 1024),
-            max_storage_buffers_per_shader_stage: al
-                .max_storage_buffers_per_shader_stage
-                .min(16),
-            max_storage_textures_per_shader_stage: al
-                .max_storage_textures_per_shader_stage
-                .min(8),
-            max_sampled_textures_per_shader_stage: al
-                .max_sampled_textures_per_shader_stage
-                .min(16),
-            max_compute_workgroup_storage_size: al
-                .max_compute_workgroup_storage_size
-                .min(32768),
+            max_storage_buffers_per_shader_stage: al.max_storage_buffers_per_shader_stage.min(32), // the sense pass binds 25 (chunked hidden state of large networks)
+            max_storage_textures_per_shader_stage: al.max_storage_textures_per_shader_stage.min(8),
+            max_sampled_textures_per_shader_stage: al.max_sampled_textures_per_shader_stage.min(16),
+            max_compute_workgroup_storage_size: al.max_compute_workgroup_storage_size.min(32768),
             max_compute_invocations_per_workgroup: al
                 .max_compute_invocations_per_workgroup
                 .min(512),
@@ -179,7 +171,12 @@ impl GpuContext {
             },
             None,
         ))
-        .with_context(|| format!("Failed to request WebGPU device for GPU {index} ({})", info.name))?;
+        .with_context(|| {
+            format!(
+                "Failed to request WebGPU device for GPU {index} ({})",
+                info.name
+            )
+        })?;
 
         info!(
             gpu = index,

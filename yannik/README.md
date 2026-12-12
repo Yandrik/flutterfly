@@ -78,7 +78,7 @@ Built-in presets:
 
 #### Neurons per cell
 
-Every cell runs its own recurrent network with 8 hidden neurons by default. The dashboard has a slider for it under **World**, applied on the next launch. `serve` and `run` take `--rnn-hidden N` (a multiple of 8, up to 64); JSON presets and sweeps (`--set rnn_hidden=32`) use the same name:
+Every cell runs the world's shared recurrent network with 16 hidden neurons by default. The dashboard has a slider for it under **World**, applied on the next launch. `serve` and `run` take `--rnn-hidden N` (a multiple of 8, up to 4096); JSON presets and sweeps (`--set rnn_hidden=32`) use the same name:
 
 ```sh
 ./start_flutterfly.sh --neurons 32   # --rnn-hidden 32, with ./archive-n32 and ./checkpoints-n32
@@ -86,6 +86,8 @@ cargo run --release -p sim-core --example bench -- --rnn 8,16,32,64,64/64   # co
 ```
 
 See [Separate archives](#separate-archives) for sweeping one size and viewing it.
+
+Networks above 64 neurons run a looped shader instead of the unrolled one and keep 2 bytes of state per neuron per cell (8 KiB per cell at 4096), so large sizes tick slower and take longer to start: on an RTX 4090, 1M cells take roughly 12 ms per tick at 256 neurons, 35 ms at 1024 and 125 ms at 4096 (fan-in 32).
 
 `--rnn-fan-in K` limits how many neurons each neuron listens to (a multiple of 4). The default, `0`, stands for 32, so networks of up to 32 neurons are fully connected. `--dense` connects everything at any size. Changing either restarts the world. Checkpoints remember their network; genome banks and specimens only fit worlds with the same one.
 

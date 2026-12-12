@@ -351,7 +351,7 @@ def test_search_space_custom_range_and_explicit_caps():
         ({"overrides": {"seed": 123}}, "cannot be overridden"),
         ({"overrides": {"num_oases": 9}}, "num_oases"),
         ({"overrides": {"rnn_hidden": 12}}, "rnn_hidden"),
-        ({"overrides": {"rnn_hidden": 72}}, "rnn_hidden"),
+        ({"overrides": {"rnn_hidden": 4104}}, "rnn_hidden"),
         ({"overrides": {"rnn_fan_in": 6}}, "rnn_fan_in"),
         ({"overrides": {"rnn_hidden": 16, "rnn_fan_in": 32}}, "cannot exceed"),
         ({"overrides": {"cell_diameter_texels": 0.0}}, "positive"),

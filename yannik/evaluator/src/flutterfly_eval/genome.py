@@ -20,8 +20,7 @@ RNN_INPUTS = 32
 RNN_OUTPUTS = 24
 DEFAULT_RNN_HIDDEN = 16
 DEFAULT_FAN_IN = 32
-MAX_RNN_HIDDEN = 64
-MAX_UNIFORM_BYTES = 65_536
+MAX_RNN_HIDDEN = 4096
 
 
 @dataclass(frozen=True)
@@ -51,9 +50,6 @@ def resolve_shape(rnn_hidden: int = DEFAULT_RNN_HIDDEN, rnn_fan_in: int = 0) -> 
         raise ValueError(
             f"rnn_fan_in ({fan_in}) must be 0 or a multiple of 4 in [4, {rnn_hidden}]"
         )
-    off = compute_offsets(rnn_hidden, fan_in)
-    if off.total * 16 > MAX_UNIFORM_BYTES:
-        raise ValueError(f"shape ({rnn_hidden}, {fan_in}) exceeds uniform buffer limit")
     return rnn_hidden, fan_in
 
 

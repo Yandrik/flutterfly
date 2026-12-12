@@ -28,7 +28,7 @@ use crate::layout::{
     MED_ACCUM_PLANES, SCAN_BLOCK_SIZE, SCAN_THREADS, SimStats, SimUniforms, fresh_cell_id,
     hsv_to_rgb, pack_flags_color, pack2x16snorm, pcg4d, unpack2x16snorm,
 };
-use crate::rnn::{self, RnnShape};
+use crate::rnn::{self, HIDDEN_CHUNKS, RnnShape};
 
 const UNIFORM_SIZE: u64 = std::mem::size_of::<SimUniforms>() as u64;
 const STATS_SIZE: u64 = std::mem::size_of::<SimStats>() as u64;
@@ -188,7 +188,9 @@ impl Layouts {
             sense: make(
                 "cell_sense_rnn",
                 &[
-                    Uniform, Uniform, Rw, Tex, Tex, Tex, Tex, Rw, Rw, Rw, Rw, Rw, Rw, Rw, Ro,
+                    Uniform, Ro, Rw, Tex, Tex, Tex, Tex, Rw, Rw, Rw, Rw, Rw, Rw, Rw, Ro, Ro,
+                    // hidden_ext1..7, hidden_prev1..7
+                    Rw, Rw, Rw, Rw, Rw, Rw, Rw, Ro, Ro, Ro, Ro, Ro, Ro, Ro,
                 ],
             ),
             resolve: make(
@@ -203,7 +205,7 @@ impl Layouts {
             ),
             apply: make(
                 "lifecycle_apply",
-                &[Uniform, Rw, Ro, Ro, Ro, Rw, Rw],
+                &[Uniform, Rw, Ro, Ro, Ro, Rw, Rw, Rw, Rw, Rw, Rw, Rw, Rw, Rw],
             ),
         }
     }
@@ -440,7 +442,10 @@ struct GpuState {
     world_weights: wgpu::Buffer,
     cells: wgpu::Buffer,
     /// Activations beyond the eight in `Cell`; a placeholder for the smallest network.
-    hidden_ext: wgpu::Buffer,
+    /// Overflow activations, split into chunks of `shape.chunk_words()` words per cell.
+    hidden_ext: [wgpu::Buffer; HIDDEN_CHUNKS],
+    /// Start-of-tick snapshot of `hidden_ext`, read by looped (large) networks only.
+    hidden_prev: [wgpu::Buffer; HIDDEN_CHUNKS],
     /// Stable identity of the cell in each slot; only births read or write it.
     cell_ids: wgpu::Buffer,
     stats: wgpu::Buffer,
@@ -454,15 +459,11 @@ struct GpuState {
 impl GpuState {
     fn new(device: &wgpu::Device, layouts: &Layouts, cfg: &SimConfig) -> Result<Self> {
         let binding_limit = u64::from(device.limits().max_storage_buffer_binding_size);
-        let uniform_limit = u64::from(device.limits().max_uniform_buffer_binding_size);
         let shape = cfg.rnn_shape()?;
         let weight_bytes = u64::from(shape.weight_vec4s()) * 16;
-        ensure!(
-            weight_bytes <= uniform_limit,
-            "{shape} needs a {weight_bytes}-byte uniform weight buffer, but this device allows {uniform_limit}"
-        );
         let largest = (u64::from(cfg.max_cells) * CELL_SIZE)
-            .max(u64::from(cfg.max_cells) * u64::from(shape.hidden_ext_words()) * 4)
+            .max(weight_bytes)
+            .max(u64::from(cfg.max_cells) * u64::from(shape.chunk_words()) * 4)
             .max(texels(cfg.grid_size) * u64::from(FINE_ACCUM_PLANES) * 4);
         ensure!(
             largest <= binding_limit,
@@ -506,12 +507,18 @@ impl GpuState {
         let world_weights = buffer(
             "world weights",
             u64::from(shape.weight_vec4s()) * 16,
-            Usage::UNIFORM | Usage::COPY_DST | Usage::COPY_SRC,
+            Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
         );
         let cells = buffer("cells", slots * CELL_SIZE, state);
         // Bindings cannot be empty.
-        let hidden_ext_size = (slots * u64::from(shape.hidden_ext_words()) * 4).max(4);
-        let hidden_ext = buffer("hidden_ext", hidden_ext_size, state);
+        let chunk_size =
+            |chunk: usize| (slots * u64::from(shape.chunk_len(chunk as u32)) * 4).max(4);
+        let hidden_ext: [wgpu::Buffer; HIDDEN_CHUNKS] =
+            std::array::from_fn(|chunk| buffer("hidden_ext", chunk_size(chunk), state));
+        let hidden_prev: [wgpu::Buffer; HIDDEN_CHUNKS] = std::array::from_fn(|chunk| {
+            let size = if shape.looped() { chunk_size(chunk) } else { 4 };
+            buffer("hidden_prev", size, scratch)
+        });
         let cell_ids = buffer("cell_ids", slots * 4, state);
         let stats = buffer("stats", STATS_SIZE, state);
         let indirect = buffer(
@@ -560,22 +567,28 @@ impl GpuState {
             "cell_sense_rnn",
             &layouts.sense,
             &[
-                buf(&uniforms),
-                buf(&world_weights),
-                buf(&cells),
-                t1[0].clone(),
-                t1[1].clone(),
-                t1[2].clone(),
-                t1[3].clone(),
-                accum_fine.clone(),
-                accum_med.clone(),
-                accum_coarse.clone(),
-                buf(&free_flag),
-                buf(&birth_flag),
-                buf(&stats),
-                buf(&hidden_ext),
-                buf(&cell_ids),
-            ],
+                &[
+                    buf(&uniforms),
+                    buf(&world_weights),
+                    buf(&cells),
+                    t1[0].clone(),
+                    t1[1].clone(),
+                    t1[2].clone(),
+                    t1[3].clone(),
+                    accum_fine.clone(),
+                    accum_med.clone(),
+                    accum_coarse.clone(),
+                    buf(&free_flag),
+                    buf(&birth_flag),
+                    buf(&stats),
+                    buf(&hidden_ext[0]),
+                    buf(&cell_ids),
+                    buf(&hidden_prev[0]),
+                ][..],
+                &hidden_ext[1..].iter().map(buf).collect::<Vec<_>>(),
+                &hidden_prev[1..].iter().map(buf).collect::<Vec<_>>(),
+            ]
+            .concat(),
         );
         let bind_groups = BindGroups {
             field_01: bind(
@@ -649,15 +662,19 @@ impl GpuState {
                 "lifecycle_apply",
                 &layouts.apply,
                 &[
-                    &uniforms,
-                    &cells,
-                    &stats,
-                    &free_list,
-                    &birth_list,
-                    &hidden_ext,
-                    &cell_ids,
+                    &[
+                        &uniforms,
+                        &cells,
+                        &stats,
+                        &free_list,
+                        &birth_list,
+                        &hidden_ext[0],
+                        &cell_ids,
+                    ]
+                    .map(buf)[..],
+                    &hidden_ext[1..].iter().map(buf).collect::<Vec<_>>(),
                 ]
-                .map(buf),
+                .concat(),
             ),
         };
 
@@ -666,6 +683,7 @@ impl GpuState {
             world_weights,
             cells,
             hidden_ext,
+            hidden_prev,
             cell_ids,
             stats,
             indirect,
@@ -838,7 +856,10 @@ impl SimEngine {
             config.max_cells = self.config.max_cells;
         }
         if config.rnn_shape().ok() != Some(self.shape) {
-            tracing::warn!("network size changes need SimEngine::reset; keeping {}", self.shape);
+            tracing::warn!(
+                "network size changes need SimEngine::reset; keeping {}",
+                self.shape
+            );
             config.rnn_hidden = self.config.rnn_hidden;
             config.rnn_fan_in = self.config.rnn_fan_in;
         }
@@ -993,6 +1014,12 @@ impl SimEngine {
         let sums = std::mem::offset_of!(SimStats, speed_sum_fixed) as u64;
         encoder.clear_buffer(stats, deaths, Some(4));
         encoder.clear_buffer(stats, sums, Some(8)); // speed_sum_fixed, energy_sum_fixed
+        // Looped networks update `hidden_ext` in place while reading last tick's activations.
+        if self.shape.looped() {
+            for (ext, prev) in self.hidden_ext().iter().zip(&self.gpu.hidden_prev) {
+                encoder.copy_buffer_to_buffer(ext, 0, prev, 0, ext.size());
+            }
+        }
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("sim tick"),
@@ -1116,10 +1143,19 @@ impl SimEngine {
         );
         let mut hidden: Vec<f32> = cell.hidden_packed.map(unpack2x16snorm).concat();
         for word in 0..self.shape.hidden_ext_words() {
-            let index = u64::from(word) * u64::from(self.config.max_cells) + u64::from(slot_id);
-            self.read_buffer(&self.gpu.hidden_ext, index * 4, 4, |bytes| {
-                hidden.extend(unpack2x16snorm(bytemuck::pod_read_unaligned(bytes)));
-            });
+            let (chunk, row) = (
+                word / self.shape.chunk_words(),
+                word % self.shape.chunk_words(),
+            );
+            let index = u64::from(row) * u64::from(self.config.max_cells) + u64::from(slot_id);
+            self.read_buffer(
+                &self.gpu.hidden_ext[chunk as usize],
+                index * 4,
+                4,
+                |bytes| {
+                    hidden.extend(unpack2x16snorm(bytemuck::pod_read_unaligned(bytes)));
+                },
+            );
         }
         let [ax, ay] = unpack2x16snorm(cell.traits_packed[0]);
         let [az, raw_mu] = unpack2x16snorm(cell.traits_packed[1]);
@@ -1158,9 +1194,17 @@ impl SimEngine {
         *hasher.finalize().as_bytes()
     }
 
-    /// The overflow activations, unless the network is small enough not to have any.
-    fn hidden_ext(&self) -> Option<&wgpu::Buffer> {
-        (self.shape.hidden_ext_words() > 0).then_some(&self.gpu.hidden_ext)
+    /// The buffers that hold overflow activations; none if the network is small enough.
+    fn hidden_ext(&self) -> &[wgpu::Buffer] {
+        &self.gpu.hidden_ext[..self.shape.chunk_count() as usize]
+    }
+
+    /// Writes `hidden_ext[word * slots + slot]` (all chunks back to back) to the GPU.
+    fn write_hidden_ext(&self, ext: &[u32]) {
+        let per_chunk = self.config.max_cells as usize * self.shape.chunk_words() as usize;
+        for (buffer, words) in self.hidden_ext().iter().zip(ext.chunks(per_chunk.max(1))) {
+            self.write_buffer(buffer, 0, bytemuck::cast_slice(words));
+        }
     }
 
     /// Copies the complete simulation state to the CPU (checkpoint save).
@@ -1186,7 +1230,9 @@ impl SimEngine {
             genome,
             hidden_ext: self
                 .hidden_ext()
-                .map_or_else(Vec::new, |buffer| self.read_vec(buffer)),
+                .iter()
+                .flat_map(|buffer| self.read_vec::<u32>(buffer))
+                .collect(),
             fine_a,
             fine_b,
             med,
@@ -1228,11 +1274,7 @@ impl SimEngine {
         self.write_buffer(&self.gpu.cells, 0, bytemuck::cast_slice(&state.cells));
         self.queue
             .write_buffer(&self.gpu.world_weights, 0, state.genome.as_bytes());
-        self.write_buffer(
-            &self.gpu.hidden_ext,
-            0,
-            bytemuck::cast_slice(&state.hidden_ext),
-        );
+        self.write_hidden_ext(&state.hidden_ext);
         self.write_grid(fine_a, &state.fine_a);
         self.write_grid(fine_b, &state.fine_b);
         self.write_grid(med, &state.med);
@@ -1363,12 +1405,10 @@ impl SimEngine {
             0,
             bytemuck::cast_slice(&initial_cells(cfg)),
         );
-        self.write_buffer(
-            &self.gpu.hidden_ext,
-            0,
-            bytemuck::cast_slice(&initial_hidden_ext(cfg, self.shape)),
-        );
-        let ids: Vec<u32> = (0..cfg.max_cells).map(|slot| fresh_cell_id(0, slot)).collect();
+        self.write_hidden_ext(&initial_hidden_ext(cfg, self.shape));
+        let ids: Vec<u32> = (0..cfg.max_cells)
+            .map(|slot| fresh_cell_id(0, slot))
+            .collect();
         self.write_buffer(&self.gpu.cell_ids, 0, bytemuck::cast_slice(&ids));
         self.queue
             .write_buffer(&self.gpu.world_weights, 0, self.genome.as_bytes());
@@ -1705,7 +1745,10 @@ mod tests {
                     "9526d9b1681280f105dea95ffbd6e48d87716b5ac0c883849e479eb5c09e3165",
                 ]
             } else {
-                eprintln!("no reference for {} / {}", gpu.info.name, gpu.info.driver_info);
+                eprintln!(
+                    "no reference for {} / {}",
+                    gpu.info.name, gpu.info.driver_info
+                );
                 continue;
             };
             assert_eq!(got, expected, "{}", gpu.info.name);
@@ -1713,8 +1756,16 @@ mod tests {
     }
 
     /// `small()` with a larger network: dense, and sparse with a group count that is no power of 2.
-    fn larger_networks() -> [SimConfig; 2] {
-        [(64, 64), (40, 16)].map(|(rnn_hidden, rnn_fan_in)| SimConfig {
+    fn larger_networks() -> [SimConfig; 6] {
+        [
+            (64, 64),
+            (40, 16),
+            (72, 16),
+            (128, 128),
+            (264, 32),
+            (1024, 32),
+        ]
+        .map(|(rnn_hidden, rnn_fan_in)| SimConfig {
             rnn_hidden,
             rnn_fan_in,
             ..small()
@@ -1775,8 +1826,10 @@ mod tests {
                                 .sources(i as u32 / 4)
                                 .into_iter()
                                 .flat_map(|g| before[g as usize * 4..][..4].to_vec());
-                            let drive: f32 =
-                                heard.zip(&w_rec[i * k..]).map(|(h, wt)| h * wt).sum::<f32>();
+                            let drive: f32 = heard
+                                .zip(&w_rec[i * k..])
+                                .map(|(h, wt)| h * wt)
+                                .sum::<f32>();
                             let z = (b_h[i] + drive * gain_rec).clamp(-10.0, 10.0).tanh();
                             before[i] + (z - before[i]) / (1.0 + (-b_leak[i]).exp())
                         })
@@ -1835,13 +1888,9 @@ mod tests {
                 g_zero,
             )
             .unwrap();
-            let mut sim1 = SimEngine::new_with_genome(
-                gpu.device.clone(),
-                gpu.queue.clone(),
-                tail_cfg,
-                g_tail,
-            )
-            .unwrap();
+            let mut sim1 =
+                SimEngine::new_with_genome(gpu.device.clone(), gpu.queue.clone(), tail_cfg, g_tail)
+                    .unwrap();
             let mut st = sim0.download_state();
             // Uniform flow across the whole grid (`fine_a.z = 1.0`) so `x.h.z = flow_vec.x > 0`.
             for texel in &mut st.fine_a {
@@ -1865,7 +1914,8 @@ mod tests {
     #[test]
     fn network_size_changes_only_through_reset() {
         for gpu in gpus() {
-            let [dense, sparse] = larger_networks();
+            let networks = larger_networks();
+            let dense = networks[0].clone();
             let mut sim = engine(&gpu, &small());
             let (hash, initial) = (sim.shader_hash(), sim.compute_state_hash());
             sim.step(5);
@@ -1873,7 +1923,7 @@ mod tests {
             assert_eq!(sim.rnn_shape(), RnnShape::default());
             assert_eq!(sim.config().rnn_hidden, 16);
 
-            for cfg in [dense, sparse] {
+            for cfg in networks {
                 sim.reset(cfg.clone()).unwrap();
                 assert_eq!(sim.rnn_shape(), cfg.rnn_shape().unwrap());
                 assert_ne!(sim.shader_hash(), hash);
@@ -1888,9 +1938,15 @@ mod tests {
                 assert_eq!(sim.compute_state_hash(), fresh.compute_state_hash());
                 assert_eq!(sim.shader_hash(), fresh.shader_hash());
                 let stats = sim.read_stats();
-                assert!(stats.live_count > 2_000 && stats.non_finite_count == 0, "{stats:?}");
+                assert!(
+                    stats.live_count > 2_000 && stats.non_finite_count == 0,
+                    "{stats:?}"
+                );
             }
-            let bad = SimConfig { rnn_hidden: 12, ..small() };
+            let bad = SimConfig {
+                rnn_hidden: 12,
+                ..small()
+            };
             assert!(sim.reset(bad).is_err());
             sim.reset(small()).unwrap();
             assert_eq!(sim.shader_hash(), hash);
@@ -1907,7 +1963,11 @@ mod tests {
                 let ext = state.hidden_ext[slot.min(state.hidden_ext.len())..]
                     .iter()
                     .step_by(slots);
-                (state.cell_ids[slot], state.cells[slot], ext.copied().collect())
+                (
+                    state.cell_ids[slot],
+                    state.cells[slot],
+                    ext.copied().collect(),
+                )
             })
             .collect();
         all.sort_by_key(|(id, cell, _)| (*id, bytemuck::cast::<Cell, [u32; 16]>(*cell)));
@@ -1918,7 +1978,10 @@ mod tests {
     fn the_world_does_not_depend_on_which_slots_cells_use() {
         for gpu in gpus() {
             for rnn_hidden in [8, 16] {
-                let cfg = SimConfig { rnn_hidden, ..small() };
+                let cfg = SimConfig {
+                    rnn_hidden,
+                    ..small()
+                };
                 let mut a = engine(&gpu, &cfg);
                 a.step(20);
                 let state = a.download_state();
@@ -1928,7 +1991,10 @@ mod tests {
                 let slots = state.cells.len();
                 mirrored.cells.reverse();
                 mirrored.cell_ids.reverse();
-                mirrored.hidden_ext.chunks_exact_mut(slots).for_each(<[u32]>::reverse);
+                mirrored
+                    .hidden_ext
+                    .chunks_exact_mut(slots)
+                    .for_each(<[u32]>::reverse);
                 let mut b = engine(&gpu, &cfg);
                 b.upload_state(&mirrored).unwrap();
 
@@ -1937,12 +2003,20 @@ mod tests {
                     a.step(1);
                     b.step(1);
                     let stats = a.read_stats();
-                    assert_eq!(stats.births_refused(), 0, "a full world has to pick by slot");
+                    assert_eq!(
+                        stats.births_refused(),
+                        0,
+                        "a full world has to pick by slot"
+                    );
                     births += stats.births_accepted;
                 }
                 assert!(births > 1_000, "{births}");
                 let (a, b) = (a.download_state(), b.download_state());
-                assert!(a.fine_a == b.fine_a && a.fine_b == b.fine_b, "{}", gpu.info.name);
+                assert!(
+                    a.fine_a == b.fine_a && a.fine_b == b.fine_b,
+                    "{}",
+                    gpu.info.name
+                );
                 let (a, b) = (inhabitants(&a), inhabitants(&b));
                 assert_eq!(a.len(), b.len());
                 for ((id_a, cell_a, words_a), (id_b, cell_b, words_b)) in a.iter().zip(&b) {
@@ -1965,7 +2039,11 @@ mod tests {
             let state = control.download_state();
 
             // Births fill the lowest free slots first, so a death down there shifts all of them.
-            let victim = state.cells.iter().position(|c| c.flags_color & ALIVE_BIT != 0).unwrap();
+            let victim = state
+                .cells
+                .iter()
+                .position(|c| c.flags_color & ALIVE_BIT != 0)
+                .unwrap();
             let g = state.fine_a.len().isqrt() as f32;
             let distance = |cell: &Cell| {
                 let [x, y] = [0, 1].map(|axis| {
@@ -1997,12 +2075,16 @@ mod tests {
                 }
                 if tick_i == 2 {
                     assert!(births > 500, "too few births by tick 3: {births}");
-                    let [ctrl3, fork3] = [&control, &fork].map(|sim| inhabitants(&sim.download_state()));
+                    let [ctrl3, fork3] =
+                        [&control, &fork].map(|sim| inhabitants(&sim.download_state()));
                     let mut forked3 = std::collections::HashMap::<u32, Vec<_>>::new();
                     for (id, cell, words) in &fork3 {
                         forked3.entry(*id).or_default().push((cell, words));
                     }
-                    let far3: Vec<_> = ctrl3.iter().filter(|(_, c, _)| distance(c) > g / 4.0).collect();
+                    let far3: Vec<_> = ctrl3
+                        .iter()
+                        .filter(|(_, c, _)| distance(c) > g / 4.0)
+                        .collect();
                     assert!(far3.len() > 10_000, "{}", far3.len());
                     for (id, cell, words) in far3 {
                         let same = forked3.get(id).is_some_and(|candidates| {
@@ -2020,7 +2102,10 @@ mod tests {
             for (id, cell, words) in &fork {
                 forked.entry(*id).or_default().push((cell, words));
             }
-            let far: Vec<_> = control.iter().filter(|(_, c, _)| distance(c) > g / 4.0).collect();
+            let far: Vec<_> = control
+                .iter()
+                .filter(|(_, c, _)| distance(c) > g / 4.0)
+                .collect();
             assert!(far.len() > 10_000, "{}", far.len());
             let mut mismatches = 0usize;
             for (id, cell, _) in &far {
@@ -2269,11 +2354,8 @@ mod tests {
                     samples.push(n);
                 }
                 let mean = samples.iter().sum::<f64>() / samples.len() as f64;
-                let var = samples
-                    .iter()
-                    .map(|x| (x - mean).powi(2))
-                    .sum::<f64>()
-                    / samples.len() as f64;
+                let var =
+                    samples.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / samples.len() as f64;
                 let std = var.sqrt();
                 let target = f64::from(base.target_pop);
                 assert!(
@@ -2292,7 +2374,10 @@ mod tests {
                 sim.step(10);
                 let frozen_after = sim.read_stats();
                 assert_eq!(frozen_after.life_mu, frozen_before.life_mu, "{label}");
-                assert_eq!(frozen_after.life_mu_int, frozen_before.life_mu_int, "{label}");
+                assert_eq!(
+                    frozen_after.life_mu_int, frozen_before.life_mu_int,
+                    "{label}"
+                );
             }
 
             // Invalid unstable PI gain must be rejected by validate().
@@ -2340,8 +2425,7 @@ mod tests {
             }
             let pairs = 256usize;
             for i in 0..pairs {
-                let r = pcg4d([0xBEEF, i as u32, 1, 2])
-                    .map(|v| (v >> 8) as f32 / 16_777_216.0);
+                let r = pcg4d([0xBEEF, i as u32, 1, 2]).map(|v| (v >> 8) as f32 / 16_777_216.0);
                 // Keep cells away from x = 0 and x = G/2 seams so wrap stays symmetric.
                 let x = 6.0 + r[0] * (g * 0.5 - 12.0);
                 let y = 6.0 + r[1] * (g - 12.0);
@@ -2481,10 +2565,18 @@ mod tests {
                     let v = f64::from(after.coarse[y * csize + x][0]);
                     let mut dx = x as f64 - cx as f64;
                     let mut dy = y as f64 - cy as f64;
-                    if dx > csize as f64 * 0.5 { dx -= csize as f64; }
-                    if dx < -(csize as f64) * 0.5 { dx += csize as f64; }
-                    if dy > csize as f64 * 0.5 { dy -= csize as f64; }
-                    if dy < -(csize as f64) * 0.5 { dy += csize as f64; }
+                    if dx > csize as f64 * 0.5 {
+                        dx -= csize as f64;
+                    }
+                    if dx < -(csize as f64) * 0.5 {
+                        dx += csize as f64;
+                    }
+                    if dy > csize as f64 * 0.5 {
+                        dy -= csize as f64;
+                    }
+                    if dy < -(csize as f64) * 0.5 {
+                        dy += csize as f64;
+                    }
                     mass += v;
                     var += v * (dx * dx + dy * dy);
                 }
