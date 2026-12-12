@@ -194,6 +194,9 @@ PARAMS: tuple[Param, ...] = (
     _linear("polarity_vel_align", 0.0, 0.25),
     _linear("drag", 0.55, 0.90),
     _log("emit_strength", 0.20, 0.65),
+    # Slowest hidden-neuron memory of Gen-0 genomes: sigmoid(-1.2) forgets in ~4 ticks,
+    # sigmoid(-7) in ~1000. The fastest neurons stay at init_leak_max.
+    _linear("init_leak_min", -7.0, -1.2),
     _target_pop_param(),
 )
 

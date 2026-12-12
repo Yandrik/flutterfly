@@ -216,7 +216,8 @@ class WorldGenome:
         step[leak_lo:leak_hi] *= 0.5
         out[mask] += step[mask]
         np.clip(out, -12.0, 12.0, out=out)
-        np.clip(out[leak_lo:leak_hi], -4.0, 4.0, out=out[leak_lo:leak_hi])
+        # sigmoid(-8) keeps a neuron for ~3000 ticks; slower would never move in snorm16.
+        np.clip(out[leak_lo:leak_hi], -8.0, 4.0, out=out[leak_lo:leak_hi])
         return WorldGenome(self.rnn_hidden, self.rnn_fan_in, out)
 
 
