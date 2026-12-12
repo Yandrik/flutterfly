@@ -29,8 +29,19 @@ pub const ADHESION_DIM: u32 = 4;
 /// Fixed-point integer scaling factor for deterministic atomicAdd scatter.
 pub const FIXED_SCALE: f32 = 1024.0;
 
-/// Alive bit inside `Cell::flags_color` (bit 24; bits 0..23 hold packed RGB8).
+/// Alive bit inside `Cell::flags_color` (bit 24; bits 0..23 hold packed RGB8, 25..28 the genome).
 pub const ALIVE_BIT: u32 = 0x0100_0000;
+
+/// Most genomes one world can hold. Each cell names its genome in `Cell::flags_color`.
+pub const MAX_GENOMES: u32 = 16;
+/// Position and mask of the genome number inside `Cell::flags_color` (bits 25..28).
+pub const GENOME_SHIFT: u32 = 25;
+pub const GENOME_MASK: u32 = (MAX_GENOMES - 1) << GENOME_SHIFT;
+
+/// Genome number of a cell, from its `flags_color`.
+pub fn cell_genome(flags_color: u32) -> u32 {
+    (flags_color & GENOME_MASK) >> GENOME_SHIFT
+}
 
 /// Accumulator buffer plane counts (SoA plane layout inside i32 atomic buffers).
 pub const FINE_ACCUM_PLANES: u32 = 13;

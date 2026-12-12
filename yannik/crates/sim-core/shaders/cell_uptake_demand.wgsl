@@ -77,6 +77,8 @@ fn wrap1(i: i32, n: i32) -> i32 {
 @group(0) @binding(5) var<storage, read_write> accum_coarse: array<atomic<i32>>;
 // Persistent identity: 8 words of snorm16 pairs per cell, identity[slot * 8 + word].
 @group(0) @binding(6) var<storage, read> identity: array<u32>;
+// Live cells per genome this tick (genome number = bits 25..28 of `flags_color`).
+@group(0) @binding(7) var<storage, read_write> genome_counts: array<atomic<u32>, 16>;
 
 const PLANE_FINE_DEMAND: u32 = 0u;
 const PLANE_FINE_DENS: u32 = 1u;
@@ -178,6 +180,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let slot = gid.x;
     if (slot >= u.max_cells) { return; }
     if ((cells[slot].flags_color & ALIVE_BIT) == 0u) { return; }
+    atomicAdd(&genome_counts[(cells[slot].flags_color >> 25u) & 15u], 1u);
     let pos = cells[slot].pos;
     let mom = cells[slot].vel + POLARITY_MOMENTUM * cells[slot].polarity;
 

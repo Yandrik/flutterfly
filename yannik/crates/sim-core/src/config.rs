@@ -53,6 +53,8 @@ pub enum ColorSource {
     Identity,
     /// The first hidden neurons: what the cell is doing right now.
     Activity,
+    /// Which genome the cell runs: one fixed colour per genome.
+    Genome,
 }
 
 impl ColorSource {
@@ -60,6 +62,7 @@ impl ColorSource {
         match self {
             Self::Identity => 0,
             Self::Activity => 1,
+            Self::Genome => 2,
         }
     }
 }
@@ -273,6 +276,10 @@ pub struct SimConfig {
     pub init_adhesion_std: f32,
     /// What a cell's live colour shows (homeostatic turnover worlds only).
     pub color_source: ColorSource,
+    /// Genomes in the world (1..=16). Every cell runs one of them and passes it to its
+    /// daughters. Uniform worlds start with a random genome per cell, clonal worlds with one
+    /// genome per founder colony. Changing it restarts the world.
+    pub num_genomes: u32,
 }
 
 impl Default for SimConfig {
@@ -376,6 +383,7 @@ impl SimConfig {
             init_identity_gain: 1.0,
             init_adhesion_std: 1.0,
             color_source: ColorSource::Identity,
+            num_genomes: 1,
         }
     }
 
@@ -578,6 +586,12 @@ impl SimConfig {
             "identity_init_dims ({}) must be <= {}",
             self.identity_init_dims,
             crate::layout::IDENTITY_DIM
+        );
+        anyhow::ensure!(
+            (1..=crate::layout::MAX_GENOMES).contains(&self.num_genomes),
+            "num_genomes ({}) must be in 1..={}",
+            self.num_genomes,
+            crate::layout::MAX_GENOMES
         );
         self.rnn_shape()?;
         Ok(())

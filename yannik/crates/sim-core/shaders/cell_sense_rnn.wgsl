@@ -133,6 +133,9 @@ const LEN_COARSE: f32 = 40.0;
 const WEBER_EPS: f32 = 0.2;
 // Packing density below which a neighbourhood counts as mostly empty for adhesion.
 const ADHESION_DENSITY_FLOOR: f32 = 0.3;
+// The cell's genome number lives in bits 25..28 of `flags_color`.
+const GENOME_SHIFT: u32 = 25u;
+const GENOME_MASK: u32 = 0x1E000000u;
 
 // Per-workgroup telemetry sums: one storage atomic per 64 cells instead of one per cell.
 var<workgroup> wg_speed: atomic<u32>;
@@ -379,8 +382,12 @@ const ADHESION: u32 = 658u;
 const GAIN_REC: f32 = 0.70710677;
 const GAIN_OUT: f32 = 0.70710677;
 
+const GENOME_VEC4S: u32 = 662u;
+// Where the current cell's genome starts in `world_weights`; set per cell.
+var<private> genome_base: u32 = 0u;
+
 fn w4(word: u32) -> vec4<f32> {
-    return world_weights[word];
+    return world_weights[genome_base + word];
 }
 
 struct Inputs {
@@ -664,6 +671,9 @@ fn update_cell(slot: u32) {
         birth_flag[slot] = 0u;
         return;
     }
+    // Every weight read below goes to this cell's genome.
+    let genome_bits = cell.flags_color & GENOME_MASK;
+    genome_base = (genome_bits >> GENOME_SHIFT) * GENOME_VEC4S;
 
     let g = f32(u.grid_size);
     let dc = u.cell_diameter_texels;
@@ -1048,11 +1058,16 @@ fn update_cell(slot: u32) {
             ), vec2<f32>(-1.0), vec2<f32>(1.0));
         }
         let shown_mag = length(shown);
-        let hue = select(0.0, atan2(shown.y, shown.x) / TAU, shown_mag > 1e-4);
-        let sat = clamp(shown_mag * 2.4, 0.0, 0.96);
+        var hue = select(0.0, atan2(shown.y, shown.x) / TAU, shown_mag > 1e-4);
+        var sat = clamp(shown_mag * 2.4, 0.0, 0.96);
+        if (u.color_source == 2u) {
+            // One fixed hue per genome, a golden-ratio step apart.
+            hue = fract(0.07 + 0.61803399 * f32(genome_bits >> GENOME_SHIFT));
+            sat = 0.85;
+        }
         let value = clamp(0.42 + 0.28 * sat + 0.18 * g_norm + 0.35 * activity, 0.26, 1.0);
         let rgb = value * mix(vec3<f32>(1.0), hue_to_rgb(hue), sat);
-        cell.flags_color = pack_color(rgb) | ALIVE_BIT;
+        cell.flags_color = pack_color(rgb) | ALIVE_BIT | genome_bits;
     } else {
         // Legacy lineage-tinted functional colouring (used when turnover_rate == 0).
         let lineage_angle = TAU * f32(cell.lineage_id >> 8u) / 16777216.0;
@@ -1071,7 +1086,7 @@ fn update_cell(slot: u32) {
         let value = clamp(0.32 + 0.52 * fullness + 0.55 * activity, 0.0, 1.0);
         let saturation = clamp(0.94 - 0.30 * activity, 0.62, 1.0);
         let rgb = value * mix(vec3<f32>(1.0), hue_to_rgb(hue / TAU), saturation);
-        cell.flags_color = pack_color(rgb) | ALIVE_BIT;
+        cell.flags_color = pack_color(rgb) | ALIVE_BIT | genome_bits;
     }
 
     cells[slot] = cell;

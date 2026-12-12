@@ -56,13 +56,25 @@ impl WorldGenome {
 
     /// Deterministic developmental genome sampled from `cfg.seed` and initialization gains.
     pub fn from_seed(cfg: &SimConfig) -> Result<Self> {
+        Self::from_seed_slot(cfg, 0)
+    }
+
+    /// The `cfg.num_genomes` genomes a fresh world starts with.
+    pub fn set_from_seed(cfg: &SimConfig) -> Result<Vec<Self>> {
+        (0..cfg.num_genomes)
+            .map(|slot| Self::from_seed_slot(cfg, slot))
+            .collect()
+    }
+
+    /// Genome number `slot` of the world seeded by `cfg`; slot 0 is [`Self::from_seed`].
+    pub fn from_seed_slot(cfg: &SimConfig, slot: u32) -> Result<Self> {
         let shape = cfg.rnn_shape()?;
         let at = shape.offsets();
         let total_vec4s = at.total as usize;
         let mut weights = vec![0.0f32; total_vec4s * 4];
 
         let seed_lo = cfg.seed as u32;
-        let seed_hi = (cfg.seed >> 32) as u32 ^ GENOME_INIT_SALT;
+        let seed_hi = (cfg.seed >> 32) as u32 ^ GENOME_INIT_SALT ^ slot.wrapping_mul(0x9E37_79B1);
         let base_std = cfg.init_weight_std * 4.0;
         let sparsity = cfg.init_sparsity.clamp(0.0, 0.95);
         let leak_lo = cfg.init_leak_min.min(cfg.init_leak_max);
@@ -172,6 +184,18 @@ impl WorldGenome {
         hasher.update(&self.rnn_hidden.to_le_bytes());
         hasher.update(&self.rnn_fan_in.to_le_bytes());
         hasher.update(self.as_bytes());
+        hasher.finalize().to_hex().to_string()
+    }
+
+    /// Digest of a world's genomes; with a single genome, that genome's [`Self::hash`].
+    pub fn set_hash(genomes: &[Self]) -> String {
+        if let [genome] = genomes {
+            return genome.hash();
+        }
+        let mut hasher = blake3::Hasher::new();
+        for genome in genomes {
+            hasher.update(genome.hash().as_bytes());
+        }
         hasher.finalize().to_hex().to_string()
     }
 

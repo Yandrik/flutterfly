@@ -29,6 +29,7 @@ use crate::layout::{
     MED_ACCUM_PLANES, SCAN_BLOCK_SIZE, SCAN_THREADS, SimStats, SimUniforms, fresh_cell_id,
     hsv_to_rgb, pack_flags_color, pack2x16snorm, pcg4d, unpack2x16snorm,
 };
+use crate::layout::{GENOME_MASK, GENOME_SHIFT, MAX_GENOMES, cell_genome};
 use crate::rnn::{self, HIDDEN_CHUNKS, RnnShape};
 
 const UNIFORM_SIZE: u64 = std::mem::size_of::<SimUniforms>() as u64;
@@ -86,17 +87,19 @@ pub struct CellInspectInfo {
 
 /// Complete CPU copy of the simulation state, in GPU memory layout.
 ///
-/// Every cell shares `genome` (`WorldGenome` full-`f32` uniform weights). `hidden_ext[word * slots + slot]`
+/// Every cell runs one of `genomes` (`WorldGenome` full-`f32` weights), named by the genome bits
+/// of its `flags_color`. `hidden_ext[word * slots + slot]`
 /// holds the activations that do not fit into `Cell` and is empty for 8 neurons. Grids are row-major
 /// RGBA32F texels.
 #[derive(Clone, Debug, Default)]
 pub struct EngineState {
-    /// Network shape that gives `genome` and `hidden_ext` their dimensions.
+    /// Network shape that gives `genomes` and `hidden_ext` their dimensions.
     pub shape: RnnShape,
     pub tick: u32,
     pub stats: SimStats,
     pub cells: Vec<Cell>,
-    pub genome: WorldGenome,
+    /// The world's genomes, `config.num_genomes` of them.
+    pub genomes: Vec<WorldGenome>,
     pub hidden_ext: Vec<u32>,
     /// Persistent identity, `identity[slot * IDENTITY_WORDS + word]` (snorm16 pairs).
     pub identity: Vec<u32>,
@@ -189,7 +192,7 @@ impl Layouts {
                 "field_step",
                 &[Uniform, Tex, Tex, Tex, Tex, Out, Out, Out, Out, Ro],
             ),
-            demand: make("cell_uptake_demand", &[Uniform, Ro, Tex, Rw, Rw, Rw, Ro]),
+            demand: make("cell_uptake_demand", &[Uniform, Ro, Tex, Rw, Rw, Rw, Ro, Rw]),
             sense: make(
                 "cell_sense_rnn",
                 &[
@@ -460,6 +463,8 @@ struct GpuState {
     accum: [wgpu::Buffer; 3],
     /// Persistent identity, `IDENTITY_WORDS` words per cell.
     identity: wgpu::Buffer,
+    /// Live cells per genome, counted every tick (not part of the state).
+    genome_counts: wgpu::Buffer,
     /// Identity fields Z0..Z3, rebuilt from the cells every tick (not part of the state).
     #[allow(dead_code)] // owned here, used through the bind groups
     ident_field: Grid,
@@ -516,9 +521,10 @@ impl GpuState {
             UNIFORM_SIZE,
             Usage::UNIFORM | Usage::COPY_DST,
         );
+        // Room for every genome slot, so the number of genomes never reallocates.
         let world_weights = buffer(
             "world weights",
-            u64::from(shape.weight_vec4s()) * 16,
+            u64::from(shape.weight_vec4s()) * 16 * u64::from(MAX_GENOMES),
             Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
         );
         let cells = buffer("cells", slots * CELL_SIZE, state);
@@ -534,6 +540,7 @@ impl GpuState {
         let cell_ids = buffer("cell_ids", slots * 4, state);
         let identity = buffer("identity", slots * u64::from(IDENTITY_WORDS) * 4, state);
         let ident_field = Grid::new(device, "ident_field", g);
+        let genome_counts = buffer("genome_counts", u64::from(MAX_GENOMES) * 4, state);
         let stats = buffer("stats", STATS_SIZE, state);
         let indirect = buffer(
             "birth dispatch",
@@ -627,6 +634,7 @@ impl GpuState {
                     accum_med.clone(),
                     accum_coarse.clone(),
                     buf(&identity),
+                    buf(&genome_counts),
                 ],
             ),
             prepare_01: bind(
@@ -709,6 +717,7 @@ impl GpuState {
             hidden_ext,
             hidden_prev,
             identity,
+            genome_counts,
             ident_field,
             cell_ids,
             stats,
@@ -738,8 +747,10 @@ pub struct SimEngine {
     config: SimConfig,
     /// Resolved from `config`; only [`Self::reset`] changes it.
     shape: RnnShape,
-    /// Shared developmental DNA currently active on the GPU.
-    genome: WorldGenome,
+    /// The world's genomes as active on the GPU, `config.num_genomes` of them.
+    genomes: Vec<WorldGenome>,
+    /// `WorldGenome::hash` of each genome, kept so telemetry need not rehash every weight.
+    genome_hashes: Vec<String>,
     tick: u32,
     layouts: Layouts,
     /// As written or hot-reloaded, i.e. not yet specialized for `shape`.
@@ -756,19 +767,31 @@ impl SimEngine {
         queue: Arc<wgpu::Queue>,
         config: SimConfig,
     ) -> Result<Self> {
-        let genome = WorldGenome::from_seed(&config)?;
-        Self::new_with_genome(device, queue, config, genome)
+        let genomes = WorldGenome::set_from_seed(&config)?;
+        Self::new_with_genomes(device, queue, config, genomes)
     }
 
+    /// A world whose first genome is `genome`; any further ones are seeded from `config`.
     pub fn new_with_genome(
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
         config: SimConfig,
         genome: WorldGenome,
     ) -> Result<Self> {
+        let genomes = genomes_led_by(&config, genome)?;
+        Self::new_with_genomes(device, queue, config, genomes)
+    }
+
+    /// A world running exactly `genomes`, one per genome slot of `config`.
+    pub fn new_with_genomes(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        config: SimConfig,
+        genomes: Vec<WorldGenome>,
+    ) -> Result<Self> {
         config.validate()?;
         let shape = config.rnn_shape()?;
-        genome.validate(shape)?;
+        validate_genomes(&config, shape, &genomes)?;
         let sources = SHADERS.map(|(_, source)| source.to_owned());
         let layouts = with_error_scope(&device, || Layouts::new(&device))
             .context("device cannot bind the simulation resources")?;
@@ -780,7 +803,8 @@ impl SimEngine {
             queue,
             config,
             shape,
-            genome,
+            genome_hashes: genomes.iter().map(WorldGenome::hash).collect(),
+            genomes,
             tick: 0,
             layouts,
             shader_hash: hash_sources(&specialized),
@@ -802,19 +826,105 @@ impl SimEngine {
         self.shape
     }
 
-    /// Shared developmental genome currently executing on the GPU.
+    /// The world's first genome (its only one unless `num_genomes > 1`).
     pub fn genome(&self) -> &WorldGenome {
-        &self.genome
+        &self.genomes[0]
     }
 
-    /// Hot-swaps the shared developmental genome on the next tick without restarting the world.
-    pub fn set_genome(&mut self, genome: WorldGenome) -> Result<()> {
+    /// Every genome of the world, by genome number.
+    pub fn genomes(&self) -> &[WorldGenome] {
+        &self.genomes
+    }
+
+    /// [`WorldGenome::hash`] of every genome, by genome number.
+    pub fn genome_hashes(&self) -> &[String] {
+        &self.genome_hashes
+    }
+
+    /// Hot-swaps genome number `slot` on the next tick without restarting the world. The cells
+    /// that run it keep their state.
+    pub fn set_genome(&mut self, slot: u32, genome: WorldGenome) -> Result<()> {
+        ensure!(
+            (slot as usize) < self.genomes.len(),
+            "genome {slot} does not exist; this world has {}",
+            self.genomes.len()
+        );
         genome.validate(self.shape)?;
-        self.queue
-            .write_buffer(&self.gpu.world_weights, 0, genome.as_bytes());
+        self.queue.write_buffer(
+            &self.gpu.world_weights,
+            u64::from(slot) * self.genome_bytes(),
+            genome.as_bytes(),
+        );
         self.flush();
-        self.genome = genome;
+        self.genome_hashes[slot as usize] = genome.hash();
+        self.genomes[slot as usize] = genome;
         Ok(())
+    }
+
+    /// Bytes one genome takes in `world_weights`.
+    fn genome_bytes(&self) -> u64 {
+        u64::from(self.shape.weight_vec4s()) * 16
+    }
+
+    /// Live cells per genome as of the last completed tick (all zero before the first).
+    pub fn read_genome_counts(&self) -> Vec<u32> {
+        let mut counts: Vec<u32> = self.read_vec(&self.gpu.genome_counts);
+        counts.truncate(self.genomes.len());
+        counts
+    }
+
+    /// Hands the `count` live cells nearest to a randomly picked live cell over to genome
+    /// `slot`, as undifferentiated cells (identity and the activations kept in `Cell` cleared),
+    /// and returns how many were converted. This is how a genome that died out, or one that was
+    /// just imported, gets a colony to grow from.
+    pub fn inject_genome(&mut self, slot: u32, count: u32, seed: u64) -> Result<u32> {
+        ensure!(
+            (slot as usize) < self.genomes.len(),
+            "genome {slot} does not exist; this world has {}",
+            self.genomes.len()
+        );
+        let cells: Vec<Cell> = self.read_vec(&self.gpu.cells);
+        let mut live: Vec<usize> = (0..cells.len())
+            .filter(|&i| cells[i].flags_color & ALIVE_BIT != 0)
+            .collect();
+        ensure!(!live.is_empty(), "the world has no live cells to convert");
+        let pick = pcg4d([seed as u32, (seed >> 32) as u32, self.tick, 0x494E_4A45]);
+        let centre = cells[live[pick[0] as usize % live.len()]].pos;
+        let g = self.config.grid_size as f32;
+        let distance = |i: usize| -> f32 {
+            let d: [f32; 2] = std::array::from_fn(|axis| {
+                let d = (cells[i].pos[axis] - centre[axis]).abs();
+                d.min(g - d)
+            });
+            d[0] * d[0] + d[1] * d[1]
+        };
+        let count = (count as usize).clamp(1, live.len());
+        if count < live.len() {
+            live.select_nth_unstable_by(count - 1, |&a, &b| {
+                distance(a).total_cmp(&distance(b)).then(a.cmp(&b))
+            });
+            live.truncate(count);
+        }
+        let blank = [0u32; IDENTITY_WORDS as usize];
+        for &i in &live {
+            let cell = Cell {
+                flags_color: (cells[i].flags_color & !GENOME_MASK) | (slot << GENOME_SHIFT),
+                hidden_packed: [0; 4],
+                ..cells[i]
+            };
+            self.queue.write_buffer(
+                &self.gpu.cells,
+                i as u64 * CELL_SIZE,
+                bytemuck::bytes_of(&cell),
+            );
+            self.queue.write_buffer(
+                &self.gpu.identity,
+                i as u64 * u64::from(IDENTITY_WORDS) * 4,
+                bytemuck::cast_slice(&blank),
+            );
+        }
+        self.flush();
+        Ok(live.len() as u32)
     }
 
     /// Number of completed (recorded) ticks.
@@ -915,19 +1025,30 @@ impl SimEngine {
         self.config.homeo_ki = 0.0;
     }
 
-    /// Restarts from tick 0 with `config`, sampling a fresh deterministic `WorldGenome` from `config.seed`.
+    /// Restarts from tick 0 with `config`, sampling fresh deterministic genomes from `config.seed`.
     pub fn reset(&mut self, config: SimConfig) -> Result<()> {
-        let genome = WorldGenome::from_seed(&config)?;
-        self.reset_with_genome(config, genome)
+        let genomes = WorldGenome::set_from_seed(&config)?;
+        self.reset_with_genomes(config, genomes)
     }
 
-    /// Restarts from tick 0 with `config` and an explicit shared `WorldGenome`, reallocating GPU
-    /// memory only if its size changed and recompiling shaders only if the network shape did.
-    /// On error the engine keeps its current world.
+    /// Restarts from tick 0 with `genome` as the first genome; any further ones are seeded
+    /// from `config`.
     pub fn reset_with_genome(&mut self, config: SimConfig, genome: WorldGenome) -> Result<()> {
+        let genomes = genomes_led_by(&config, genome)?;
+        self.reset_with_genomes(config, genomes)
+    }
+
+    /// Restarts from tick 0 with `config` and explicit genomes, reallocating GPU memory only if
+    /// its size changed and recompiling shaders only if the network shape did.
+    /// On error the engine keeps its current world.
+    pub fn reset_with_genomes(
+        &mut self,
+        config: SimConfig,
+        genomes: Vec<WorldGenome>,
+    ) -> Result<()> {
         config.validate()?;
         let shape = config.rnn_shape()?;
-        genome.validate(shape)?;
+        validate_genomes(&config, shape, &genomes)?;
         let specialized = (shape != self.shape)
             .then(|| -> Result<_> {
                 let sources = specialize(&self.sources, shape)?;
@@ -947,7 +1068,8 @@ impl SimEngine {
             self.shape = shape;
         }
         self.config = config;
-        self.genome = genome;
+        self.genome_hashes = genomes.iter().map(WorldGenome::hash).collect();
+        self.genomes = genomes;
         self.tick = 0;
         self.initialize();
         Ok(())
@@ -1036,6 +1158,7 @@ impl SimEngine {
         for buffer in accum {
             encoder.clear_buffer(buffer, 0, None);
         }
+        encoder.clear_buffer(&self.gpu.genome_counts, 0, None);
         let deaths = std::mem::offset_of!(SimStats, deaths_this_tick) as u64;
         let sums = std::mem::offset_of!(SimStats, speed_sum_fixed) as u64;
         encoder.clear_buffer(stats, deaths, Some(4));
@@ -1208,16 +1331,17 @@ impl SimEngine {
     pub fn compute_state_hash(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&self.tick.to_le_bytes());
-        for buffer in [
-            &self.gpu.stats,
-            &self.gpu.cells,
-            &self.gpu.world_weights,
-            &self.gpu.identity,
+        let weights = self.genome_bytes() * self.genomes.len() as u64;
+        for (buffer, size) in [
+            (&self.gpu.stats, None),
+            (&self.gpu.cells, None),
+            (&self.gpu.world_weights, Some(weights)),
+            (&self.gpu.identity, None),
         ]
         .into_iter()
-            .chain(self.hidden_ext())
+        .chain(self.hidden_ext().iter().map(|buffer| (buffer, None)))
         {
-            self.read_buffer(buffer, 0, buffer.size(), |bytes| {
+            self.read_buffer(buffer, 0, size.unwrap_or(buffer.size()), |bytes| {
                 hasher.update(bytes);
             });
         }
@@ -1255,18 +1379,23 @@ impl SimEngine {
         };
         let [fine_a, fine_b, med, coarse] = self.gpu.grids[0].all().map(grid);
         let weights: Vec<f32> = self.read_vec(&self.gpu.world_weights);
-        let genome = WorldGenome {
-            format_version: crate::genome::GENOME_FORMAT_VERSION,
-            rnn_hidden: self.shape.hidden(),
-            rnn_fan_in: self.shape.fan_in(),
-            weights,
-        };
+        let floats = self.shape.weight_vec4s() as usize * 4;
+        let genomes = weights
+            .chunks_exact(floats)
+            .take(self.genomes.len())
+            .map(|weights| WorldGenome {
+                format_version: crate::genome::GENOME_FORMAT_VERSION,
+                rnn_hidden: self.shape.hidden(),
+                rnn_fan_in: self.shape.fan_in(),
+                weights: weights.to_vec(),
+            })
+            .collect();
         EngineState {
             shape: self.shape,
             tick: self.tick,
             stats: self.read_stats(),
             cells: self.read_vec(&self.gpu.cells),
-            genome,
+            genomes,
             hidden_ext: self
                 .hidden_ext()
                 .iter()
@@ -1282,8 +1411,8 @@ impl SimEngine {
     }
 
     /// Replaces the complete simulation state (checkpoint restore). `state` must come from an
-    /// engine with the same `grid_size`, `max_cells` and network shape; nothing is written
-    /// otherwise.
+    /// engine with the same `grid_size`, `max_cells`, network shape and number of genomes;
+    /// nothing is written otherwise.
     pub fn upload_state(&mut self, state: &EngineState) -> Result<()> {
         let slots = self.config.max_cells as usize;
         ensure!(
@@ -1292,7 +1421,16 @@ impl SimEngine {
             state.shape,
             self.shape
         );
-        state.genome.validate(self.shape)?;
+        validate_genomes(&self.config, self.shape, &state.genomes)?;
+        let strays = state.cells.iter().filter(|cell| {
+            cell.flags_color & ALIVE_BIT != 0
+                && cell_genome(cell.flags_color) as usize >= state.genomes.len()
+        });
+        ensure!(
+            strays.count() == 0,
+            "state has cells of a genome beyond its {} genome(s)",
+            state.genomes.len()
+        );
         let ext = self.shape.hidden_ext_words() as usize;
         let [fine_a, fine_b, med, coarse] = self.gpu.grids[0].all();
         for (name, got, want) in [
@@ -1313,8 +1451,7 @@ impl SimEngine {
         self.queue
             .write_buffer(&self.gpu.stats, 0, bytemuck::bytes_of(&state.stats));
         self.write_buffer(&self.gpu.cells, 0, bytemuck::cast_slice(&state.cells));
-        self.queue
-            .write_buffer(&self.gpu.world_weights, 0, state.genome.as_bytes());
+        self.write_genomes(&state.genomes);
         self.write_hidden_ext(&state.hidden_ext);
         self.write_buffer(&self.gpu.identity, 0, bytemuck::cast_slice(&state.identity));
         self.write_grid(fine_a, &state.fine_a);
@@ -1323,7 +1460,8 @@ impl SimEngine {
         self.write_grid(coarse, &state.coarse);
         self.write_buffer(&self.gpu.cell_ids, 0, bytemuck::cast_slice(&state.cell_ids));
         self.flush();
-        self.genome = state.genome.clone();
+        self.genomes = state.genomes.clone();
+        self.genome_hashes = self.genomes.iter().map(WorldGenome::hash).collect();
         self.tick = state.tick;
         Ok(())
     }
@@ -1439,7 +1577,18 @@ impl SimEngine {
         self.device.poll(wgpu::Maintain::Wait);
     }
 
-    /// Writes the deterministic tick-0 state for the current config and shared genome.
+    /// Writes `genomes` back to back into `world_weights`.
+    fn write_genomes(&self, genomes: &[WorldGenome]) {
+        for (slot, genome) in (0u64..).zip(genomes) {
+            self.queue.write_buffer(
+                &self.gpu.world_weights,
+                slot * self.genome_bytes(),
+                genome.as_bytes(),
+            );
+        }
+    }
+
+    /// Writes the deterministic tick-0 state for the current config and genomes.
     fn initialize(&self) {
         let cfg = &self.config;
         self.write_buffer(
@@ -1457,8 +1606,12 @@ impl SimEngine {
             .map(|slot| fresh_cell_id(0, slot))
             .collect();
         self.write_buffer(&self.gpu.cell_ids, 0, bytemuck::cast_slice(&ids));
-        self.queue
-            .write_buffer(&self.gpu.world_weights, 0, self.genome.as_bytes());
+        self.write_genomes(&self.genomes);
+        self.queue.write_buffer(
+            &self.gpu.genome_counts,
+            0,
+            bytemuck::cast_slice(&[0u32; MAX_GENOMES as usize]),
+        );
 
         let [fine_a, fine_b, med, coarse] = self.gpu.grids[0].all();
         self.write_grid(fine_a, &initial_fine_a(cfg));
@@ -1523,6 +1676,7 @@ const STREAM_HIDDEN: u32 = 0x2003;
 const STREAM_IDENTITY: u32 = 0x2004;
 const STREAM_CLUSTER: u32 = 0x2005;
 const STREAM_NUTRIENT: u32 = 0x2006;
+const STREAM_GENOME: u32 = 0x2007;
 
 fn init_rand(cfg: &SimConfig, id: u32, stream: u32) -> [u32; 4] {
     pcg4d([
@@ -1544,6 +1698,36 @@ fn triangular(r: u32) -> f32 {
 }
 
 /// Founder cluster carried by initial slot `slot`.
+/// `genome` followed by seeded genomes for the remaining slots of `config`.
+fn genomes_led_by(config: &SimConfig, genome: WorldGenome) -> Result<Vec<WorldGenome>> {
+    let mut genomes = WorldGenome::set_from_seed(config)?;
+    genomes[0] = genome;
+    Ok(genomes)
+}
+
+fn validate_genomes(config: &SimConfig, shape: RnnShape, genomes: &[WorldGenome]) -> Result<()> {
+    ensure!(
+        genomes.len() == config.num_genomes as usize,
+        "{} genome(s) given, but the world has {}",
+        genomes.len(),
+        config.num_genomes
+    );
+    genomes.iter().try_for_each(|genome| genome.validate(shape))
+}
+
+/// Genome of initial cell `slot`: one per founder colony in clonal worlds (in turn, so every
+/// genome gets colonies), a random one per cell otherwise.
+fn initial_genome(cfg: &SimConfig, slot: u32) -> u32 {
+    match cfg.init_mode {
+        // The top bits of the hash; its lowest bits are not evenly spread.
+        InitMode::Uniform => {
+            let unit = init_unit(cfg, slot, STREAM_GENOME)[0];
+            ((unit * cfg.num_genomes as f32) as u32).min(cfg.num_genomes - 1)
+        }
+        InitMode::Clonal => founder_of(cfg, slot) % cfg.num_genomes,
+    }
+}
+
 fn founder_of(cfg: &SimConfig, slot: u32) -> u32 {
     match cfg.init_mode {
         InitMode::Uniform => slot,
@@ -1607,6 +1791,7 @@ fn initial_cells(cfg: &SimConfig) -> Vec<Cell> {
             let [r, g, b] = hsv_to_rgb(hue, 0.85, 0.8);
             cell.flags_color = pack_flags_color(r, g, b, true);
         }
+        cell.flags_color |= initial_genome(cfg, slot) << GENOME_SHIFT;
         for (pair, packed) in (0u32..).zip(&mut cell.hidden_packed) {
             *packed = initial_hidden_pair(cfg, slot, pair);
         }
@@ -1861,9 +2046,9 @@ mod tests {
                 let mut state = sim.download_state();
                 let at = shape.offsets();
                 let in_floats = at.w_rec as usize * 4;
-                state.genome.weights[..in_floats].fill(0.0);
+                state.genomes[0].weights[..in_floats].fill(0.0);
                 // Center the division readout bias so ~half of cells divide deterministically.
-                *state.genome.growth_bias_mut() = 0.0;
+                *state.genomes[0].growth_bias_mut() = 0.0;
                 sim.upload_state(&state).unwrap();
                 sim.step(1);
                 let after = sim.download_state();
@@ -1878,7 +2063,7 @@ mod tests {
                 };
                 let (n, k) = (shape.hidden() as usize, shape.fan_in() as usize);
                 let (gain_rec, gain_out) = ((8.0 / k as f32).sqrt(), (8.0 / n as f32).sqrt());
-                let w = &state.genome.weights;
+                let w = &state.genomes[0].weights;
                 let w_rec = &w[at.w_rec as usize * 4..at.b_h as usize * 4];
                 let b_h = &w[at.b_h as usize * 4..at.b_leak as usize * 4];
                 let b_leak = &w[at.b_leak as usize * 4..at.w_out as usize * 4];
@@ -1981,7 +2166,7 @@ mod tests {
             }
             sim0.upload_state(&st).unwrap();
             let mut st1 = st.clone();
-            st1.genome = sim1.genome().clone();
+            st1.genomes = sim1.genomes().to_vec();
             sim1.upload_state(&st1).unwrap();
             sim0.step(1);
             sim1.step(1);
@@ -2303,7 +2488,7 @@ mod tests {
             let mut a = engine(&gpu, &cfg);
             let mut b = engine(&gpu, &cfg);
             let mutated = a.genome().mutate(777, 0.25, 0.5);
-            b.set_genome(mutated.clone()).unwrap();
+            b.set_genome(0, mutated.clone()).unwrap();
             assert_eq!(b.genome(), &mutated);
             a.step(20);
             b.step(20);
@@ -2319,7 +2504,90 @@ mod tests {
             .unwrap();
             c.step(20);
             assert_eq!(c.compute_state_hash(), b.compute_state_hash());
-            assert_eq!(c.download_state().genome, mutated);
+            assert_eq!(c.download_state().genomes, [mutated]);
+        }
+    }
+
+    #[test]
+    fn several_genomes_share_one_world() {
+        use crate::layout::cell_genome;
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                num_genomes: 4,
+                ..small()
+            };
+            // The first genome of a set is the genome a single-genome world would get.
+            let seeded = WorldGenome::set_from_seed(&cfg).unwrap();
+            assert_eq!(seeded[0], WorldGenome::from_seed(&small()).unwrap());
+            assert!(seeded[1..].iter().all(|g| g != &seeded[0]) && seeded[1] != seeded[2]);
+
+            let mut sim = engine(&gpu, &cfg);
+            assert_eq!(sim.genomes(), &seeded[..]);
+            sim.step(1);
+            // Counts are taken at the start of the tick: the initial cells, every genome present.
+            let counts = sim.read_genome_counts();
+            assert_eq!(counts.len(), 4);
+            assert_eq!(counts.iter().sum::<u32>(), cfg.initial_pop);
+            assert!(counts.iter().all(|&c| c > cfg.initial_pop / 8), "{counts:?}");
+
+            // Daughters inherit: after many births no cell names a genome that does not exist,
+            // and the per-genome counts still add up to the population.
+            sim.step(80);
+            let before = sim.read_stats().live_count;
+            sim.step(1);
+            assert_eq!(sim.read_genome_counts().iter().sum::<u32>(), before);
+            let state = sim.download_state();
+            assert!(alive(&state).all(|c| cell_genome(c.flags_color) < 4));
+            assert!(state.stats.births_accepted > 0 && state.genomes == seeded);
+
+            // A genome's weights only steer its own cells. Two null genomes that differ in the
+            // growth bias alone: whichever slot holds the reluctant one loses the world.
+            let pair = SimConfig {
+                num_genomes: 2,
+                ..small()
+            };
+            let shape = pair.rnn_shape().unwrap();
+            let biased = |bias: f32| {
+                let mut genome = WorldGenome::zero(shape);
+                *genome.growth_bias_mut() = bias;
+                genome
+            };
+            let mut contest = engine(&gpu, &pair);
+            for (eager, shy) in [(0, 1), (1, 0)] {
+                contest.reset(pair.clone()).unwrap();
+                contest.set_genome(eager, biased(1.0)).unwrap();
+                contest.set_genome(shy, biased(-1.0)).unwrap();
+                contest.step(300);
+                let counts = contest.read_genome_counts();
+                assert!(
+                    counts[shy as usize] * 4 < counts[eager as usize],
+                    "{}: genome {shy} refuses to grow but kept {} of {} cells",
+                    gpu.info.name,
+                    counts[shy as usize],
+                    counts[0] + counts[1]
+                );
+            }
+            assert!(contest.set_genome(2, biased(0.0)).is_err());
+
+            // Injecting plants a colony of blank cells of the chosen genome.
+            let planted = contest.inject_genome(1, 150, 9).unwrap();
+            assert_eq!(planted, 150);
+            let state = contest.download_state();
+            let planted_hash = contest.compute_state_hash();
+            let blank = alive(&state)
+                .filter(|c| cell_genome(c.flags_color) == 1 && c.hidden_packed == [0; 4])
+                .count();
+            assert!(blank >= 150, "{blank}");
+            assert!(contest.inject_genome(2, 10, 9).is_err());
+            contest.step(1);
+            assert!(contest.read_genome_counts()[1] >= 150);
+
+            // The number of genomes belongs to the world: a state does not fit another count.
+            let mut single = engine(&gpu, &small());
+            assert!(single.upload_state(&state).is_err());
+            single.reset(pair.clone()).unwrap();
+            single.upload_state(&state).unwrap();
+            assert_eq!(single.compute_state_hash(), planted_hash);
         }
     }
 
@@ -2343,7 +2611,7 @@ mod tests {
             let mut sim = engine(&gpu, &hot);
             let mut hot_genome = sim.genome().clone();
             *hot_genome.growth_bias_mut() = 1.2;
-            sim.set_genome(hot_genome).unwrap();
+            sim.set_genome(0, hot_genome).unwrap();
             sim.step(700);
             let s = sim.read_stats();
             assert_eq!(s.non_finite_count, 0);
@@ -2613,7 +2881,7 @@ mod tests {
                 gpu.device.clone(),
                 gpu.queue.clone(),
                 polar_cfg,
-                state.genome.clone(),
+                state.genomes[0].clone(),
             )
             .unwrap();
             po.upload_state(&state).unwrap();

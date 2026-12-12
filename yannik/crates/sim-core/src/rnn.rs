@@ -323,8 +323,11 @@ fn sense_block(shape: RnnShape) -> String {
     line(format!("const GAIN_REC: f32 = {:?};", gain(shape.fan_in)));
     line(format!("const GAIN_OUT: f32 = {:?};\n", gain(hidden)));
 
+    line(format!("const GENOME_VEC4S: u32 = {}u;", at.total));
+    line("// Where the current cell's genome starts in `world_weights`; set per cell.".into());
+    line("var<private> genome_base: u32 = 0u;\n".into());
     line("fn w4(word: u32) -> vec4<f32> {".into());
-    line("    return world_weights[word];".into());
+    line("    return world_weights[genome_base + word];".into());
     line("}\n".into());
 
     line("struct Inputs {".into());

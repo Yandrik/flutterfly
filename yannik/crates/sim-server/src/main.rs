@@ -592,6 +592,9 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
                                 let needs_reply = matches!(
                                     cmd,
                                     ClientMessage::LoadJob { .. }
+                                        | ClientMessage::ExportGenome { .. }
+                                        | ClientMessage::ImportGenome { .. }
+                                        | ClientMessage::InjectGenome { .. }
                                         | ClientMessage::BreedSpecimen { .. }
                                         | ClientMessage::SaveCheckpoint { .. }
                                         | ClientMessage::InspectPixel { .. }

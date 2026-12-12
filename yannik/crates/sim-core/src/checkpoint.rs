@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use crate::config::SimConfig;
 use crate::engine::{EngineState, SimEngine};
 use crate::genome::{GENOME_FORMAT_VERSION, WorldGenome};
-use crate::layout::{ALIVE_BIT, Cell, IDENTITY_WORDS, SimStats, fresh_cell_id};
+use crate::layout::{
+    ALIVE_BIT, Cell, GENOME_MASK, IDENTITY_WORDS, SimStats, cell_genome, fresh_cell_id,
+};
 use crate::rnn::RnnShape;
 
 const _: () = assert!(
@@ -269,7 +271,7 @@ pub fn save_checkpoint(
         compute_shader_hash: engine.shader_hash(),
         render_shader_hash: render_shader_hash.to_owned(),
         state_hash: state_hash(&state),
-        genome_hash: state.genome.hash(),
+        genome_hash: WorldGenome::set_hash(&state.genomes),
         created_unix_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .context("system clock is before 1970")?
@@ -290,7 +292,8 @@ pub fn save_checkpoint(
     write_container(path, CHECKPOINT_MAGIC, &json, |body| {
         body.write_all(&state.tick.to_le_bytes())?;
         body.write_all(bytemuck::bytes_of(&state.stats))?;
-        let sections = state_sections(&state);
+        let weights = all_weights(&state);
+        let sections = state_sections(&state, &weights);
         for (len, _) in sections {
             body.write_all(&(len as u32).to_le_bytes())?;
         }
@@ -323,8 +326,9 @@ pub fn load_checkpoint(engine: &mut SimEngine, path: &Path) -> Result<Checkpoint
     let current = engine.config();
     if (current.grid_size, current.max_cells) != (meta.grid_size, meta.max_cells)
         || engine.rnn_shape() != state.shape
+        || current.num_genomes != meta.config.num_genomes
     {
-        engine.reset_with_genome(meta.config.clone(), state.genome.clone())?;
+        engine.reset_with_genomes(meta.config.clone(), state.genomes.clone())?;
     } else {
         engine.update_config(meta.config.clone());
     }
@@ -355,7 +359,9 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
     let stats = read_pod::<SimStats>(body)?;
 
     let shape = config.rnn_shape()?;
-    let weight_floats = shape.weight_vec4s() as usize * 4;
+    let genome_floats = shape.weight_vec4s() as usize * 4;
+    // Genomes are stored back to back; files from before multiple genomes hold exactly one.
+    let weight_floats = genome_floats * config.num_genomes as usize;
     let slots = config.max_cells as usize;
     let texels = |n: u32| n as usize * n as usize;
     let fine = texels(config.grid_size);
@@ -378,19 +384,22 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
     let [cells, weights, identity, hidden_ext, fine_a, fine_b, med, coarse, cell_ids] = lengths;
     let cells = read_pods(body, cells)?;
     let weights: Vec<f32> = read_pods(body, weights)?;
-    let genome = WorldGenome {
-        format_version: GENOME_FORMAT_VERSION,
-        rnn_hidden: shape.hidden(),
-        rnn_fan_in: shape.fan_in(),
-        weights,
-    };
-    genome.validate(shape)?;
+    let genomes: Vec<WorldGenome> = weights
+        .chunks_exact(genome_floats)
+        .map(|weights| WorldGenome {
+            format_version: GENOME_FORMAT_VERSION,
+            rnn_hidden: shape.hidden(),
+            rnn_fan_in: shape.fan_in(),
+            weights: weights.to_vec(),
+        })
+        .collect();
+    genomes.iter().try_for_each(|genome| genome.validate(shape))?;
     Ok(EngineState {
         shape,
         tick,
         stats,
         cells,
-        genome,
+        genomes,
         identity: read_pods(body, identity)?,
         hidden_ext: read_pods(body, hidden_ext)?,
         fine_a: read_pods(body, fine_a)?,
@@ -402,13 +411,22 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
 }
 
 /// Element count and raw bytes of every state array, in file and hash order.
-fn state_sections(state: &EngineState) -> [(usize, &[u8]); 9] {
+/// Every genome's weights back to back, as stored in a checkpoint.
+fn all_weights(state: &EngineState) -> Vec<f32> {
+    state
+        .genomes
+        .iter()
+        .flat_map(|genome| genome.weights.iter().copied())
+        .collect()
+}
+
+fn state_sections<'a>(state: &'a EngineState, weights: &'a [f32]) -> [(usize, &'a [u8]); 9] {
     fn section<T: bytemuck::Pod>(values: &[T]) -> (usize, &[u8]) {
         (values.len(), bytemuck::cast_slice(values))
     }
     [
         section(&state.cells),
-        section(&state.genome.weights),
+        section(weights),
         section(&state.identity),
         section(&state.hidden_ext),
         section(&state.fine_a),
@@ -424,7 +442,8 @@ fn state_hash(state: &EngineState) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&state.tick.to_le_bytes());
     hasher.update(bytemuck::bytes_of(&state.stats));
-    for (_, bytes) in state_sections(state) {
+    let weights = all_weights(state);
+    for (_, bytes) in state_sections(state, &weights) {
         hasher.update(bytes);
     }
     hasher.finalize().to_hex().to_string()
@@ -465,7 +484,7 @@ fn wrap(v: f32, g: f32) -> f32 {
 // ================================================================================================
 
 /// Exports every live cell inside the box (texel coordinates, edges included) with its state and
-/// the world's shared `WorldGenome`, and returns how many cells were exported.
+/// the genome most of those cells run, and returns how many cells were exported.
 pub fn export_specimen(
     engine: &SimEngine,
     bbox_min: [f32; 2],
@@ -515,8 +534,15 @@ pub fn export_specimen(
         count: members.len() as u32,
         rnn: state.shape.into(),
     };
+    // A specimen carries one genome: the one most of its cells run.
+    let mut votes = vec![0usize; state.genomes.len()];
+    for &(slot, _) in &members {
+        votes[cell_genome(state.cells[slot].flags_color) as usize] += 1;
+    }
+    let dominant = (0..votes.len()).max_by_key(|&i| (votes[i], std::cmp::Reverse(i)));
+    let genome = &state.genomes[dominant.unwrap_or(0)];
     write_container(path, SPECIMEN_MAGIC, &serde_json::to_vec(&meta)?, |body| {
-        body.write_all(state.genome.as_bytes())?;
+        body.write_all(genome.as_bytes())?;
         for &(slot, offset) in &members {
             let cell = Cell {
                 pos: [offset[0] - centroid[0], offset[1] - centroid[1]],
@@ -561,7 +587,8 @@ fn load_specimen(path: &Path) -> Result<(SpecimenMeta, WorldGenome, Vec<Specimen
 }
 
 /// Adds a specimen to the running world, centred on `target_center` (wrapped onto the torus),
-/// applies its shared `WorldGenome`, and returns the number of cells placed.
+/// installs its genome as the world's first one, which its cells run, and returns the number of
+/// cells placed.
 pub fn transplant_specimen(
     engine: &mut SimEngine,
     path: &Path,
@@ -587,7 +614,7 @@ pub fn transplant_specimen(
         meta.cell_diameter_texels
     );
     let mut state = engine.download_state();
-    state.genome = genome;
+    state.genomes[0] = genome;
 
     let (residents, mut targets): (Vec<usize>, Vec<usize>) =
         (0..state.cells.len()).partition(|&slot| is_alive(&state.cells[slot]));
@@ -607,7 +634,7 @@ pub fn transplant_specimen(
                 wrap(target_center[axis] + entry.cell.pos[axis] * scale, g)
             }),
             vel: entry.cell.vel.map(|v| v * scale),
-            flags_color: entry.cell.flags_color | ALIVE_BIT,
+            flags_color: (entry.cell.flags_color & !GENOME_MASK) | ALIVE_BIT,
             ..entry.cell
         };
         set_hidden_ext(&mut state, slot, &entry.hidden_ext);
@@ -729,6 +756,35 @@ mod tests {
     }
 
     #[test]
+    fn checkpoints_keep_every_genome() {
+        let dir = TempDir::new("genomes");
+        for gpu in gpus().into_iter().take(1) {
+            let cfg = SimConfig {
+                num_genomes: 3,
+                ..small()
+            };
+            let mut continuous = engine(&gpu, cfg.clone());
+            continuous.step(60);
+            let reference = continuous.compute_state_hash();
+
+            let mut sim = engine(&gpu, cfg.clone());
+            sim.step(40);
+            let path = dir.file("three.flf");
+            let meta = save_checkpoint(&sim, &gpu.info.name, "render-hash", &path).unwrap();
+            assert_eq!(meta.config.num_genomes, 3);
+            assert_eq!(meta.genome_hash, WorldGenome::set_hash(sim.genomes()));
+            assert_ne!(meta.genome_hash, sim.genome().hash());
+
+            // Loads into a world with another number of genomes, and continues bit-exactly.
+            let mut fresh = engine(&gpu, small());
+            load_checkpoint(&mut fresh, &path).unwrap();
+            assert_eq!(fresh.genomes(), sim.genomes());
+            fresh.step(20);
+            assert_eq!(fresh.compute_state_hash(), reference);
+        }
+    }
+
+    #[test]
     fn checkpoint_header_is_readable_without_the_body_and_damage_is_rejected() {
         let dir = TempDir::new("header");
         for gpu in gpus() {
@@ -827,7 +883,7 @@ mod tests {
             );
             assert_eq!(target.tick(), 10);
             let after = target.download_state();
-            assert_eq!(after.genome, state.genome);
+            assert_eq!(after.genomes, state.genomes);
             assert_eq!(live(&after).len(), before + count);
             assert_eq!(after.stats.live_count as usize, before + count);
 
@@ -911,7 +967,7 @@ mod tests {
             let placed = transplant_specimen(&mut target, &specimen, [5.0, 5.0]).unwrap();
             assert_eq!(placed, count);
             let after = target.download_state();
-            assert_eq!(after.genome, state.genome);
+            assert_eq!(after.genomes, state.genomes);
             let (_, _, entries) = load_specimen(&specimen).unwrap();
             for (slot, entry) in (9_000..).zip(&entries) {
                 assert_eq!(after.cells[slot].hidden_packed, entry.cell.hidden_packed);

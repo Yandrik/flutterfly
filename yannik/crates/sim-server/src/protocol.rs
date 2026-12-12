@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sim_core::config::{
     CameraState, ColorSource, FieldView, RenderConfig, RenderMode, SensorFrame, SimConfig,
 };
-use sim_core::{CellInspectInfo, CheckpointMeta, read_checkpoint_meta};
+use sim_core::{CellInspectInfo, CheckpointMeta, WorldGenome, read_checkpoint_meta};
 
 /// 4-byte little-endian magic `"FLFR"` (`0x52464C46`).
 pub const FRAME_MAGIC: u32 = u32::from_le_bytes(*b"FLFR");
@@ -129,7 +129,7 @@ pub fn resolve_preset(name_or_path: &str, seed_override: Option<u64>) -> anyhow:
     Ok(cfg)
 }
 
-/// Command-line overrides for the size of the per-cell network.
+/// Command-line overrides for the size of the per-cell network and the number of genomes.
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct NetworkArgs {
     /// Hidden neurons per cell, a multiple of 8 (default: from the preset, normally 8).
@@ -143,6 +143,10 @@ pub struct NetworkArgs {
     /// Connect every neuron to all others, whatever the network size.
     #[arg(long, conflicts_with = "rnn_fan_in")]
     pub dense: bool,
+
+    /// Genomes per world, 1 to 16 (default: from the preset, normally 1).
+    #[arg(long)]
+    pub genomes: Option<u32>,
 }
 
 impl NetworkArgs {
@@ -156,6 +160,9 @@ impl NetworkArgs {
         }
         if self.dense {
             cfg.rnn_fan_in = cfg.rnn_hidden;
+        }
+        if let Some(genomes) = self.genomes {
+            cfg.num_genomes = genomes;
         }
         cfg.validate()?;
         Ok(cfg)
@@ -227,6 +234,15 @@ impl From<&RenderConfig> for RenderStyleSnapshot {
     }
 }
 
+/// One genome of the running world.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GenomeSummary {
+    pub slot: u32,
+    /// Live cells that run it, as of the last tick.
+    pub cells: u32,
+    pub hash: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PhysicsSnapshot {
     pub sensor_frame: SensorFrame,
@@ -289,7 +305,10 @@ pub enum ServerMessage {
         mean_speed: f32,
         mean_energy: f32,
         life_mu: f32,
+        /// Hash of the first genome.
         genome_hash: String,
+        /// Every genome of the world with its live cells, by genome number.
+        genomes: Vec<GenomeSummary>,
         non_finite_count: u32,
         paused: bool,
         camera: CameraState,
@@ -299,6 +318,11 @@ pub enum ServerMessage {
     Status {
         ok: bool,
         message: String,
+    },
+    /// Answer to `ClientMessage::ExportGenome`: the genome as it would be saved to a JSON file.
+    Genome {
+        slot: u32,
+        genome: WorldGenome,
     },
     CellInspect {
         slot_id: u32,
@@ -312,6 +336,10 @@ pub enum ServerMessage {
         affinity: [f32; 3],
         target_density: f32,
         hidden: Vec<f32>,
+        /// Number of the genome the cell runs.
+        genome: u32,
+        /// The cell's persistent identity values.
+        identity: Vec<f32>,
     },
 }
 
@@ -329,6 +357,8 @@ impl ServerMessage {
             affinity: info.affinity,
             target_density: info.target_density,
             hidden: info.hidden.clone(),
+            genome: sim_core::layout::cell_genome(info.cell.flags_color),
+            identity: info.identity.clone(),
         }
     }
 }
@@ -388,10 +418,27 @@ pub enum ClientMessage {
     },
     RerollGenome {
         seed: Option<u64>,
+        /// Genome number; every genome if absent.
+        slot: Option<u32>,
     },
     MutateGenome {
         sigma: Option<f32>,
         frac: Option<f32>,
+        /// Genome number; every genome if absent.
+        slot: Option<u32>,
+    },
+    /// Asks for one genome as JSON; answered by `ServerMessage::Genome`.
+    ExportGenome {
+        slot: u32,
+    },
+    /// Overwrites one genome. Its cells run the new DNA from the next tick.
+    ImportGenome {
+        slot: u32,
+        genome: WorldGenome,
+    },
+    /// Hands a patch of live cells over to one genome, so it has a colony to grow from.
+    InjectGenome {
+        slot: u32,
     },
     LoadJob {
         preset: Option<String>,
@@ -405,6 +452,8 @@ pub enum ClientMessage {
         hero_target_pop: Option<u32>,
         /// Neurons per cell of a `preset` world; defaults to the size the server was started with.
         rnn_hidden: Option<u32>,
+        /// Genomes of the new world; defaults to the number the server was started with.
+        num_genomes: Option<u32>,
     },
     BreedSpecimen {
         checkpoint_id: String,

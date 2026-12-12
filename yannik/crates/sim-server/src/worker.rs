@@ -15,11 +15,20 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{error, info, warn};
 
 use crate::protocol::{
-    NetworkArgs,
+    GenomeSummary, NetworkArgs,
     ClientMessage, GpuWorkerSummary, PhysicsSnapshot, RenderStyleSnapshot, ServerMessage,
     resolve_preset,
 };
 use crate::video::{scale_config_to_hero, specimen_ring_centers};
+
+/// "genome 3", or what the whole set is called in a world of `count` genomes.
+fn genome_label(slot: Option<u32>, count: u32) -> String {
+    match slot {
+        Some(slot) => format!("genome {}", slot + 1),
+        None if count == 1 => "the DNA".to_owned(),
+        None => format!("all {count} genomes"),
+    }
+}
 
 /// Single encoded JPEG frame shared (zero-copy) across all connected WS clients on one GPU.
 #[derive(Clone, Debug)]
@@ -213,6 +222,7 @@ fn run_worker_thread(
         rnn_hidden: Some(config.rnn_hidden),
         rnn_fan_in: Some(config.rnn_fan_in),
         dense: config.rnn_fan_in == config.rnn_hidden,
+        genomes: Some(config.num_genomes),
     };
     let mut camera = CameraState::centered(config.grid_size);
     let mut render_cfg = RenderConfig::default();
@@ -432,7 +442,16 @@ fn run_worker_thread(
                 mean_speed,
                 mean_energy,
                 life_mu: last_stats.life_mu,
-                genome_hash: engine.genome().hash(),
+                genome_hash: engine.genome_hashes()[0].clone(),
+                genomes: (0u32..)
+                    .zip(engine.read_genome_counts())
+                    .zip(engine.genome_hashes())
+                    .map(|((slot, cells), hash)| GenomeSummary {
+                        slot,
+                        cells,
+                        hash: hash.clone(),
+                    })
+                    .collect(),
                 non_finite_count: last_stats.non_finite_count,
                 paused,
                 camera,
@@ -652,7 +671,68 @@ fn handle_client_command(
             engine.update_config(config.clone());
             None
         }
-        ClientMessage::RerollGenome { seed } => {
+        ClientMessage::ExportGenome { slot } => Some(match engine.genomes().get(slot as usize) {
+            Some(genome) => ServerMessage::Genome {
+                slot,
+                genome: genome.clone(),
+            },
+            None => ServerMessage::Status {
+                ok: false,
+                message: format!("Genome {} does not exist", slot + 1),
+            },
+        }),
+        ClientMessage::ImportGenome { slot, .. } | ClientMessage::InjectGenome { slot }
+            if slot >= config.num_genomes =>
+        {
+            Some(ServerMessage::Status {
+                ok: false,
+                message: format!(
+                    "Genome {} does not exist; this world has {}",
+                    slot + 1,
+                    config.num_genomes
+                ),
+            })
+        }
+        ClientMessage::ImportGenome { slot, genome } => Some(match engine.set_genome(slot, genome) {
+            Ok(()) => {
+                *force_render = true;
+                ServerMessage::Status {
+                    ok: true,
+                    message: format!(
+                        "Imported DNA into genome {} (hash {})",
+                        slot + 1,
+                        &engine.genome_hashes()[slot as usize][..8]
+                    ),
+                }
+            }
+            Err(e) => ServerMessage::Status {
+                ok: false,
+                message: format!("DNA import failed: {e}"),
+            },
+        }),
+        ClientMessage::InjectGenome { slot } => {
+            // A colony of 2 % of the population, large enough to hold its ground.
+            let live = engine.read_stats().live_count;
+            let count = (live / 50).clamp(200, 20_000);
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
+            Some(match engine.inject_genome(slot, count, seed) {
+                Ok(planted) => {
+                    *force_render = true;
+                    ServerMessage::Status {
+                        ok: true,
+                        message: format!("Planted {planted} cells of genome {}", slot + 1),
+                    }
+                }
+                Err(e) => ServerMessage::Status {
+                    ok: false,
+                    message: format!("Planting failed: {e}"),
+                },
+            })
+        }
+        ClientMessage::RerollGenome { seed, slot } => {
             let new_seed = seed.unwrap_or_else(|| {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -662,17 +742,28 @@ fn handle_client_command(
             });
             let mut probe = config.clone();
             probe.seed = new_seed;
-            match WorldGenome::from_seed(&probe).and_then(|g| engine.set_genome(g)) {
+            // One genome keeps the world's seed; rerolling all of them moves the world to it.
+            let slots = match slot {
+                Some(slot) => slot..slot + 1,
+                None => 0..config.num_genomes,
+            };
+            let rerolled = slots.clone().try_for_each(|slot| {
+                WorldGenome::from_seed_slot(&probe, slot).and_then(|g| engine.set_genome(slot, g))
+            });
+            match rerolled {
                 Ok(()) => {
-                    config.seed = new_seed;
-                    engine.update_config(config.clone());
+                    if slot.is_none() {
+                        config.seed = new_seed;
+                        engine.update_config(config.clone());
+                    }
                     *force_render = true;
                     Some(ServerMessage::Status {
                         ok: true,
                         message: format!(
-                            "Rerolled shared DNA (seed {}, hash {})",
+                            "Rerolled {} (seed {}, hash {})",
+                            genome_label(slot, config.num_genomes),
                             new_seed,
-                            &engine.genome().hash()[..8]
+                            &engine.genome_hashes()[slots.start as usize][..8]
                         ),
                     })
                 }
@@ -682,7 +773,7 @@ fn handle_client_command(
                 }),
             }
         }
-        ClientMessage::MutateGenome { sigma, frac } => {
+        ClientMessage::MutateGenome { sigma, frac, slot } => {
             let s = sigma.unwrap_or(0.16).clamp(0.01, 2.0);
             let f = frac.unwrap_or(0.25).clamp(0.01, 1.0);
             let salt = (engine.tick() as u64)
@@ -691,16 +782,28 @@ fn handle_client_command(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_nanos() as u64)
                     .unwrap_or(7);
-            let next = engine.genome().mutate(salt, s, f);
-            match engine.set_genome(next) {
+            let slots = match slot {
+                Some(slot) => slot..slot + 1,
+                None => 0..config.num_genomes,
+            };
+            let mutated = slots.clone().try_for_each(|slot| {
+                let genome = engine
+                    .genomes()
+                    .get(slot as usize)
+                    .with_context(|| format!("genome {} does not exist", slot + 1))?;
+                let next = genome.mutate(salt.wrapping_add(u64::from(slot)), s, f);
+                engine.set_genome(slot, next)
+            });
+            match mutated {
                 Ok(()) => {
                     *force_render = true;
                     Some(ServerMessage::Status {
                         ok: true,
                         message: format!(
-                            "Mutated shared DNA (σ={s:.2}, frac={:.0}%, hash {})",
+                            "Mutated {} (σ={s:.2}, frac={:.0}%, hash {})",
+                            genome_label(slot, config.num_genomes),
                             f * 100.0,
-                            &engine.genome().hash()[..8]
+                            &engine.genome_hashes()[slots.start as usize][..8]
                         ),
                     })
                 }
@@ -719,6 +822,7 @@ fn handle_client_command(
             hero_grid_size,
             hero_target_pop,
             rnn_hidden,
+            num_genomes,
         } => {
             if let Some(ckpt_id) = checkpoint_id.filter(|s| !s.is_empty()) {
                 // Sanitize filename to prevent path traversal
@@ -758,18 +862,19 @@ fn handle_client_command(
                     if let (Some(hg), Some(hp)) = (hero_grid_size, hero_target_pop) {
                         cfg = scale_config_to_hero(cfg, hg.clamp(128, 2048), hp.clamp(10_000, 4_000_000));
                     }
+                    if let Some(n) = num_genomes {
+                        cfg.num_genomes = n;
+                    }
                     cfg.validate().map(|_| cfg)
                 } else {
                     let preset_name = preset.unwrap_or_else(|| "dev_bilateral".to_string());
-                    let network = match rnn_hidden {
+                    let mut network = network.clone();
+                    if rnn_hidden.is_some() && network.rnn_hidden != rnn_hidden {
                         // The server's fan-in was chosen for the server's size.
-                        Some(hidden) if network.rnn_hidden != Some(hidden) => &NetworkArgs {
-                            rnn_hidden,
-                            rnn_fan_in: None,
-                            dense: network.dense,
-                        },
-                        _ => network,
-                    };
+                        network.rnn_hidden = rnn_hidden;
+                        network.rnn_fan_in = None;
+                    }
+                    network.genomes = num_genomes.or(network.genomes);
                     resolve_preset(&preset_name, seed).and_then(|cfg| network.apply(cfg))
                 };
                 match target_cfg_res.and_then(|cfg| engine.reset(cfg.clone()).map(|_| cfg)) {
@@ -789,7 +894,7 @@ fn handle_client_command(
                                 let gpath = archive_dir.join(rel_path);
                                 if gpath.is_file() {
                                     match WorldGenome::load_json(&gpath)
-                                        .and_then(|g| engine.set_genome(g))
+                                        .and_then(|g| engine.set_genome(0, g))
                                     {
                                         Ok(()) => genome_note = format!(" + DNA {rel}"),
                                         Err(e) => {

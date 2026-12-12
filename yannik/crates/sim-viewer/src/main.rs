@@ -777,15 +777,20 @@ impl ViewerState {
                                             .seed
                                             .wrapping_mul(6364136223846793005)
                                             .wrapping_add(1442695040888963407);
-                                        if let Ok(g) = sim_core::WorldGenome::from_seed(&self.config) {
-                                            let _ = self.engine.set_genome(g);
+                                        if let Ok(genomes) = sim_core::WorldGenome::set_from_seed(&self.config) {
+                                            for (slot, g) in (0u32..).zip(genomes) {
+                                                let _ = self.engine.set_genome(slot, g);
+                                            }
                                             config_dirty = true;
                                         }
                                     }
                                     if ui.button("Mutate DNA").clicked() {
                                         let salt = (self.engine.tick() as u64).wrapping_add(self.config.seed);
-                                        let next = self.engine.genome().mutate(salt, 0.16, 0.25);
-                                        let _ = self.engine.set_genome(next);
+                                        for slot in 0..self.config.num_genomes {
+                                            let genome = &self.engine.genomes()[slot as usize];
+                                            let next = genome.mutate(salt.wrapping_add(u64::from(slot)), 0.16, 0.25);
+                                            let _ = self.engine.set_genome(slot, next);
+                                        }
                                     }
                                 });
                                 config_dirty |= ui
