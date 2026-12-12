@@ -146,7 +146,13 @@ def build_parser() -> argparse.ArgumentParser:
     sweep.add_argument("--seed", type=int, default=0, help="seed of the search itself")
     sweep.add_argument("--min-persistence", type=_positive, default=3)
     sweep.add_argument("--min-lineage-purity", type=float, default=0.45)
-    sweep.add_argument("--max-void-ratio", type=float, default=0.35)
+    sweep.add_argument("--max-void-ratio", type=float, default=0.20)
+    sweep.add_argument(
+        "--min-void-empty",
+        type=float,
+        default=0.50,
+        help="minimum empty-void bin share around an organism",
+    )
     sweep.add_argument("--min-color-regions", type=int, default=2)
     sweep.add_argument("--min-radius", type=float, default=4.0)
     sweep.add_argument("--max-radius", type=float, default=90.0)
@@ -280,6 +286,7 @@ def _sweep(args: argparse.Namespace) -> int:
         min_persistence=args.min_persistence,
         min_lineage_purity=args.min_lineage_purity,
         max_void_margin_ratio=args.max_void_ratio,
+        min_void_empty_fraction=args.min_void_empty,
         min_color_regions=args.min_color_regions,
         min_radius=args.min_radius,
         max_radius=args.max_radius,

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import httpx
 
-from .archive import media_url, now_ms, update_captions
+from .archive import entry_rank_key, media_url, now_ms, update_captions
 
 log = logging.getLogger(__name__)
 
@@ -153,7 +153,7 @@ def select_candidates(archive_dir: Path, top: int) -> dict[str, bytes]:
     entries = json.loads((archive_dir / "archive.json").read_text())["entries"]
     ranked = sorted(
         (e for e in entries if e["status"] == "active" and e["best_crop_url"]),
-        key=lambda e: e["butterfly_score"],
+        key=entry_rank_key,
         reverse=True,
     )
     prefix = media_url("")

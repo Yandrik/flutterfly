@@ -10,7 +10,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from .archive import GENOME_BANK, _replace, now_ms
+from .archive import GENOME_BANK, _replace, entry_rank_key, now_ms
 from .flm import load_flm
 from .search_space import CLONAL_FOUNDERS
 from .sim import SimError, SimServer, read_container_meta
@@ -109,7 +109,7 @@ def pick_winner(archive_dir: Path, exp_id: str | None = None) -> dict:
     for verdict in load_vlm_ranking(archive_dir):
         if verdict["exp_id"] in by_id:
             return by_id[verdict["exp_id"]]
-    return max(candidates, key=lambda e: e["butterfly_score"])
+    return max(candidates, key=entry_rank_key)
 
 
 def specimen_region(entry: dict) -> tuple[float, float, float]:

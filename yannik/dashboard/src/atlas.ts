@@ -371,7 +371,9 @@ function tipContent(e: ArchiveEntry): HTMLElement[] {
       ...row(
         "Butterfly",
         fmtSigned(e.butterfly_score, 2),
-        `z ${fmtSigned(e.target_z, 2)} · S ${fmtFixed(e.symmetry_score, 2)}`,
+        e.target_cal !== undefined
+          ? `cal ${fmtSigned(e.target_cal, 2)} · S ${fmtFixed(e.symmetry_score, 2)}`
+          : `z ${fmtSigned(e.target_z, 2)} · S ${fmtFixed(e.symmetry_score, 2)}`,
       ),
       ...row(
         "OE",

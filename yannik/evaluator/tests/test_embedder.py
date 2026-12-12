@@ -13,17 +13,30 @@ def test_target_bank(tmp_path):
     with pytest.raises(FileNotFoundError):
         E.build_butterfly_target_bank(tmp_path, E.MockEmbedder())
     (tmp_path / "butterflies").mkdir()
+    (tmp_path / "distractors").mkdir()
     for i, hue in enumerate([(230, 60, 200), (60, 160, 250), (240, 200, 30)]):
         draw_butterfly(hue=hue).save(tmp_path / "butterflies" / f"butterfly_{i:02}.png")
+    draw_circle().save(tmp_path / "distractors" / "circle_00.png")
     bank = E.build_butterfly_target_bank(tmp_path, E.MockEmbedder())
     assert bank.embeddings.shape == (3, 192)
     assert np.linalg.norm(bank.prototype) == pytest.approx(1)
+    assert {"circle", "filament", "mosaic", "noise", "rosette"} <= set(bank.distractor_names)
     known, other = E.MockEmbedder().embed_images([draw_butterfly(), draw_circle()])
-    assert 1.0 >= E.score_against_target(known, bank) > E.score_against_target(other, bank) + 0.05
+    bf_margin = E.score_against_target(known, bank)
+    ci_margin = E.score_against_target(other, bank)
+    assert 1.0 >= bf_margin > ci_margin + 0.05
+    assert E.calibrate_target_score(bf_margin, bank) > 0.7
+    assert E.calibrate_target_score(ci_margin, bank) <= 0.05
+    # Held-out failure distractors (unseen seeds) must also score at or below the ceiling.
+    held_out = E.generate_failure_distractors(size=64, seed_offset=10_000)
+    for family in ("mosaic", "filament", "rosette"):
+        for emb in E.MockEmbedder().embed_images(held_out[family]):
+            assert E.calibrate_target_score(E.score_against_target(emb, bank), bank) <= 0.05
+    # Bank fingerprint is non-empty and deterministic across rebuilds.
+    again = E.build_butterfly_target_bank(tmp_path, E.MockEmbedder())
+    assert bank.bank_hash and bank.bank_hash == again.bank_hash
     # The scale of the query must not matter.
-    assert E.score_against_target(5 * known, bank) == pytest.approx(
-        E.score_against_target(known, bank)
-    )
+    assert E.score_against_target(5 * known, bank) == pytest.approx(bf_margin)
 
 
 def test_open_endedness_rewards_lasting_change():

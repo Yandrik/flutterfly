@@ -14,7 +14,7 @@ from html import escape
 from pathlib import Path
 from urllib.parse import quote
 
-from .archive import _replace, media_url
+from .archive import _replace, entry_rank_key, media_url
 from .hero import (
     HERO_META,
     genome_bank_candidates,
@@ -420,8 +420,9 @@ def _card(
 
     organism = [
         ("Butterfly score", _num(entry["butterfly_score"]), "total"),
-        ("Target z-score", _num(entry["target_z"]), ""),
-        ("Target similarity", _num(entry["target_sim"], 3), ""),
+        ("Organism quality", _num(entry.get("organism_score", 0.0)), ""),
+        ("Calibrated target", _num(entry.get("target_cal", 0.0)), ""),
+        ("Target margin", _num(entry["target_sim"], 3), ""),
         ("Symmetry", _num(entry["symmetry_score"], 3), ""),
     ]
     if not roi:
@@ -505,7 +506,7 @@ def generate_showcase_report(
     data = json.loads((archive_dir / "archive.json").read_text())
     entries = data["entries"]
     active = [e for e in entries if e["status"] == "active"]
-    ranked = sorted(active, key=lambda e: e["butterfly_score"], reverse=True)
+    ranked = sorted(active, key=entry_rank_key, reverse=True)
     verdicts = {v["exp_id"]: (i, v) for i, v in enumerate(load_vlm_ranking(archive_dir), 1)}
     media = _Media(archive_dir, output_html, embed_images)
     updated = datetime.fromtimestamp(data["updated_unix_ms"] / 1000, UTC)

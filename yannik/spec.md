@@ -257,14 +257,14 @@ Instead of a GPU ROI shader, `sim-server` dumps a tiny `256²` coarse map of `(d
 1. **Motion-Axis Alignment & Bilateral Symmetry (`S_sym`):**
    - Rotate each persistent organism crop so its **tracked velocity axis points straight up (vertical)**.
    - Compute mirror correlation across the **vertical motion axis only** (subtracting radial-isotropy score so featureless circles score `~0` while winged/tailed bilaterally symmetric organisms score high!).
-2. **In-Style Synthetic Voronoi Butterfly Targets:**
-   - Before a single organism evolves, render **synthetic butterfly silhouettes through our own `voronoi_splat` + `voronoi_shade` shaders** (with randomized bright organ colorings) and embed them with local **SigLIP / CLIP**!
+2. **In-Style Synthetic Voronoi Butterfly Targets & Failure-Mode Distractors:**
+   - Before a single organism evolves, render **synthetic butterfly silhouettes through our own `voronoi_splat` + `voronoi_shade` shaders** (with randomized bright organ colorings) and embed them with local **SigLIP / CLIP**, paired with per-family distractor prototypes (isolated circles, amorphous noise, full-frame Voronoi mosaics, wavy filaments, and radial rosettes).
    - Gives **domain-matched target embeddings** (no photo-vs-Voronoi domain gap!) AND lets us unit-test the entire scoring pipeline on Day 1.
-   - Z-score every crop's target similarity against the running archive distribution (`target_z`).
+   - Score every crop by worst-case contrastive margin (`pos - max_family(neg)`), calibrated to an absolute `[0, 1]` scale (`target_cal`: `0 = distractor ceiling`, `1 = synthetic butterfly`) and gated by relative-border crop isolation so soup/wallpaper can never inflate via archive-relative z-scores.
 3. **Open-Endedness (`OE`):** Over macro trajectory embeddings $e_t$: combine `trend` (slope of change), `lag` (distance from earlier timestamps — penalizes limit cycles), and `pop` (archive novelty), downweighting raw frame-to-frame `self` delta so simple flicker isn't rewarded.
 
 ### 7.4 Archive, Genome Bank & Manual/Batch Tier-2 VLM Judge
-- **Cosine-kNN CLIP Novelty Archive (~25 lines of NumPy):** Admits a run if its CLIP distance to its nearest archive neighbor exceeds a threshold, OR if it beats its nearest neighbor on `target_z + S_sym` / `OE`. Never reshuffles niches (unlike moving PCA!), preserves `cells3`/`cells4`-style visual diversity, and projects to 2D PCA **purely for the dashboard scatter plot**.
+- **Cosine-kNN CLIP Novelty Archive (~25 lines of NumPy):** Admits a run if its CLIP distance to its nearest archive neighbor exceeds a threshold, OR if it beats its nearest neighbor on two-stage calibrated `butterfly_score + 0.6 * organism_score` or `1.8 * OE`. Never reshuffles niches (unlike moving PCA!), preserves `cells3`/`cells4`-style visual diversity, and projects to 2D PCA **purely for the dashboard scatter plot**.
 - **Lightweight Storage + Genome Bank & Specimen Breeding:**
   - Store only `(preset, seed, tick, shader_hash, adapter_name)` for ordinary archive entries; materialize full `.flf` checkpoints only for top winners.
   - Export `~1,000` genomes from elite runs into a **genome bank** to seed subsequent generations, and allow exporting a top tracked organism (positions + states + weights) to transplant into fresh worlds (organism-level artificial selection with 100% endogenous inner physics!).

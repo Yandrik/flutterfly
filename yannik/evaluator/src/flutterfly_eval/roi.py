@@ -30,7 +30,12 @@ class RoiConfig:
     # Coherence gate. Per-snapshot measurements are judged by their median over the track.
     min_persistence: int = 3
     min_lineage_purity: float = 0.45
-    max_void_margin_ratio: float = 0.35
+    max_void_margin_ratio: float = 0.20
+    #: Minimum share of bins in the outer ring [0.25 R, 1.0 R] that must be genuinely sparse void
+    #: (`density / bin_area <= void_texel_density`). Normalizing by bin area keeps the gate
+    #: invariant across 512² (4 texels/bin) and 1024² (16 texels/bin) worlds.
+    min_void_empty_fraction: float = 0.50
+    void_texel_density: float = 0.07
     min_color_regions: int = 2
     min_radius: float = 4.0
     max_radius: float = 90.0
@@ -50,14 +55,13 @@ class RoiConfig:
     #: heavy smoothing cuts large ones free from the wisps that connect them to their neighbors.
     levels: tuple[tuple[float, float], ...] = (
         (1.0, 0.35),
-        (1.0, 0.8),
-        (1.0, 1.4),
-        (1.0, 2.2),
-        (3.0, 1.0),
-        (3.0, 1.6),
+        (1.0, 0.75),
+        (1.0, 1.25),
+        (3.0, 0.9),
+        (3.0, 1.4),
     )
     min_density: float = 0.30
-    color_sigma_bins: float = 1.0
+    color_sigma_bins: float = 1.4
 
     # Linking.
     max_area_ratio: float = 2.5
@@ -80,6 +84,8 @@ class Component:
     vx: float
     vy: float
     void_margin_ratio: float
+    #: Share of bins in the surrounding ring [0.25 R, 1.0 R] that are genuinely empty void.
+    void_empty_fraction: float
     lineage_purity: float
     color_regions: int
     #: Up to two heaviest lineages, heaviest first.
@@ -112,6 +118,8 @@ class TrackedROI:
     dominant_lineage: int
     #: Direction of travel around each trajectory point (differs on curved paths).
     headings: list[float] = field(default_factory=list)
+    #: Share of bins in the surrounding ring [0.25 R, 1.0 R] that are genuinely empty void.
+    void_empty_fraction: float = 1.0
 
     @property
     def speed(self) -> float:
@@ -133,6 +141,7 @@ class TrackedROI:
             "persistence": self.persistence,
             "area_cv": round(self.area_cv, 4),
             "void_margin_ratio": round(self.void_margin_ratio, 4),
+            "void_empty_fraction": round(self.void_empty_fraction, 4),
             "lineage_purity": round(self.lineage_purity, 4),
             "color_regions": self.color_regions,
             "dominant_lineage": self.dominant_lineage,
@@ -308,6 +317,9 @@ class _Frame:
         mass = float(density.sum())
         extent = float(dist.max() + 0.5)
 
+        void_ratio, void_empty = self._void_margin(
+            labels, label, (bx, by), radius / bin_size, extent, mass / len(index), bin_size
+        )
         return Component(
             tick=em.tick,
             cx=bx * bin_size,
@@ -318,9 +330,8 @@ class _Frame:
             mass=mass,
             vx=float(np.dot(weight, em.vx.ravel()[index]) / weight.sum()),
             vy=float(np.dot(weight, em.vy.ravel()[index]) / weight.sum()),
-            void_margin_ratio=self._void_margin(
-                labels, label, (bx, by), radius / bin_size, extent, mass / len(index)
-            ),
+            void_margin_ratio=void_ratio,
+            void_empty_fraction=void_empty,
             lineage_purity=float(share[top].sum() / share.sum()) if len(ids) else 0.0,
             color_regions=count_color_regions(self.rgb.reshape(-1, 3)[index], weight),
             lineages=tuple(int(ids[t]) for t in top),
@@ -334,8 +345,9 @@ class _Frame:
         radius: float,
         extent: float,
         interior: float,
-    ) -> float:
-        """Mean density 0.25 R to 1.0 R outside the outline, relative to the interior.
+        bin_size: float,
+    ) -> tuple[float, float]:
+        """Relative density and sparse-void bin share 0.25 R to 1.0 R outside the outline.
 
         For a disc this is exactly the ring [1.25 R, 2 R] around the center. Measuring from the
         outline instead keeps the wings of a non-circular organism out of its own ring.
@@ -352,8 +364,11 @@ class _Frame:
         outside = ndimage.distance_transform_edt(~body)
         ring = (outside >= max(0.25 * radius, 1.5)) & (outside <= outer)
         if not ring.any() or interior <= 0.0:
-            return 1.0
-        return float(self.density[window][ring].mean() / interior)
+            return 1.0, 0.0
+        surround = self.density[window][ring]
+        bin_threshold = self.config.void_texel_density * (bin_size * bin_size)
+        empty = float((surround <= bin_threshold).mean())
+        return float(surround.mean() / interior), empty
 
 
 def segment(
@@ -463,6 +478,7 @@ def _to_roi(track: _Track, area_cv: float, grid: float, bin_size: float, cfg: Ro
         return float(np.median([getattr(p, name) for p in parts]))
 
     radius, purity, void = median("radius"), median("lineage_purity"), median("void_margin_ratio")
+    void_empty = median("void_empty_fraction")
     colors = int(median("color_regions"))
     # The largest extent keeps wingtips in frame, unless one snapshot caught a stray filament.
     extent = min(max(p.extent for p in parts), 1.25 * median("extent"))
@@ -471,6 +487,7 @@ def _to_roi(track: _Track, area_cv: float, grid: float, bin_size: float, cfg: Ro
         or median("mass") < cfg.min_mass
         or purity < cfg.min_lineage_purity
         or void > cfg.max_void_margin_ratio
+        or void_empty < cfg.min_void_empty_fraction
         or colors < cfg.min_color_regions
         or radius / median("extent") < cfg.min_compactness
         or extent > cfg.max_extent_fraction * grid
@@ -486,12 +503,14 @@ def _to_roi(track: _Track, area_cv: float, grid: float, bin_size: float, cfg: Ro
 
     persistence = min((len(parts) - cfg.min_persistence + 1) / 4.0, 1.0)
     locomotion = math.tanh(displacement / radius)
+    # Soft sqrt on void_empty avoids double-crushing organisms that also get crop-isolation gated.
+    isolation = max(0.0, 1.0 - void) * math.sqrt(max(0.0, void_empty))
     score = (
         purity
-        * (1.0 - void)
+        * isolation
         * (min(colors, 4) / 4.0) ** 0.5
         * (0.6 + 0.4 * persistence)
-        * (0.3 + 0.7 * locomotion)
+        * (0.5 + 0.5 * locomotion)
     )
     last = parts[-1]
     return TrackedROI(
@@ -514,6 +533,7 @@ def _to_roi(track: _Track, area_cv: float, grid: float, bin_size: float, cfg: Ro
         score=score,
         dominant_lineage=last.lineages[0],
         headings=_local_headings(ticks, pts, heading, 2.0 * bin_size),
+        void_empty_fraction=void_empty,
     )
 
 

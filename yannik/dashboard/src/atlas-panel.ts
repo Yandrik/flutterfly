@@ -277,9 +277,15 @@ export class AtlasPanel {
       ...(entry.motion_strip_url ? [strip(entry.exp_id, entry.motion_strip_url)] : []),
       ...verdictBox(parseVlmVerdict(entry.vlm_caption)),
       metrics("Butterfly", METRICS.butterfly_score.format(entry.butterfly_score), [
-        ["Target z", fmtSigned(entry.target_z, 2)],
-        ["Target similarity", fmtFixed(entry.target_sim, 3)],
+        ...(entry.target_cal !== undefined
+          ? [
+              ["Target calibrated", fmtSigned(entry.target_cal, 2)] as [string, string],
+              ["Target margin", fmtSigned(entry.target_sim, 3)] as [string, string],
+            ]
+          : [["Target sim (legacy)", fmtFixed(entry.target_sim, 3)] as [string, string]]),
         ["Symmetry", fmtFixed(entry.symmetry_score, 3)],
+        ...(entry.organism_score !== undefined ? [["Organism quality", fmtFixed(entry.organism_score, 2)] as [string, string]] : []),
+        ["Target z (archive)", fmtSigned(entry.target_z, 2)],
       ]),
       metrics("Open-endedness", fmtFixed(entry.oe_score, 3), [
         ["Trend", fmtSigned(entry.oe_trend, 3)],
@@ -443,7 +449,9 @@ class Row {
     setText(this.job, `gen ${entry.generation} · ${entry.preset_name}`);
     setText(
       this.scores,
-      `z ${fmtSigned(entry.target_z, 1)} S ${fmtFixed(entry.symmetry_score, 2)} OE ${fmtFixed(entry.oe_score, 2)}`,
+      entry.target_cal !== undefined
+        ? `cal ${fmtSigned(entry.target_cal, 2)} S ${fmtFixed(entry.symmetry_score, 2)} OE ${fmtFixed(entry.oe_score, 2)}`
+        : `z ${fmtSigned(entry.target_z, 1)} S ${fmtFixed(entry.symmetry_score, 2)} OE ${fmtFixed(entry.oe_score, 2)}`,
     );
   }
 
@@ -492,6 +500,8 @@ const organism = (roi: ArchiveRoiSummary): HTMLElement => {
     ["Speed", fmtFixed(roi.speed, 3)],
     ["Persistence", fmtFixed(roi.persistence, 0)],
     ["Lineage purity", fmtFixed(roi.lineage_purity, 2)],
+    ...(roi.crop_isolation !== undefined ? [["Crop isolation", fmtFixed(roi.crop_isolation, 2)] as [string, string]] : []),
+    ...(roi.void_empty_fraction !== undefined ? [["Empty void ring", fmtFixed(roi.void_empty_fraction, 2)] as [string, string]] : []),
     ["Color regions", fmtInt(roi.color_regions)],
     ["Symmetry", fmtFixed(roi.symmetry_score, 3)],
   ];

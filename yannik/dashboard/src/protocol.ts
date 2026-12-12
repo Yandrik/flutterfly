@@ -84,6 +84,10 @@ export interface ArchiveRoiSummary {
   symmetry_score: number;
   target_sim: number;
   target_z: number;
+  target_cal?: number;
+  crop_isolation?: number;
+  void_empty_fraction?: number;
+  organism_score?: number;
 }
 
 export interface ArchiveEntry {
@@ -100,7 +104,9 @@ export interface ArchiveEntry {
   pc1: number;
   pc2: number;
   butterfly_score: number;
+  organism_score?: number;
   target_sim: number;
+  target_cal?: number;
   target_z: number;
   symmetry_score: number;
   oe_score: number;
@@ -125,9 +131,15 @@ export interface ArchiveEntry {
 
 export interface ArchiveResponse {
   format_version?: number;
+  scoring_version?: number;
   updated_unix_ms: number;
   target_name: string;
   embedder_model?: string;
+  calibration?: {
+    bank_hash: string;
+    butterfly_ref: number;
+    distractor_ref: number;
+  } | null;
   total_evaluated: number;
   total_early_stopped?: number;
   total_admitted?: number;

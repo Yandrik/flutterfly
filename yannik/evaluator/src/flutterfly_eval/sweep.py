@@ -17,11 +17,11 @@ from PIL import Image
 
 from .archive import (
     GENOME_BANK,
-    SYMMETRY_WEIGHT,
-    TARGET_Z_WEIGHT,
+    ORGANISM_MERIT_WEIGHT,
     Archive,
     ArchiveEntry,
     compose_motion_strip,
+    entry_rank_key,
     exclusive_sweep,
     media_url,
 )
@@ -116,6 +116,7 @@ class Sweep:
             targets = cfg.archive_dir / "targets"
             self.sim.render_synthetic(targets, gpu=cfg.gpus[0])
             self.bank = build_butterfly_target_bank(targets, self.embedder)
+            self.archive.configure_calibration(self.embedder, self.bank)
             self.archive.save()
             start = time.monotonic()
             slots = [gpu for _ in range(cfg.workers_per_gpu) for gpu in cfg.gpus]
@@ -260,17 +261,28 @@ class Sweep:
         macro: Path, checkpoint: Path, genomes: Path, gpu: int, start: float,
     ) -> None:  # fmt: skip
         archive = self.archive
-        mean, sigma = archive.target_stats
         best = max(
             scored,
             key=lambda s: (
-                TARGET_Z_WEIGHT * (s.target_sim - mean) / sigma + SYMMETRY_WEIGHT * s.symmetry
+                s.butterfly_score + ORGANISM_MERIT_WEIGHT * s.organism_score,
+                s.butterfly_score,
+                s.organism_score,
+                s.target_cal,
+                s.symmetry,
             ),
             default=None,
         )
         oe = compute_open_endedness(trajectory, archive.embeddings)
         meta = read_container_meta(checkpoint)
         media = f"runs/{proposal.exp_id}"
+        best_roi = None
+        if best is not None:
+            best_roi = best.roi.to_json() | {
+                "crop_isolation": round(best.isolation, 4),
+                "raw_symmetry": round(best.raw_symmetry, 4),
+                "organism_score": round(best.organism_score, 4),
+                "target_cal": round(best.target_cal, 4),
+            }
         entry = ArchiveEntry(
             exp_id=proposal.exp_id,
             generation=proposal.generation,
@@ -281,7 +293,9 @@ class Sweep:
             grid_size=last.grid_size,
             adapter_name=meta["adapter_name"],
             shader_hash=meta["compute_shader_hash"],
+            organism_score=best.organism_score if best else 0.0,
             target_sim=best.target_sim if best else 0.0,
+            target_cal=best.target_cal if best else 0.0,
             symmetry_score=best.symmetry if best else 0.0,
             oe_score=oe.score,
             oe_trend=oe.trend,
@@ -293,7 +307,7 @@ class Sweep:
             field_gini=last.metrics.field_gini,
             mean_speed=last.metrics.mean_speed,
             roi_count=len(scored),
-            best_roi=best.roi.to_json() if best else None,
+            best_roi=best_roi,
             thumb_url=media_url(f"{media}/macro_final.png"),
             best_crop_url=media_url(f"{media}/best_crop.png") if best else None,
             motion_strip_url=media_url(f"{media}/motion_strip.png") if best else None,
@@ -313,15 +327,16 @@ class Sweep:
             self._update_elites(entry, checkpoint)
         archive.save()
         log.info(
-            "%s gpu%d %s%s dist=%.3f butterfly=%.2f (z=%.2f sym=%.2f) oe=%.3f rois=%d [%.0f s]",
+            "%s gpu%d %s%s dist=%.3f butterfly=%.2f (cal=%.2f sym=%.2f org=%.2f) oe=%.3f rois=%d [%.0f s]",
             proposal.exp_id,
             gpu,
             admission.reason,
             f" {admission.replaced}" if admission.replaced else "",
             admission.min_distance,
             entry.butterfly_score,
-            entry.target_z,
+            entry.target_cal,
             entry.symmetry_score,
+            entry.organism_score,
             entry.oe_score,
             len(scored),
             time.monotonic() - start,
@@ -345,7 +360,7 @@ class Sweep:
                 (cfg.checkpoints_dir / known.checkpoint_id).unlink(missing_ok=True)
                 known.checkpoint_id = None
 
-        leader = max(active, key=lambda e: e.butterfly_score)
+        leader = max(active, key=entry_rank_key)
         source = cfg.archive_dir / "runs" / leader.exp_id / "genomes.flgb"
         if source.exists():
             partial = cfg.archive_dir / f".{GENOME_BANK}.tmp"

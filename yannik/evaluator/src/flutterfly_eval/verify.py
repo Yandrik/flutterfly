@@ -11,8 +11,14 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from .archive import compose_motion_strip
-from .embedder import Embedder, build_butterfly_target_bank, score_against_target
+from .archive import compose_motion_strip, compute_butterfly_score
+from .embedder import (
+    Embedder,
+    build_butterfly_target_bank,
+    calibrate_target_score,
+    generate_failure_distractors,
+    score_against_target,
+)
 from .flm import check_tier0, load_flm_sequence
 from .roi import TrackedROI, track_rois, wrap_delta
 from .scoring import score_rois
@@ -24,7 +30,9 @@ MAX_HEADING_ERROR_DEG = 12.0
 MIN_SYMMETRY = 0.25
 SYMMETRY_MARGIN = 0.15
 #: Required `target_sim` lead over the best distractor.
-TARGET_MARGIN = 0.02
+TARGET_MARGIN = 0.05
+MIN_BUTTERFLY_SCORE = 0.65
+MAX_DISTRACTOR_BUTTERFLY_SCORE = 0.10
 
 
 @dataclass(frozen=True)
@@ -133,16 +141,58 @@ def verify_synthetic(
             f"lead > {SYMMETRY_MARGIN}", tracked.symmetry > other + SYMMETRY_MARGIN,
         )  # fmt: skip
 
-    # 3. Target similarity
-    def similarities(images: list[Image.Image]) -> list[float]:
-        return [score_against_target(e, bank) for e in embedder.embed_images(images)]
+    # 3. Calibrated target similarity & held-out failure-distractor rejection
+    def score_batch(images: list[Image.Image]) -> list[tuple[float, float, float]]:
+        embs = embedder.embed_images(images)
+        rows = []
+        for img, emb in zip(images, embs, strict=True):
+            margin = score_against_target(emb, bank)
+            cal = calibrate_target_score(margin, bank)
+            sym = compute_bilateral_symmetry(img)
+            rows.append((margin, cal, compute_butterfly_score(cal, sym.raw_score, sym.isolation)))
+        return rows
 
-    circle_sims = similarities(circle_images) + [s.target_sim for s in tracked_circles]
-    for name, sims in (("circle", circle_sims), ("noise", similarities(noise_images))):
+    circle_rows = score_batch(circle_images)
+    noise_rows = score_batch(noise_images)
+    circle_sims = [r[0] for r in circle_rows] + [s.target_sim for s in tracked_circles]
+    for name, sims in (("circle", circle_sims), ("noise", [r[0] for r in noise_rows])):
         check(
             f"target_sim vs best {name}", f"{tracked.target_sim:.3f} vs {max(sims):.3f}",
             f"lead > {TARGET_MARGIN}", tracked.target_sim > max(sims) + TARGET_MARGIN,
         )  # fmt: skip
+
+    check(
+        "calibrated butterfly_score",
+        f"{tracked.butterfly_score:.3f} (cal={tracked.target_cal:+.2f}, iso={tracked.isolation:.2f})",
+        f"> {MIN_BUTTERFLY_SCORE}",
+        tracked.butterfly_score > MIN_BUTTERFLY_SCORE,
+    )
+
+    # Use unseen seeds (`seed_offset=10_000`) so the check tests generalization, and check both
+    # calibrated SigLIP score (non-vacuous even when isolation == 0) and final butterfly_score.
+    held_out = generate_failure_distractors(seed_offset=10_000)
+    held_out_rows = [r for imgs in held_out.values() for r in score_batch(imgs)]
+    all_dist_rows = circle_rows + noise_rows + held_out_rows
+    worst_distractor_cal = max(
+        [r[1] for r in all_dist_rows] + [s.target_cal for s in tracked_circles],
+        default=-1.0,
+    )
+    check(
+        "max held-out distractor target_cal",
+        f"{worst_distractor_cal:+.3f}",
+        "<= 0.05",
+        worst_distractor_cal <= 0.05,
+    )
+    worst_distractor_bf = max(
+        [r[2] for r in all_dist_rows] + [s.butterfly_score for s in tracked_circles],
+        default=0.0,
+    )
+    check(
+        "max distractor butterfly_score",
+        f"{worst_distractor_bf:.3f}",
+        f"< {MAX_DISTRACTOR_BUTTERFLY_SCORE}",
+        worst_distractor_bf < MAX_DISTRACTOR_BUTTERFLY_SCORE,
+    )
     return checks
 
 

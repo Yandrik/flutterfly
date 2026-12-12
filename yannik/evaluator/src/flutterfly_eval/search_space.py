@@ -425,9 +425,15 @@ def mutate(
 
 
 def select_parent(active: list[ArchiveEntry], rng: random.Random, pool: int = 12) -> ArchiveEntry:
-    """Tournament of three among the leaders of one objective, butterfly score 60% of the time."""
-    key = (lambda e: e.butterfly_score) if rng.random() < 0.6 else (lambda e: e.oe_score)
-    leaders = sorted(active, key=key, reverse=True)[:pool]
+    """Tournament of three among the leaders of one objective, organism/butterfly 60% of the time.
+
+    Shuffles before sorting so equal-score plateaus (e.g. early zero-score soup) sample uniformly
+    instead of starving newer runs in favor of the oldest archive entries.
+    """
+    key = (lambda e: e.selection_score) if rng.random() < 0.6 else (lambda e: e.oe_score)
+    shuffled = list(active)
+    rng.shuffle(shuffled)
+    leaders = sorted(shuffled, key=key, reverse=True)[:pool]
     return max(rng.sample(leaders, min(3, len(leaders))), key=key)
 
 

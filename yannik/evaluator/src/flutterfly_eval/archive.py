@@ -10,30 +10,74 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import logging
 import math
 import os
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from .embedder import l2_normalize
-from .symmetry import BACKGROUND
+from .embedder import Embedder, TargetBank, calibrate_target_score, l2_normalize, score_against_target
+from .symmetry import BACKGROUND, compute_bilateral_symmetry
+
+log = logging.getLogger(__name__)
 
 FORMAT_VERSION = 1
+SCORING_VERSION = 2
 TARGET_NAME = "synthetic_voronoi_butterfly"
 GENOME_BANK = "genome_bank.flgb"
 
-SYMMETRY_WEIGHT = 3.5
-TARGET_Z_WEIGHT = 0.65
-OE_MERIT_SCALE = 4.0
+OE_MERIT_SCALE = 1.8
+ORGANISM_MERIT_WEIGHT = 0.60
 MIN_SIGMA = 0.02
 #: `target_z` of runs without a tracked organism: there is no crop to compare with a butterfly, so
 #: they rank below every run that has one and can only compete on novelty and `oe_score`.
 NO_ROI_Z = -3.0
+
+
+def compute_butterfly_score(target_cal: float, raw_symmetry: float, isolation: float) -> float:
+    """Absolute calibrated butterfly score on ~[0, 1+].
+
+    Takes pre-isolation `raw_symmetry` so `isolation` is applied exactly once. Never inflates
+    noise when every run in a sweep is soup:
+    - Wall-to-wall crops (`isolation == 0`) score exactly 0.0.
+    - Isolated circles / noise (`target_cal <= 0`, `raw_symmetry <= 0`) score ~0.0.
+    - Bilateral non-butterfly shapes earn a modest stepping-stone score (~0.10–0.25).
+    - True isolated bilaterally symmetric butterfly organisms score ~0.75–1.05.
+    """
+    iso = max(0.0, min(1.0, float(isolation)))
+    if iso <= 0.0:
+        return 0.0
+    t_cal = float(target_cal)
+    t_pos = max(0.0, t_cal)
+    s_pos = max(0.0, float(raw_symmetry))
+    s_norm = min(s_pos / 0.65, 1.2)
+    s_gate = 0.35 + 0.65 * max(0.0, min(1.0, (t_cal + 0.30) / 0.80))
+    return float(iso * (0.55 * t_pos + 0.45 * s_norm * s_gate)) + 0.0
+
+
+def compute_organism_score(roi_score: float, isolation: float) -> float:
+    """Stage-1 organism quality score in [0, 1]: clean isolated organisms in void beat soup."""
+    return float(max(0.0, min(1.0, float(roi_score))) * max(0.0, min(1.0, float(isolation)))) + 0.0
+
+
+def entry_rank_key(entry: ArchiveEntry | Mapping[str, object]) -> tuple[float, float, float, float]:
+    """Shared ranking key across sweep, hero, VLM judge and report.
+
+    Unifies Stage-1 organism isolation and Stage-2 butterfly score so an isolated organism beats
+    zero-score soup and ties break consistently.
+    """
+    if isinstance(entry, Mapping):
+        bf = float(entry.get("butterfly_score", 0.0) or 0.0)
+        org = float(entry.get("organism_score", 0.0) or 0.0)
+        oe = float(entry.get("oe_score", 0.0) or 0.0)
+    else:
+        bf, org, oe = entry.butterfly_score, entry.organism_score, entry.oe_score
+    return (bf + ORGANISM_MERIT_WEIGHT * org, bf, org, oe)
 
 
 def now_ms() -> int:
@@ -61,7 +105,9 @@ class ArchiveEntry:
     pc1: float = 0.0
     pc2: float = 0.0
     butterfly_score: float = 0.0
+    organism_score: float = 0.0
     target_sim: float = 0.0
+    target_cal: float = 0.0
     target_z: float = 0.0
     symmetry_score: float = 0.0
     oe_score: float = 0.0
@@ -84,8 +130,13 @@ class ArchiveEntry:
     created_unix_ms: int = field(default_factory=now_ms)
 
     @property
+    def selection_score(self) -> float:
+        """Two-stage organism -> butterfly fitness: breeds isolated organisms first, then wings."""
+        return self.butterfly_score + ORGANISM_MERIT_WEIGHT * self.organism_score
+
+    @property
     def merit(self) -> float:
-        return max(self.butterfly_score, OE_MERIT_SCALE * self.oe_score)
+        return max(self.selection_score, OE_MERIT_SCALE * self.oe_score)
 
 
 @dataclass(frozen=True)
@@ -144,6 +195,8 @@ class Archive:
         self.total_evaluated = 0
         self.total_early_stopped = 0
         self.total_admitted = 0
+        self.scoring_version = SCORING_VERSION
+        self.calibration: dict | None = None
         # Welford accumulator over `target_sim` of every evaluated run with an organism.
         self._sim_count = 0
         self._sim_mean = 0.0
@@ -175,6 +228,8 @@ class Archive:
         self.total_evaluated = data["total_evaluated"]
         self.total_early_stopped = data["total_early_stopped"]
         self.total_admitted = data["total_admitted"]
+        self.scoring_version = int(data.get("scoring_version", 1))
+        self.calibration = data.get("calibration")
         with np.load(self.npz_path) as npz:
             count, mean, m2 = npz["target_stats"]
             rows = {str(exp): i for i, exp in enumerate(npz["exp_ids"])}
@@ -182,8 +237,94 @@ class Archive:
             picked = np.array([rows[e.exp_id] for e in self.entries], dtype=np.intp)
             self.embeddings = npz["embeddings"][picked]
         self._sim_count, self._sim_mean, self._sim_m2 = int(count), float(mean), float(m2)
+        # Re-apply current scoring rules immediately on load so legacy unmeasured soup never sits
+        # on inflated pre-calibration scores before the first new submission.
+        for known in self.entries:
+            self.rescore(known)
 
-    # -- scores ----------------------------------------------------------------------------------
+    # -- scores & migration ----------------------------------------------------------------------
+
+    def needs_migration(self) -> bool:
+        if self.scoring_version < SCORING_VERSION:
+            return True
+        return any(
+            e.best_roi is not None and "crop_isolation" not in e.best_roi for e in self.entries
+        )
+
+    def configure_calibration(self, embedder: Embedder, bank: TargetBank) -> None:
+        """Records target-bank calibration provenance and migrates legacy archives on resume."""
+        new_cal = {
+            "bank_hash": bank.bank_hash,
+            "butterfly_ref": round(bank.butterfly_ref, 5),
+            "distractor_ref": round(bank.distractor_ref, 5),
+        }
+        if self.needs_migration():
+            self._migrate_legacy(embedder, bank)
+        elif (
+            self.calibration is not None
+            and self.calibration.get("bank_hash")
+            and bank.bank_hash
+            and self.calibration.get("bank_hash") != bank.bank_hash
+        ):
+            log.warning(
+                "Resuming archive calibrated with bank %s using bank %s; scores across generations "
+                "may use slightly different target anchors",
+                self.calibration.get("bank_hash"),
+                bank.bank_hash,
+            )
+        self.calibration = new_cal
+        self.scoring_version = SCORING_VERSION
+
+    def _migrate_legacy(self, embedder: Embedder, bank: TargetBank) -> None:
+        """Recomputes isolation, symmetry and calibrated target from saved crops for v1 entries."""
+        log.info(
+            "Migrating %d legacy archive entries from scoring_version=%d to %d",
+            len(self.entries),
+            self.scoring_version,
+            SCORING_VERSION,
+        )
+        self._sim_count = 0
+        self._sim_mean = 0.0
+        self._sim_m2 = 0.0
+        prefix = media_url("")
+        migrated = 0
+        for entry in self.entries:
+            if entry.best_roi is None:
+                continue
+            crop_path: Path | None = None
+            if entry.best_crop_url:
+                rel = entry.best_crop_url.removeprefix(prefix)
+                cand = (self.directory / rel).resolve()
+                if cand.is_file() and cand.is_relative_to(self.directory.resolve()):
+                    crop_path = cand
+            if crop_path is None:
+                cand = self.directory / "runs" / entry.exp_id / "best_crop.png"
+                if cand.is_file():
+                    crop_path = cand
+            if crop_path is not None:
+                with Image.open(crop_path) as image:
+                    img = image.convert("RGB")
+                sym = compute_bilateral_symmetry(img)
+                emb = embedder.embed_images([img])[0]
+                margin = score_against_target(emb, bank)
+                cal = calibrate_target_score(margin, bank)
+                entry.symmetry_score = sym.score
+                entry.target_sim = margin
+                entry.target_cal = cal
+                entry.best_roi["crop_isolation"] = round(sym.isolation, 4)
+                entry.best_roi["raw_symmetry"] = round(sym.raw_score, 4)
+                self.observe_target_sim(margin)
+                migrated += 1
+            else:
+                entry.symmetry_score = 0.0
+                entry.target_sim = 0.0
+                entry.target_cal = 0.0
+                entry.best_roi["crop_isolation"] = 0.0
+                entry.best_roi["raw_symmetry"] = 0.0
+        self.scoring_version = SCORING_VERSION
+        for entry in self.entries:
+            self.rescore(entry)
+        log.info("Migrated %d organism crops onto calibrated scoring v%d", migrated, SCORING_VERSION)
 
     @property
     def target_stats(self) -> tuple[float, float]:
@@ -200,17 +341,36 @@ class Archive:
     def rescore(self, entry: ArchiveEntry) -> None:
         mean, sigma = self.target_stats
         has_organism = entry.best_roi is not None
-        entry.target_z = (entry.target_sim - mean) / sigma if has_organism else NO_ROI_Z
-        entry.butterfly_score = (
-            TARGET_Z_WEIGHT * entry.target_z + SYMMETRY_WEIGHT * entry.symmetry_score
-        )
-        if entry.best_roi is not None:
-            # The dashboard's ROI panel reads the scores from here.
-            entry.best_roi |= {
-                "symmetry_score": entry.symmetry_score,
-                "target_sim": entry.target_sim,
-                "target_z": entry.target_z,
-            }
+        if not has_organism:
+            entry.target_z = NO_ROI_Z
+            entry.target_cal = 0.0
+            entry.organism_score = 0.0
+            entry.butterfly_score = 0.0
+            return
+        entry.target_z = (entry.target_sim - mean) / sigma
+        # Never fabricate crop_isolation=1.0 for unmeasured legacy entries: missing isolation scores
+        # 0.0 until migrated from the saved crop.
+        has_isolation = "crop_isolation" in entry.best_roi
+        if not has_isolation:
+            entry.organism_score = 0.0
+            entry.butterfly_score = 0.0
+            entry.best_roi |= {"target_z": entry.target_z}
+            return
+        isolation = float(entry.best_roi["crop_isolation"])
+        raw_symmetry = float(entry.best_roi.get("raw_symmetry", entry.symmetry_score))
+        if "score" in entry.best_roi:
+            entry.organism_score = compute_organism_score(float(entry.best_roi["score"]), isolation)
+        entry.butterfly_score = compute_butterfly_score(entry.target_cal, raw_symmetry, isolation)
+        # The dashboard's ROI panel reads the scores from here.
+        entry.best_roi |= {
+            "symmetry_score": entry.symmetry_score,
+            "raw_symmetry": round(raw_symmetry, 4),
+            "target_sim": entry.target_sim,
+            "target_cal": entry.target_cal,
+            "target_z": entry.target_z,
+            "crop_isolation": round(isolation, 4),
+            "organism_score": round(entry.organism_score, 4),
+        }
 
     # -- admission -------------------------------------------------------------------------------
 
@@ -279,9 +439,11 @@ class Archive:
             os.replace(tmp, self.npz_path)
             payload = {
                 "format_version": FORMAT_VERSION,
+                "scoring_version": self.scoring_version,
                 "updated_unix_ms": now_ms(),
                 "target_name": TARGET_NAME,
                 "embedder_model": self.embedder_model,
+                "calibration": self.calibration,
                 "total_evaluated": self.total_evaluated,
                 "total_early_stopped": self.total_early_stopped,
                 "total_admitted": self.total_admitted,
@@ -296,7 +458,7 @@ class Archive:
         if not self.json_path.exists():
             return
         on_disk = {
-            row["exp_id"]: row["vlm_caption"]
+            row["exp_id"]: row.get("vlm_caption")
             for row in json.loads(self.json_path.read_text())["entries"]
         }
         for entry in self.entries:

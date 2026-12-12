@@ -452,3 +452,48 @@ def test_cli_sweep_workers_and_overrides(tmp_path, monkeypatch, capsys):
     assert "cannot combine" in capsys.readouterr().err
     assert cli.main(["sweep", "--grid-size", "1024", "--set", "grid_size=512"]) == 1
     assert "cannot specify both" in capsys.readouterr().err
+
+
+def test_select_parent_breaks_zero_ties_uniformly():
+    """On an all-zero plateau, select_parent must not starve newer runs behind the oldest 12."""
+    active = [ArchiveEntry(f"exp-{i:05}", butterfly_score=0.0, organism_score=0.0, oe_score=0.0) for i in range(30)]
+    rng = random.Random(42)
+    picked = {P.select_parent(active, rng, pool=12).exp_id for _ in range(200)}
+    late = {f"exp-{i:05}" for i in range(12, 30)}
+    assert len(picked & late) >= 8
+
+
+def test_hero_and_vlm_rank_isolated_organism_above_zero_soup(tmp_path):
+    """When butterfly_score ties at 0, hero and VLM judge pick the entry with higher organism_score."""
+    from dataclasses import asdict
+
+    from flutterfly_eval.archive import media_url
+    from flutterfly_eval.hero import pick_winner
+    from flutterfly_eval.vlm_judge import select_candidates
+
+    entries = [
+        ArchiveEntry(
+            "exp-00001",
+            butterfly_score=0.0,
+            organism_score=0.0,
+            oe_score=0.05,
+            best_roi={"cx": 10.0, "cy": 10.0, "radius": 10.0},
+            best_crop_url=media_url("runs/exp-00001/best_crop.png"),
+        ),
+        ArchiveEntry(
+            "exp-00002",
+            butterfly_score=0.0,
+            organism_score=0.65,
+            oe_score=0.02,
+            best_roi={"cx": 20.0, "cy": 20.0, "radius": 10.0},
+            best_crop_url=media_url("runs/exp-00002/best_crop.png"),
+        ),
+    ]
+    for e in entries:
+        run = tmp_path / "runs" / e.exp_id
+        run.mkdir(parents=True)
+        (run / "best_crop.png").write_bytes(b"png")
+    (tmp_path / "archive.json").write_text(json.dumps({"entries": [asdict(e) for e in entries]}))
+
+    assert pick_winner(tmp_path)["exp_id"] == "exp-00002"
+    assert list(select_candidates(tmp_path, top=1)) == ["exp-00002"]

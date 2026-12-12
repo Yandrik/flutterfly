@@ -125,9 +125,51 @@ def test_void_margin_separates_islands_from_bumps_in_a_carpet():
     level = (1.0, 1.8)
     part = max(segment(world(carpet + bump), level=level), key=lambda c: c.mass)
     assert part.void_margin_ratio > 0.15
+    assert part.void_empty_fraction < 0.20
     (island,) = segment(world(bump))
     assert island.void_margin_ratio < 0.01
+    assert island.void_empty_fraction > 0.95
     assert part.void_margin_ratio > 10 * island.void_margin_ratio
+
+
+def test_dense_carpet_bump_is_rejected_by_track_rois():
+    """A moving dense peak embedded in a wall-to-wall cell carpet is not an isolated organism."""
+    rng = np.random.default_rng(11)
+    moving_bump = swim(200, 200, 0.12, 0.08, count=3500)
+    carpet_frames = []
+    for t, bump_cells in zip(TICKS, moving_bump, strict=True):
+        xy = rng.random((120_000, 2)) * 512
+        carpet = [{"x": x, "y": y, "lineage": 7, "rgb": (200, 20, 20)} for x, y in xy]
+        carpet_frames.append(world(carpet + bump_cells, t))
+    # Isolate the empty-void gate by disabling max_void_margin_ratio.
+    assert track_rois(carpet_frames, RoiConfig(max_void_margin_ratio=1.0)) == []
+    # The exact same organism floating in empty void is tracked cleanly.
+    rois = track_rois(frames(moving_bump))
+    assert len(rois) == 1 and rois[0].void_empty_fraction > 0.95
+
+
+@pytest.mark.parametrize("grid", [512, 1024])
+def test_void_empty_gate_is_grid_invariant_in_sparse_dust(grid):
+    """5% per-texel dust keeps an organism tracked at both 512^2 and 1024^2."""
+    rng = np.random.default_rng(17)
+    scale = grid / 512.0
+    moving = swim(
+        200 * scale,
+        200 * scale,
+        0.12 * scale,
+        0.08 * scale,
+        radius=18.0 * scale,
+        count=int(600 * scale * scale),
+    )
+    dust_count = int(0.05 * grid * grid)
+    dust_frames = []
+    for t, cells in zip(TICKS, moving, strict=True):
+        xy = rng.random((dust_count, 2)) * grid
+        dust = [{"x": x, "y": y, "lineage": 99, "rgb": (100, 100, 100)} for x, y in xy]
+        dust_frames.append(world(dust + cells, t, grid=grid))
+    rois = track_rois(dust_frames)
+    assert len(rois) == 1
+    assert rois[0].void_empty_fraction > 0.70
 
 
 def test_color_regions():
