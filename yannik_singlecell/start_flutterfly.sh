@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+source ./launch_args.sh
+if [[ -n "$NEURONS" ]]; then
+  ARGS+=(--rnn-hidden "$NEURONS")
+fi
+
+GPUS="${FLUTTERFLY_GPUS:-0}"
+BIND="${FLUTTERFLY_BIND:-0.0.0.0:8080}"
+PRESET="${FLUTTERFLY_PRESET:-clonal}"
+
+echo "Building dashboard..."
+(
+  cd "$SCRIPT_DIR/dashboard"
+  pnpm install
+  pnpm build
+)
+
+echo "Starting sim-server on http://${BIND} (GPU ${GPUS}, preset=${PRESET}, archive=${ARCHIVE_DIR})..."
+exec cargo run --release -p sim-server -- serve \
+  --gpus "$GPUS" \
+  --bind "$BIND" \
+  --preset "$PRESET" \
+  --archive-dir "$ARCHIVE_DIR" \
+  --checkpoints-dir "$CHECKPOINTS_DIR" \
+  --dashboard-dir ./dashboard/dist \
+  ${ARGS[@]+"${ARGS[@]}"}

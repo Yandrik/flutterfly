@@ -1,0 +1,557 @@
+import { mediaUrl } from "./api";
+import type { LinkState } from "./connection";
+import { Segmented, Toggle } from "./controls";
+import { METRICS, isActive, rankValue, type ColorScale, type MetricKey } from "./metrics";
+import type { ArchiveEntry, ArchiveRoiSummary, CheckpointInfo, GpuInfo } from "./protocol";
+import { fmtCompact, fmtFixed, fmtInt, fmtSigned, h, loadPref, savePref, setText } from "./util";
+import { parseVlmVerdict, vlmPills, type VlmVerdict } from "./vlm";
+
+type SortKey = Exclude<MetricKey, "generation"> | "created_unix_ms";
+type Tab = "leaderboard" | "inspector";
+
+export interface PanelActions {
+  select(id: string): void;
+  highlight(id: string | null): void;
+  selectGpu(id: number): void;
+  launch(entry: ArchiveEntry): void;
+  loadCheckpoint(entry: ArchiveEntry, checkpointId: string, focus: boolean): void;
+  /** Transplants the entry's best organism into a hero world of `millions` million cells. */
+  breed(entry: ArchiveEntry, checkpointId: string, roi: ArchiveRoiSummary, millions: number): void;
+}
+
+const PHYSICS_KEYS: readonly [key: string, label: string][] = [
+  ["init_mode", "Init mode"],
+  ["sensor_frame", "Sensor frame"],
+  ["num_oases", "Oases"],
+  ["oasis_power", "Oasis power"],
+  ["ambient_energy", "Ambient energy"],
+  ["lenia_strength", "Lenia strength"],
+  ["chirality_scale", "Chirality"],
+  ["mutations_per_genome", "Mutations / genome"],
+];
+
+/** Right-hand atlas panel: the ranked list, and everything known about the selected entry. */
+export class AtlasPanel {
+  private readonly tabs: Record<Tab, HTMLButtonElement>;
+  private readonly count = h("span", { class: "badge" }, "0");
+  private readonly list = h("ol", { class: "leaders" });
+  private readonly listNote = h("p", { class: "panel-note", hidden: true });
+  private readonly board: HTMLElement;
+  private readonly details = h("div", { class: "entry" });
+  private readonly sort: Segmented<SortKey>;
+  private readonly rows = new Map<string, Row>();
+
+  private readonly gpuPills = h("div", { class: "segmented", role: "group", "aria-label": "GPU" });
+  private readonly launchButton = h("button", { type: "button", class: "primary" });
+  private readonly checkpointButton = h("button", { type: "button" }, "Load Checkpoint");
+  private readonly breedButton = h("button", { type: "button", class: "accent" });
+  private readonly breedScale = new Segmented<number>(
+    "Hero population",
+    [
+      [1, "1M"],
+      [2, "2M"],
+      [3, "3M"],
+    ],
+    1,
+    () => this.paintActions(),
+  );
+  private readonly focusBest = new Toggle("Center on best organism", loadPref("focusBest", true), (on) =>
+    savePref("focusBest", on),
+  );
+  private readonly actionNote = h("p", { class: "panel-note" });
+  private readonly footer: HTMLElement;
+
+  private entries: readonly ArchiveEntry[] = [];
+  private selected: ArchiveEntry | null = null;
+  private renderedEntry = "";
+  private configOpen = false;
+  private tab: Tab = "leaderboard";
+  private gpus: readonly GpuInfo[] = [];
+  private gpu: number | null = null;
+  private link: LinkState = "idle";
+  private checkpointIds: Set<string> | null = null;
+
+  constructor(
+    root: HTMLElement,
+    private readonly actions: PanelActions,
+  ) {
+    const tab = (name: Tab, ...label: (string | HTMLElement)[]) => {
+      const button = h(
+        "button",
+        { type: "button", role: "tab", id: `tab-${name}`, "aria-controls": `panel-${name}` },
+        ...label,
+      );
+      button.addEventListener("click", () => this.show(name));
+      return button;
+    };
+    this.tabs = {
+      leaderboard: tab("leaderboard", "Leaderboard", this.count),
+      inspector: tab("inspector", "Inspector"),
+    };
+    const order = Object.values(this.tabs);
+    const tablist = h("div", { class: "tabs", role: "tablist", "aria-label": "Atlas panel" }, ...order);
+    tablist.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      this.show(this.tab === "leaderboard" ? "inspector" : "leaderboard");
+      this.tabs[this.tab].focus();
+    });
+
+    this.sort = new Segmented<SortKey>(
+      "Sort by",
+      [
+        ["butterfly_score", "Butterfly"],
+        ["oe_score", "OE"],
+        ["symmetry_score", "Symmetry"],
+        ["created_unix_ms", "Newest"],
+      ],
+      "butterfly_score",
+      () => {
+        this.paintList();
+        this.board.scrollTop = 0;
+      },
+    );
+    this.board = h(
+      "div",
+      { id: "panel-leaderboard", class: "panel-body", role: "tabpanel", "aria-labelledby": "tab-leaderboard" },
+      this.sort.el,
+      this.listNote,
+      this.list,
+    );
+    this.list.addEventListener("pointerleave", () => this.actions.highlight(null));
+
+    this.launchButton.addEventListener("click", () => {
+      if (this.selected) this.actions.launch(this.selected);
+    });
+    this.checkpointButton.addEventListener("click", () => {
+      const entry = this.selected;
+      const id = entry && this.checkpointId(entry);
+      if (id) this.actions.loadCheckpoint(entry, id, this.focusBest.current && entry.best_roi !== null);
+    });
+    this.breedButton.addEventListener("click", () => {
+      const entry = this.selected;
+      const id = entry && this.checkpointId(entry);
+      if (id && entry.best_roi) this.actions.breed(entry, id, entry.best_roi, this.breedScale.current);
+    });
+    this.footer = h(
+      "footer",
+      {},
+      this.gpuPills,
+      h("div", { class: "breed" }, this.breedButton, this.breedScale.el),
+      h("div", { class: "row" }, this.launchButton, this.checkpointButton),
+      this.focusBest.el,
+      this.actionNote,
+    );
+    root.append(
+      tablist,
+      this.board,
+      h(
+        "div",
+        { id: "panel-inspector", class: "panel-body", role: "tabpanel", "aria-labelledby": "tab-inspector" },
+        this.details,
+      ),
+      this.footer,
+    );
+    this.show("leaderboard");
+    this.paintEntry();
+  }
+
+  // --- State in ---------------------------------------------------------------------------------
+
+  /** `entries` is what the filters left; `note` explains an empty list. */
+  setEntries(entries: readonly ArchiveEntry[], scale: ColorScale, note: string): void {
+    this.entries = entries;
+    setText(this.count, fmtInt(entries.length));
+    setText(this.listNote, note);
+    this.listNote.hidden = note === "";
+    for (const entry of entries) {
+      let row = this.rows.get(entry.exp_id);
+      if (!row) {
+        row = new Row(entry.exp_id, this.actions);
+        this.rows.set(entry.exp_id, row);
+      }
+      row.update(entry, scale.color(entry));
+    }
+    this.paintList();
+  }
+
+  /** Drops cached rows of entries that left the archive. */
+  prune(known: ReadonlySet<string>): void {
+    for (const id of this.rows.keys()) if (!known.has(id)) this.rows.delete(id);
+  }
+
+  setSelected(entry: ArchiveEntry | null): void {
+    const previous = this.selected?.exp_id;
+    this.selected = entry;
+    for (const [id, row] of this.rows) row.selected = id === entry?.exp_id;
+    this.paintEntry();
+    if (entry && entry.exp_id !== previous) {
+      this.details.parentElement?.scrollTo(0, 0);
+      this.rows.get(entry.exp_id)?.el.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  setGpu(gpus: readonly GpuInfo[], gpu: number | null, link: LinkState): void {
+    this.gpus = gpus;
+    this.gpu = gpu;
+    this.link = link;
+    this.paintActions();
+  }
+
+  setCheckpoints(list: readonly CheckpointInfo[]): void {
+    this.checkpointIds = new Set(list.map((c) => c.id));
+    this.paintActions();
+  }
+
+  show(tab: Tab): void {
+    this.tab = tab;
+    for (const [name, button] of Object.entries(this.tabs)) {
+      const on = name === tab;
+      button.setAttribute("aria-selected", String(on));
+      button.tabIndex = on ? 0 : -1;
+    }
+    this.board.hidden = tab !== "leaderboard";
+    const inspector = this.details.parentElement;
+    if (inspector) inspector.hidden = tab !== "inspector";
+    this.footer.hidden = tab !== "inspector" || !this.selected;
+  }
+
+  // --- Painting ---------------------------------------------------------------------------------
+
+  private paintList(): void {
+    const key = this.sort.current;
+    const focused = document.activeElement;
+    const sorted = [...this.entries].sort((a, b) => {
+      // Infinities subtract to NaN, hence no arithmetic here.
+      const [x, y] = [rankValue(a[key]), rankValue(b[key])];
+      return x === y ? a.exp_id.localeCompare(b.exp_id) : x < y ? 1 : -1;
+    });
+    const rows = sorted.flatMap((entry, i) => {
+      const row = this.rows.get(entry.exp_id);
+      row?.place(i + 1, key);
+      return row ? [row.el] : [];
+    });
+    const unchanged =
+      rows.length === this.list.children.length && rows.every((el, i) => this.list.children[i] === el);
+    if (!unchanged) this.list.replaceChildren(...rows);
+    if (focused instanceof HTMLElement && this.list.contains(focused)) focused.focus();
+  }
+
+  private paintEntry(): void {
+    const entry = this.selected;
+    this.show(this.tab);
+    this.paintActions();
+    // Auto-refresh must not reset scroll position or reload pictures of an unchanged entry.
+    const key = entry ? JSON.stringify(entry) : "none";
+    if (key === this.renderedEntry) return;
+    this.renderedEntry = key;
+    if (!entry) {
+      this.details.replaceChildren(
+        h("p", { class: "panel-note" }, "Select a dot in the atlas or a leaderboard row to inspect it."),
+      );
+      return;
+    }
+
+    const config = h(
+      "details",
+      { open: this.configOpen },
+      h("summary", {}, "Full config (JSON)"),
+      h("pre", {}, JSON.stringify(entry.config, null, 2)),
+    );
+    config.addEventListener("toggle", () => (this.configOpen = config.open));
+
+    this.details.replaceChildren(
+      h(
+        "header",
+        {},
+        h("h2", {}, entry.exp_id),
+        statusTag(entry),
+        h("p", {}, `Generation ${entry.generation} · ${entry.preset_name} · seed ${entry.seed}`),
+        this.lineage(entry),
+      ),
+      h(
+        "div",
+        { class: "shots" },
+        picture(entry.thumb_url, `Whole world of ${entry.exp_id}`, "World", "No world image", true),
+        picture(entry.best_crop_url, `Best organism of ${entry.exp_id}`, "Best organism", "No organism crop", true),
+      ),
+      ...(entry.motion_strip_url ? [strip(entry.exp_id, entry.motion_strip_url)] : []),
+      ...verdictBox(parseVlmVerdict(entry.vlm_caption)),
+      metrics("Butterfly", METRICS.butterfly_score.format(entry.butterfly_score), [
+        ...(entry.target_cal !== undefined
+          ? [
+              ["Target calibrated", fmtSigned(entry.target_cal, 2)] as [string, string],
+              ["Target margin", fmtSigned(entry.target_sim, 3)] as [string, string],
+            ]
+          : [["Target sim (legacy)", fmtFixed(entry.target_sim, 3)] as [string, string]]),
+        ["Symmetry", fmtFixed(entry.symmetry_score, 3)],
+        ...(entry.organism_score !== undefined ? [["Organism quality", fmtFixed(entry.organism_score, 2)] as [string, string]] : []),
+        ["Target z (archive)", fmtSigned(entry.target_z, 2)],
+      ]),
+      metrics("Open-endedness", fmtFixed(entry.oe_score, 3), [
+        ["Trend", fmtSigned(entry.oe_trend, 3)],
+        ["Lag", fmtFixed(entry.oe_lag, 3)],
+        ["Novelty (pop)", fmtFixed(entry.oe_pop, 3)],
+        ["Self", fmtFixed(entry.oe_self, 3)],
+      ]),
+      metrics("World", `tick ${fmtInt(entry.tick)}`, [
+        ["Population", `${fmtCompact(entry.live_count)} of ${fmtCompact(entry.target_pop)}`],
+        ["Organisms (ROIs)", fmtInt(entry.roi_count)],
+        ["Field Gini", fmtFixed(entry.field_gini, 3)],
+        ["Mean speed", fmtFixed(entry.mean_speed, 3)],
+        ["Grid", `${entry.grid_size}²`],
+        ["GPU", entry.adapter_name || "–"],
+      ]),
+      ...(entry.best_roi ? [organism(entry.best_roi)] : []),
+      metrics(
+        "Physics",
+        "",
+        PHYSICS_KEYS.map(([key, label]) => [label, configText(entry.config[key])]),
+      ),
+      config,
+    );
+  }
+
+  private lineage(entry: ArchiveEntry): HTMLElement | null {
+    const id = entry.parent_exp_id;
+    if (!id) return null;
+    const parent = h("button", { type: "button", class: "link" }, id);
+    parent.addEventListener("click", () => this.actions.select(id));
+    return h("p", {}, "Child of ", parent);
+  }
+
+  /** The id the server lists this checkpoint under, or the archive's own when it is not listed. */
+  private checkpointId(entry: ArchiveEntry): string | null {
+    const id = entry.checkpoint_id;
+    if (!id || this.checkpointIds?.has(id)) return id;
+    return this.checkpointIds?.has(`${id}.flf`) ? `${id}.flf` : id;
+  }
+
+  private paintActions(): void {
+    const { gpu, link, selected: entry } = this;
+    const key = this.gpus.map((g) => g.gpu_id).join();
+    if (this.gpuPills.dataset.key !== key) {
+      this.gpuPills.dataset.key = key;
+      this.gpuPills.replaceChildren(
+        ...this.gpus.map((g) => {
+          const pill = h("button", { type: "button", "data-gpu": g.gpu_id }, `GPU ${g.gpu_id}`);
+          pill.addEventListener("click", () => this.actions.selectGpu(g.gpu_id));
+          return pill;
+        }),
+      );
+    }
+    this.gpuPills.hidden = this.gpus.length < 2;
+    for (const pill of this.gpuPills.querySelectorAll("button")) {
+      pill.setAttribute("aria-pressed", String(pill.dataset.gpu === String(gpu)));
+    }
+
+    const name = gpu === null ? "GPU" : `GPU ${gpu}`;
+    setText(this.launchButton, `Launch Live on ${name}`);
+    if (!entry) return;
+    const online = link === "open";
+    const hasConfig = Object.keys(entry.config).length > 0;
+    const exactSeed = Number.isSafeInteger(entry.seed);
+    const checkpoint = this.checkpointId(entry);
+    this.launchButton.disabled = !online || !hasConfig || !exactSeed;
+    this.checkpointButton.disabled = !online || !checkpoint;
+    this.focusBest.el.hidden = !checkpoint || !entry.best_roi;
+
+    const breedBlocker = !entry.best_roi
+      ? checkpoint
+        ? "No organism was tracked in this world, so there is nothing to breed."
+        : "Breeding needs a tracked organism and a saved checkpoint; this world has neither."
+      : !checkpoint
+        ? "No checkpoint was saved for this world, so its organism cannot be extracted."
+        : !online
+          ? `Waiting for a connection to ${name}.`
+          : "";
+    setText(this.breedButton, `Breed → Hero ${this.breedScale.current}M`);
+    this.breedButton.disabled = breedBlocker !== "";
+    this.breedButton.title =
+      breedBlocker ||
+      `Transplant 4 copies of the best organism into a 1024² world of ${this.breedScale.current}M cells on ${name}`;
+
+    const notes: string[] = [];
+    if (!online) notes.push(`Waiting for a connection to ${name}.`);
+    else {
+      const running = this.gpus.find((g) => g.gpu_id === gpu);
+      if (running) notes.push(`Replaces ${running.preset_name}, seed ${running.seed}, on ${name}.`);
+      if (!hasConfig) notes.push("This entry has no config, so it cannot be replayed.");
+      else if (!exactSeed) notes.push("Its seed is too large for the browser to replay exactly.");
+      else if (entry.parent_exp_id || entry.config["init_mode"] === "genome_bank") {
+        // Sweeps seed most children from the parent's genome bank, which the config does not record.
+        notes.push("Replay starts at tick 0 without inherited genomes, so it may grow a different world.");
+      } else notes.push(`Replay starts at tick 0; this capture is from tick ${fmtInt(entry.tick)}.`);
+      if (!checkpoint) notes.push("No checkpoint was saved.");
+      else if (this.checkpointIds && !this.checkpointIds.has(checkpoint)) {
+        notes.push("Its checkpoint is not in the server's checkpoint folder.");
+      }
+    }
+    setText(this.actionNote, notes.join(" "));
+  }
+}
+
+/** One leaderboard row, kept across refreshes so pictures and focus survive. */
+class Row {
+  readonly el: HTMLLIElement;
+  private readonly button = h("button", { type: "button" });
+  private readonly rank = h("span", { class: "leader-rank" });
+  private readonly swatch = h("span", { class: "swatch", "aria-hidden": "true" });
+  private readonly job = h("span", { class: "leader-sub" });
+  private readonly scores = h("span", { class: "leader-sub mono" });
+  private readonly retired = h("span", { class: "tag" }, "Retired");
+  private readonly value = h("span", { class: "leader-value" });
+  private readonly verdict = h("span", { class: "vlm-pills", hidden: true });
+  private readonly shots = h("span", { class: "leader-shots" });
+  private entry: ArchiveEntry | null = null;
+
+  constructor(id: string, actions: PanelActions) {
+    this.button.append(
+      this.rank,
+      this.shots,
+      h(
+        "span",
+        { class: "leader-text" },
+        h("span", { class: "leader-name" }, this.swatch, h("strong", {}, id), this.retired),
+        this.job,
+        this.scores,
+        this.verdict,
+      ),
+      this.value,
+    );
+    this.button.addEventListener("click", () => actions.select(id));
+    this.button.addEventListener("pointerenter", () => actions.highlight(id));
+    this.button.addEventListener("focus", () => actions.highlight(id));
+    this.button.addEventListener("blur", () => actions.highlight(null));
+    this.el = h("li", {}, this.button);
+  }
+
+  set selected(on: boolean) {
+    if (on) this.button.setAttribute("aria-current", "true");
+    else this.button.removeAttribute("aria-current");
+  }
+
+  update(entry: ArchiveEntry, color: string): void {
+    const old = this.entry;
+    this.entry = entry;
+    if (!old || old.thumb_url !== entry.thumb_url || old.best_crop_url !== entry.best_crop_url) {
+      this.shots.replaceChildren(
+        ...[entry.thumb_url, entry.best_crop_url].flatMap((url) => (url ? [picture(url, "", "", "")] : [])),
+      );
+    }
+    if (!old || old.vlm_caption !== entry.vlm_caption) {
+      const verdict = parseVlmVerdict(entry.vlm_caption);
+      this.verdict.hidden = verdict === null;
+      this.verdict.replaceChildren(...(verdict ? vlmPills(verdict) : []));
+    }
+    this.swatch.style.background = color;
+    this.retired.hidden = isActive(entry);
+    this.el.classList.toggle("is-retired", !isActive(entry));
+    setText(this.job, `gen ${entry.generation} · ${entry.preset_name}`);
+    setText(
+      this.scores,
+      entry.target_cal !== undefined
+        ? `cal ${fmtSigned(entry.target_cal, 2)} S ${fmtFixed(entry.symmetry_score, 2)} OE ${fmtFixed(entry.oe_score, 2)}`
+        : `z ${fmtSigned(entry.target_z, 1)} S ${fmtFixed(entry.symmetry_score, 2)} OE ${fmtFixed(entry.oe_score, 2)}`,
+    );
+  }
+
+  place(rank: number, sort: SortKey): void {
+    if (!this.entry) return;
+    setText(this.rank, String(rank));
+    setText(
+      this.value,
+      sort === "created_unix_ms" ? fmtTime(this.entry.created_unix_ms) : METRICS[sort].format(this.entry[sort]),
+    );
+  }
+}
+
+/** An archive image with its caption; missing or broken files become a quiet placeholder. */
+export function picture(
+  url: string | null,
+  alt: string,
+  caption: string,
+  placeholder: string,
+  link = false,
+): HTMLElement {
+  const frame = h("span", { class: "shot" });
+  const missing = () => frame.replaceChildren(h("span", { class: "shot-empty" }, placeholder));
+  if (url) {
+    const img = h("img", { src: mediaUrl(url), alt, decoding: "async", draggable: false });
+    img.addEventListener("error", missing);
+    const href = mediaUrl(url);
+    frame.append(
+      link ? h("a", { href, target: "_blank", rel: "noopener", title: "Open full size" }, img) : img,
+    );
+  } else missing();
+  return caption ? h("figure", {}, frame, h("figcaption", {}, caption)) : frame;
+}
+
+const strip = (id: string, url: string): HTMLElement =>
+  h(
+    "div",
+    { class: "strip" },
+    picture(url, `Motion strip of ${id}`, "Tracked motion, 4 frames", "Motion strip unavailable", true),
+  );
+
+/** The evaluator does not write every field yet, so only known values are listed. */
+const organism = (roi: ArchiveRoiSummary): HTMLElement => {
+  const rows: [string, string][] = [
+    ["Position", `${fmtFixed(roi.cx, 0)}, ${fmtFixed(roi.cy, 0)}`],
+    ["Speed", fmtFixed(roi.speed, 3)],
+    ["Persistence", fmtFixed(roi.persistence, 0)],
+    ["Lineage purity", fmtFixed(roi.lineage_purity, 2)],
+    ...(roi.crop_isolation !== undefined ? [["Crop isolation", fmtFixed(roi.crop_isolation, 2)] as [string, string]] : []),
+    ...(roi.void_empty_fraction !== undefined ? [["Empty void ring", fmtFixed(roi.void_empty_fraction, 2)] as [string, string]] : []),
+    ["Color regions", fmtInt(roi.color_regions)],
+    ["Symmetry", fmtFixed(roi.symmetry_score, 3)],
+  ];
+  const known = rows.filter(([, value]) => value !== "–");
+  return metrics("Best organism", `radius ${fmtFixed(roi.radius, 1)}`, known);
+};
+
+/** Empty when the judge has not seen this entry. */
+const verdictBox = (verdict: VlmVerdict | null): HTMLElement[] =>
+  verdict
+    ? [
+        h(
+          "section",
+          { class: "verdict", "aria-label": "VLM judge verdict" },
+          h("h3", {}, "VLM judge verdict", h("span", { class: "vlm-pills" }, ...vlmPills(verdict))),
+          verdict.text
+            ? h("blockquote", { title: "Captioned blind: the judge was not told what to look for" }, verdict.text)
+            : h("p", { class: "panel-note" }, "The judge gave no caption."),
+        ),
+      ]
+    : [];
+
+export const statusTag = (entry: ArchiveEntry): HTMLElement =>
+  h("span", { class: `tag ${isActive(entry) ? "tag-active" : ""}` }, isActive(entry) ? "Active" : "Retired");
+
+function metrics(title: string, headline: string, rows: [string, string][]): HTMLElement {
+  return h(
+    "section",
+    { class: "metrics" },
+    h("h3", {}, title, h("span", {}, headline)),
+    h("dl", {}, ...rows.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", { title: v }, v)))),
+  );
+}
+
+function configText(value: unknown): string {
+  if (value === undefined || value === null) return "–";
+  if (typeof value === "number") return String(Number(value.toPrecision(4)));
+  return typeof value === "string" ? value.replaceAll("_", " ") : JSON.stringify(value);
+}
+
+const timeOfDay = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+const dayAndTime = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+export function fmtTime(ms: number): string {
+  if (!(ms > 0)) return "–";
+  const date = new Date(ms);
+  return (date.toDateString() === new Date().toDateString() ? timeOfDay : dayAndTime).format(date);
+}
