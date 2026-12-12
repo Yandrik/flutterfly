@@ -288,6 +288,8 @@ def test_uniform_worlds_tell_whether_they_inherited(tmp_path):
     assert H.genome_bank_candidates(tmp_path, child | {"config": uniform}) == [bank]
     filled = uniform | {"initial_pop": 72_000}
     assert H.genome_bank_candidates(tmp_path, child | {"config": filled}) == [None]
+    custom = uniform | {"initial_pop": 48_000}
+    assert H.genome_bank_candidates(tmp_path, child | {"config": custom}) == [bank, None]
 
 
 def test_wrong_worlds_are_not_bred(tmp_path):

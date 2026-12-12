@@ -10,6 +10,14 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
+from .search_space import (
+    CLONAL_FOUNDERS,
+    GRID_SIZE,
+    MAX_TARGET_POP,
+    MIN_TARGET_POP,
+    SearchSpace,
+    parse_override,
+)
 from .sim import _REPO, DEFAULT_SIM_SERVER, SimError, SimServer
 
 
@@ -52,10 +60,81 @@ def build_parser() -> argparse.ArgumentParser:
         "sweep", parents=[clip], formatter_class=formatter, help="search for organisms"
     )
     sweep.add_argument("--gpus", type=_gpu_list, default=[0], help="sim-server GPU indices")
+    sweep.add_argument(
+        "--workers-per-gpu", type=_positive, default=1, help="parallel trials per GPU"
+    )
     sweep.add_argument("--trials", type=_positive, default=100, help="trials to add to the archive")
     sweep.add_argument("--ticks", type=_positive, default=4000)
     sweep.add_argument("--eval-interval", type=_positive, default=200)
     sweep.add_argument("--macro-interval", type=_positive, default=800)
+    sweep.add_argument(
+        "--grid-size",
+        type=_positive,
+        default=argparse.SUPPRESS,
+        help=f"world grid resolution, multiple of 8 >= 64 (default: {GRID_SIZE})",
+    )
+    sweep.add_argument(
+        "--target-pop",
+        type=_positive,
+        default=argparse.SUPPRESS,
+        help="fixed target cell population for every trial (default: swept)",
+    )
+    sweep.add_argument(
+        "--min-target-pop",
+        type=_positive,
+        default=argparse.SUPPRESS,
+        help=f"lower bound of swept target_pop (default: {MIN_TARGET_POP})",
+    )
+    sweep.add_argument(
+        "--max-target-pop",
+        type=_positive,
+        default=argparse.SUPPRESS,
+        help=f"upper bound of swept target_pop (default: {MAX_TARGET_POP})",
+    )
+    sweep.add_argument(
+        "--max-cells",
+        type=_positive,
+        default=argparse.SUPPRESS,
+        help="fixed-slot cell capacity N_max (default: auto ~1.28 * target_pop)",
+    )
+    sweep.add_argument(
+        "--initial-pop",
+        type=_positive,
+        default=argparse.SUPPRESS,
+        help="fixed initial live cells for all modes (default: clonal-founders or 0.72 * target)",
+    )
+    sweep.add_argument(
+        "--clonal-founders",
+        type=_positive,
+        default=CLONAL_FOUNDERS,
+        help="initial live cells for clonal / genome-seeded trials",
+    )
+    sweep.add_argument(
+        "--cell-diameter",
+        type=float,
+        default=argparse.SUPPRESS,
+        help="cell diameter in fine texels (default: 1.0)",
+    )
+    sweep.add_argument(
+        "--init-mode",
+        choices=("clonal", "uniform"),
+        default=argparse.SUPPRESS,
+        help="pin init_mode instead of searching it (default: swept)",
+    )
+    sweep.add_argument(
+        "--sensor-frame",
+        choices=("polarity", "cartesian"),
+        default=argparse.SUPPRESS,
+        help="pin sensor_frame instead of searching it (default: swept)",
+    )
+    sweep.add_argument(
+        "--set",
+        dest="sim_overrides",
+        action="append",
+        default=argparse.SUPPRESS,
+        metavar="KEY=VALUE",
+        help="override any SimConfig field (repeatable, e.g. --set num_oases=4)",
+    )
     sweep.add_argument("--archive-dir", type=Path, default=_REPO / "archive")
     sweep.add_argument("--checkpoints-dir", type=Path, default=_REPO / "checkpoints")
     sweep.add_argument("--work-dir", type=Path, default=Path("/dev/shm/flutterfly_work"))
@@ -135,6 +214,59 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_search_space(args: argparse.Namespace) -> SearchSpace:
+    overrides: dict[str, object] = {}
+    for item in getattr(args, "sim_overrides", ()):
+        key, value = parse_override(item)
+        overrides[key] = value
+
+    def take_structural(field_name: str, cli_value, flag: str):
+        if field_name in overrides:
+            if cli_value is not None:
+                raise ValueError(f"cannot specify both {flag} and --set {field_name}=...")
+            return overrides.pop(field_name)
+        return cli_value
+
+    grid_size = take_structural("grid_size", getattr(args, "grid_size", None), "--grid-size")
+    max_cells = take_structural("max_cells", getattr(args, "max_cells", None), "--max-cells")
+    initial_pop = take_structural(
+        "initial_pop", getattr(args, "initial_pop", None), "--initial-pop"
+    )
+    target_pop = take_structural("target_pop", getattr(args, "target_pop", None), "--target-pop")
+    min_arg = getattr(args, "min_target_pop", None)
+    max_arg = getattr(args, "max_target_pop", None)
+
+    if target_pop is not None:
+        if min_arg is not None or max_arg is not None:
+            raise ValueError(
+                "cannot combine --target-pop with --min-target-pop or --max-target-pop"
+            )
+        min_pop = max_pop = int(target_pop)
+    else:
+        min_pop = MIN_TARGET_POP if min_arg is None else min_arg
+        max_pop = MAX_TARGET_POP if max_arg is None else max_arg
+
+    for key, cli_value, flag in (
+        ("cell_diameter_texels", getattr(args, "cell_diameter", None), "--cell-diameter"),
+        ("init_mode", getattr(args, "init_mode", None), "--init-mode"),
+        ("sensor_frame", getattr(args, "sensor_frame", None), "--sensor-frame"),
+    ):
+        if cli_value is not None:
+            if key in overrides:
+                raise ValueError(f"cannot specify both {flag} and --set {key}=...")
+            overrides[key] = cli_value
+
+    return SearchSpace(
+        grid_size=GRID_SIZE if grid_size is None else int(grid_size),
+        min_target_pop=min_pop,
+        max_target_pop=max_pop,
+        max_cells=None if max_cells is None else int(max_cells),
+        initial_pop=None if initial_pop is None else int(initial_pop),
+        clonal_founders=args.clonal_founders,
+        overrides=overrides,
+    )
+
+
 def _sweep(args: argparse.Namespace) -> int:
     from .embedder import create_embedder
     from .roi import RoiConfig
@@ -142,6 +274,7 @@ def _sweep(args: argparse.Namespace) -> int:
 
     if args.ticks < 3 * args.eval_interval:
         raise SystemExit("error: --ticks must cover at least three --eval-interval snapshots")
+    search_space = _build_search_space(args)
     roi = replace(
         RoiConfig(),
         min_persistence=args.min_persistence,
@@ -157,6 +290,7 @@ def _sweep(args: argparse.Namespace) -> int:
         checkpoints_dir=args.checkpoints_dir,
         work_dir=args.work_dir,
         gpus=args.gpus,
+        workers_per_gpu=args.workers_per_gpu,
         trials=args.trials,
         ticks=args.ticks,
         eval_interval=args.eval_interval,
@@ -166,6 +300,7 @@ def _sweep(args: argparse.Namespace) -> int:
         max_checkpoints=args.max_checkpoints,
         novelty_threshold=args.novelty_threshold,
         roi=roi,
+        search_space=search_space,
     )
     # A plain `kill` should also stop the simulations and clean the work directory.
     signal.signal(signal.SIGTERM, signal.default_int_handler)

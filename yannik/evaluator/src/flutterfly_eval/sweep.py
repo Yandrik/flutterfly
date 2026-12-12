@@ -29,7 +29,7 @@ from .embedder import Embedder, TargetBank, build_butterfly_target_bank, compute
 from .flm import Tier0Verdict, check_tier0, load_flm, load_flm_sequence
 from .roi import RoiConfig, track_rois
 from .scoring import ScoredROI, score_rois
-from .search_space import Proposal, propose_config
+from .search_space import Proposal, SearchSpace, propose_config
 from .sim import SimError, SimServer, read_container_meta
 
 log = logging.getLogger(__name__)
@@ -44,6 +44,7 @@ class SweepConfig:
     checkpoints_dir: Path
     work_dir: Path
     gpus: Sequence[int] = (0,)
+    workers_per_gpu: int = 1
     trials: int = 100
     ticks: int = 4000
     eval_interval: int = 200
@@ -57,6 +58,13 @@ class SweepConfig:
     track_window: int = 8
     max_rois: int = 4
     roi: RoiConfig = field(default_factory=RoiConfig)
+    search_space: SearchSpace = field(default_factory=SearchSpace)
+
+    def __post_init__(self) -> None:
+        if not self.gpus:
+            raise ValueError("gpus must not be empty")
+        if self.workers_per_gpu < 1:
+            raise ValueError(f"workers_per_gpu must be >= 1, got {self.workers_per_gpu}")
 
 
 class OnlineGate:
@@ -110,8 +118,22 @@ class Sweep:
             self.bank = build_butterfly_target_bank(targets, self.embedder)
             self.archive.save()
             start = time.monotonic()
-            with ThreadPoolExecutor(len(cfg.gpus), thread_name_prefix="gpu") as pool:
-                workers = [pool.submit(self._worker, gpu) for gpu in cfg.gpus]
+            slots = [gpu for _ in range(cfg.workers_per_gpu) for gpu in cfg.gpus]
+            log.info(
+                "Starting sweep: %d trials across %d worker(s) on GPU(s) %s "
+                "(grid=%d, target_pop=%s)",
+                cfg.trials,
+                len(slots),
+                ",".join(map(str, cfg.gpus)),
+                cfg.search_space.grid_size,
+                (
+                    f"{cfg.search_space.min_target_pop}"
+                    if cfg.search_space.min_target_pop == cfg.search_space.max_target_pop
+                    else f"{cfg.search_space.min_target_pop}..{cfg.search_space.max_target_pop}"
+                ),
+            )
+            with ThreadPoolExecutor(len(slots), thread_name_prefix="gpu") as pool:
+                workers = [pool.submit(self._worker, gpu) for gpu in slots]
                 # Futures rather than `Thread.join`: on Python 3.12 an interrupted join marks the
                 # running thread as finished, and its simulation would outlive this process.
                 try:
@@ -145,6 +167,7 @@ class Sweep:
                 self.archive.active(),
                 base_seed=self.config.base_seed,
                 explore_trials=self.config.explore_trials,
+                space=self.config.search_space,
             )
 
     def _worker(self, gpu: int) -> None:

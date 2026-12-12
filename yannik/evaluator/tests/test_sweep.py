@@ -1,5 +1,6 @@
 """Search space, and a whole two-GPU sweep against a fake simulator."""
 
+from collections import Counter
 import json
 import random
 import signal
@@ -13,6 +14,7 @@ import numpy as np
 import pytest
 from conftest import blob, draw_butterfly, world
 
+from flutterfly_eval import cli
 from flutterfly_eval import search_space as P
 from flutterfly_eval.archive import ArchiveEntry
 from flutterfly_eval.embedder import MockEmbedder
@@ -74,11 +76,14 @@ def test_later_generations_descend_from_active_entries():
 class FakeSim:
     """Writes the files of a `sim-server run` with one drifting organism, or a frozen world."""
 
-    def __init__(self):
-        self.running = set()
+    def __init__(self, max_per_gpu: int = 1):
+        self.max_per_gpu = max_per_gpu
+        self.running: Counter[int] = Counter()
         self.max_parallel = 0
+        self.max_parallel_per_gpu: Counter[int] = Counter()
         self.lock = threading.Lock()
         self.banks = []
+        self.configs = []
 
     def render_synthetic(self, out_dir, gpu=0, count=16):
         (out_dir / "butterflies").mkdir(parents=True, exist_ok=True)
@@ -93,16 +98,18 @@ class FakeSim:
                   genome_bank, export_genome_bank, should_stop):  # fmt: skip
         config = json.loads(config_path.read_text())
         with self.lock:
-            assert gpu not in self.running
-            self.running.add(gpu)
-            self.max_parallel = max(self.max_parallel, len(self.running))
+            self.running[gpu] += 1
+            assert self.running[gpu] <= self.max_per_gpu
+            self.max_parallel_per_gpu[gpu] = max(self.max_parallel_per_gpu[gpu], self.running[gpu])
+            self.max_parallel = max(self.max_parallel, sum(self.running.values()))
             self.banks.append(genome_bank)
+            self.configs.append(config)
         time.sleep(0.05)
         rng = np.random.default_rng(config["seed"])
         frozen = rng.random() < 0.2
         for i, tick in enumerate(range(eval_interval, ticks + 1, eval_interval)):
             x = 100 if frozen else 100 + 20 * i
-            em = world(blob(x, 200), tick)
+            em = world(blob(x, 200), tick, grid=config["grid_size"])
             (out_dir / f"eval_t{tick:06}.flm").write_bytes(em.to_bytes())
             meta = json.dumps({"adapter_name": "Fake", "compute_shader_hash": "abc"}).encode()
             (out_dir / f"ckpt_t{tick:06}.flf").write_bytes(
@@ -112,7 +119,7 @@ class FakeSim:
             draw_butterfly(hue=color).save(out_dir / f"macro_t{tick:06}.png")
         export_genome_bank.write_bytes(b"bank")
         with self.lock:
-            self.running.discard(gpu)
+            self.running[gpu] -= 1
         return True
 
 
@@ -255,3 +262,193 @@ def test_sim_errors_carry_the_log(tmp_path):
     (tmp_path / "x.flf").write_bytes(b"NOPE\0\0\0\0")
     with pytest.raises(ValueError):
         read_container_meta(tmp_path / "x.flf")
+
+
+def test_search_space_sizing_and_overrides():
+    space = P.SearchSpace(
+        grid_size=1024,
+        min_target_pop=1_000_000,
+        max_target_pop=1_000_000,
+        clonal_founders=48_000,
+        overrides={
+            "init_mode": "clonal",
+            "sensor_frame": "polarity",
+            "cell_diameter_texels": 0.72,
+            "num_oases": 8,
+            "crowd_max": 3.5,
+        },
+    )
+    configs = [P.propose_config(i, [], space=space).config for i in range(1, 25)]
+    for c in configs:
+        assert c["grid_size"] == 1024
+        assert c["target_pop"] == 1_000_000
+        assert c["max_cells"] == 1_280_000
+        assert c["initial_pop"] == 48_000
+        assert c["init_mode"] == "clonal"
+        assert c["sensor_frame"] == "polarity"
+        assert c["cell_diameter_texels"] == 0.72
+        assert c["num_oases"] == 8
+        assert c["crowd_max"] == 3.5
+
+    # Mutations must preserve pinned values and still move 2..5 free levers.
+    rng = random.Random(7)
+    parent = P.propose_config(1, []).config  # old 512^2 / <=250k parent
+    for _ in range(30):
+        child = P.mutate(parent, rng, space=space)
+        assert child["target_pop"] == 1_000_000
+        assert child["init_mode"] == "clonal"
+        assert child["sensor_frame"] == "polarity"
+        assert child["num_oases"] == 8
+        assert child["crowd_max"] == 3.5
+        free = [
+            p.name for p in P.PARAMS if p.name not in space.overrides and p.name != "target_pop"
+        ]
+        assert 1 <= sum(child[k] != parent[k] for k in free) <= 5
+
+
+def test_search_space_custom_range_and_explicit_caps():
+    ranged = P.SearchSpace(
+        grid_size=1024,
+        min_target_pop=400_000,
+        max_target_pop=900_000,
+        max_cells=1_200_000,
+        initial_pop=300_000,
+    )
+    configs = [P.propose_config(i, [], space=ranged).config for i in range(1, 40)]
+    pops = [c["target_pop"] for c in configs]
+    assert min(pops) >= 400_000 and max(pops) <= 900_000 and len(set(pops)) > 5
+    assert all(c["max_cells"] == 1_200_000 and c["initial_pop"] == 300_000 for c in configs)
+
+    # Small target_pop clamps default clonal founders cleanly below max_cells.
+    tiny = P.SearchSpace(grid_size=128, min_target_pop=4_000, max_target_pop=4_000)
+    c_tiny = P.propose_config(1, [], space=tiny).config
+    assert c_tiny["max_cells"] == 5_120 and c_tiny["initial_pop"] <= c_tiny["target_pop"]
+
+    # Explicit ambient_energy override is respected even when num_oases == 0.
+    zero_oasis = P.SearchSpace(overrides={"num_oases": 0, "ambient_energy": 0.004})
+    assert P.propose_config(1, [], space=zero_oasis).config["ambient_energy"] == 0.004
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"grid_size": 500}, "multiple of 8"),
+        ({"grid_size": 32}, "grid_size"),
+        ({"min_target_pop": 300_000, "max_target_pop": 200_000}, "must not exceed"),
+        ({"max_target_pop": 500_000, "max_cells": 400_000}, "max_cells"),
+        ({"max_cells": 5_000_000}, "max_cells"),
+        ({"max_cells": 300_000, "initial_pop": 350_000}, "initial_pop"),
+        ({"overrides": {"grid_size": 1024}}, "directly on SearchSpace"),
+        ({"overrides": {"unknown_knob": 1}}, "unknown SimConfig field"),
+        ({"overrides": {"seed": 123}}, "cannot be overridden"),
+        ({"overrides": {"num_oases": 9}}, "num_oases"),
+        ({"overrides": {"cell_diameter_texels": 0.0}}, "positive"),
+        ({"overrides": {"init_mode": "chaos"}}, "init_mode"),
+        ({"overrides": {"decay_morphogens": [0.1, 0.2]}}, "list of 8"),
+    ],
+)
+def test_search_space_validation(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        P.SearchSpace(**kwargs)
+
+
+def test_parse_override():
+    assert P.parse_override("num_oases=4") == ("num_oases", 4)
+    assert P.parse_override("cell_diameter_texels=0.72") == ("cell_diameter_texels", 0.72)
+    assert P.parse_override("init_mode=clonal") == ("init_mode", "clonal")
+    assert P.parse_override("decay_morphogens=[0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1]") == (
+        "decay_morphogens",
+        [0.1] * 8,
+    )
+    with pytest.raises(ValueError, match="KEY=VALUE"):
+        P.parse_override("bad")
+    with pytest.raises(ValueError, match="integer"):
+        P.parse_override("num_oases=true")
+
+
+def test_workers_per_gpu_runs_parallel_on_one_gpu(tmp_path):
+    space = P.SearchSpace(
+        grid_size=1024,
+        min_target_pop=500_000,
+        max_target_pop=500_000,
+        overrides={"cell_diameter_texels": 0.8},
+    )
+    config = sweep_config(
+        tmp_path,
+        gpus=(0,),
+        workers_per_gpu=3,
+        trials=12,
+        search_space=space,
+    )
+    sim = FakeSim(max_per_gpu=3)
+    assert Sweep(config, sim, MockEmbedder()).run() is True
+    data = check_files(config)
+    assert data["total_evaluated"] == 12
+    assert sim.max_parallel == 3
+    assert sim.max_parallel_per_gpu[0] == 3
+    assert len(sim.configs) == 12
+    assert all(c["grid_size"] == 1024 and c["target_pop"] == 500_000 for c in sim.configs)
+    assert all(c["max_cells"] == 640_000 and c["cell_diameter_texels"] == 0.8 for c in sim.configs)
+    assert all(e["grid_size"] == 1024 for e in data["entries"])
+
+
+def test_cli_sweep_workers_and_overrides(tmp_path, monkeypatch, capsys):
+    captured = []
+
+    class FakeSweep:
+        def __init__(self, config, sim, embedder):
+            captured.append(config)
+
+        def run(self):
+            return True
+
+    monkeypatch.setattr("flutterfly_eval.sweep.Sweep", FakeSweep)
+    monkeypatch.setattr("flutterfly_eval.embedder.create_embedder", lambda *a: MockEmbedder())
+    monkeypatch.setattr(cli, "SimServer", lambda path: FakeSim())
+
+    rc = cli.main(
+        [
+            "sweep",
+            "--gpus", "0",
+            "--workers-per-gpu", "4",
+            "--grid-size", "1024",
+            "--target-pop", "1000000",
+            "--clonal-founders", "48000",
+            "--cell-diameter", "0.72",
+            "--init-mode", "clonal",
+            "--sensor-frame", "polarity",
+            "--set", "num_oases=8",
+            "--set", "crowd_max=3.2",
+            "--archive-dir", str(tmp_path / "a"),
+            "--checkpoints-dir", str(tmp_path / "c"),
+            "--work-dir", str(tmp_path / "w"),
+        ]
+    )
+    assert rc == 0
+    cfg = captured.pop()
+    assert cfg.gpus == [0] and cfg.workers_per_gpu == 4
+    assert cfg.search_space == P.SearchSpace(
+        grid_size=1024,
+        min_target_pop=1_000_000,
+        max_target_pop=1_000_000,
+        clonal_founders=48_000,
+        overrides={
+            "cell_diameter_texels": 0.72,
+            "init_mode": "clonal",
+            "sensor_frame": "polarity",
+            "num_oases": 8,
+            "crowd_max": 3.2,
+        },
+    )
+
+    # Structural fields also work through `--set` when their dedicated flag is omitted.
+    rc = cli.main(["sweep", "--set", "grid_size=768", "--set", "target_pop=400000"])
+    assert rc == 0
+    cfg = captured.pop()
+    assert cfg.search_space.grid_size == 768 and cfg.search_space.min_target_pop == 400_000
+
+    # Conflicting flags exit cleanly with an error message.
+    assert cli.main(["sweep", "--target-pop", "500000", "--min-target-pop", "200000"]) == 1
+    assert "cannot combine" in capsys.readouterr().err
+    assert cli.main(["sweep", "--grid-size", "1024", "--set", "grid_size=512"]) == 1
+    assert "cannot specify both" in capsys.readouterr().err

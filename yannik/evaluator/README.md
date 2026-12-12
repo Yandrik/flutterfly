@@ -7,6 +7,8 @@ uv sync
 uv run pytest                                   # no GPU, simulator or network needed
 uv run flutterfly-eval verify-synthetic --out-dir /tmp/syn_check     # Milestone 3 gate
 uv run flutterfly-eval sweep --gpus 0,1,2 --trials 1000
+uv run flutterfly-eval sweep --gpus 0 --workers-per-gpu 4 --trials 300
+uv run flutterfly-eval sweep --gpus 0 --workers-per-gpu 2 --grid-size 1024 --target-pop 1000000 --clonal-founders 48000 --trials 100
 OPENAI_API_KEY=... uv run flutterfly-eval vlm-judge --model <vision model> --top 30
 uv run flutterfly-eval breed-hero --out-dir ../archive/hero          # Milestone 4 reel
 uv run flutterfly-eval report --output ../archive/report.html

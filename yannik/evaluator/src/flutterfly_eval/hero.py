@@ -139,7 +139,11 @@ def genome_bank_candidates(archive_dir: Path, entry: dict) -> list[Path | None]:
     config = entry["config"]
     if config["init_mode"] == "clonal":
         return [bank, None]
-    return [bank] if config["initial_pop"] == CLONAL_FOUNDERS else [None]
+    if config["initial_pop"] == CLONAL_FOUNDERS:
+        return [bank]
+    if config["initial_pop"] == round(0.72 * config["target_pop"]):
+        return [None]
+    return [bank, None]
 
 
 def _regenerate_checkpoint(
