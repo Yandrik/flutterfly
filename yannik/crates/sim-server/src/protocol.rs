@@ -292,6 +292,7 @@ pub enum ClientMessage {
         preset: Option<String>,
         seed: Option<u64>,
         checkpoint_id: Option<String>,
+        config: Option<SimConfig>,
     },
     SaveCheckpoint {
         name: Option<String>,

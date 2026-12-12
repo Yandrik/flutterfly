@@ -10,6 +10,11 @@
 *.jpeg
 /runs
 /checkpoints
+/archive
+/evaluator/.venv
+/evaluator/.pytest_cache
+**/__pycache__
+**/*.pyc
 /dashboard/node_modules
 /dashboard/dist
 .DS_Store

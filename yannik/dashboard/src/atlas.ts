@@ -1,0 +1,374 @@
+import { fetchArchive } from "./api";
+import { AtlasPanel, fmtTime, picture, statusTag, type PanelActions } from "./atlas-panel";
+import type { LinkState } from "./connection";
+import { Segmented, Toggle } from "./controls";
+import { ColorScale, METRICS, isActive, type MetricKey } from "./metrics";
+import type { ArchiveEntry, ArchiveResponse, CheckpointInfo, GpuInfo } from "./protocol";
+import { Scatter } from "./scatter";
+import { clamp, fmtCompact, fmtFixed, fmtInt, fmtSigned, h, loadPref, savePref, setText } from "./util";
+
+/** While the atlas is hidden only its badge needs the archive, so it polls less often. */
+const POLL_VISIBLE_MS = 5000;
+const POLL_HIDDEN_MS = 30_000;
+const PANEL_WIDTH = 400;
+/** Matches the stylesheet: below this width the panel becomes a bottom sheet. */
+const SHEET_BREAKPOINT = 860;
+const SHEET_HEIGHT = 0.46;
+const EDGE = 12;
+
+export interface AtlasActions extends Omit<PanelActions, "select" | "highlight"> {
+  /** New archive contents arrived. */
+  onArchive(activeCount: number): void;
+  onError(message: string): void;
+}
+
+/** The Discovery Atlas view: scatter plot, its controls, hover card and side panel. */
+export class Atlas {
+  private readonly scatter: Scatter;
+  private readonly panel: AtlasPanel;
+  private readonly toolbar: HTMLElement;
+  private readonly tooltip = h("div", { class: "atlas-tip", role: "tooltip", hidden: true });
+  private readonly empty = h("div", { class: "atlas-empty", hidden: true });
+  private readonly sweepCommand = h("code");
+  private readonly legend = { title: h("strong"), bar: h("span"), lo: h("span"), hi: h("span") };
+  private readonly status = h("p", { class: "atlas-status", role: "status" });
+  private readonly search = h("input", {
+    type: "text",
+    placeholder: "Filter by ID or preset",
+    autocomplete: "off",
+    spellcheck: false,
+    "aria-label": "Filter by experiment ID or preset",
+  });
+  private readonly refreshButton = h("button", { type: "button" }, "Refresh");
+  private readonly colorBy: Segmented<MetricKey>;
+  private readonly retired: Toggle;
+  private readonly auto: Toggle;
+
+  private archive: ArchiveResponse | null = null;
+  private archiveKey = "";
+  private failed = false;
+  private scale = new ColorScale(METRICS.butterfly_score, []);
+  private selected: string | null = null;
+  private tipFor: ArchiveEntry | null = null;
+  private visible = false;
+  private loading = false;
+  private timer: number | undefined;
+
+  constructor(
+    private readonly root: HTMLElement,
+    private readonly actions: AtlasActions,
+  ) {
+    const canvas = h("canvas", {
+      "aria-label":
+        "Scatter plot of archived worlds by visual similarity. The leaderboard lists the same entries.",
+      role: "img",
+    });
+    this.scatter = new Scatter(canvas, {
+      onHover: (entry, x, y) => this.hover(entry, x, y),
+      onSelect: (entry) => this.select(entry?.exp_id ?? null),
+    });
+
+    const savedColor = loadPref<MetricKey>("atlas.color", "butterfly_score");
+    this.colorBy = new Segmented<MetricKey>(
+      "Color by",
+      [
+        ["butterfly_score", "Butterfly"],
+        ["oe_score", "OE"],
+        ["symmetry_score", "Symmetry"],
+        ["generation", "Generation"],
+      ],
+      savedColor in METRICS ? savedColor : "butterfly_score",
+      (key) => {
+        savePref("atlas.color", key);
+        this.repaint();
+      },
+    );
+    this.retired = new Toggle("Show retired", loadPref("atlas.retired", true), (on) => {
+      savePref("atlas.retired", on);
+      this.scatter.setRetired(on);
+      this.paintList();
+    });
+    const lineage = new Toggle("Lineage", loadPref("atlas.lineage", true), (on) => {
+      savePref("atlas.lineage", on);
+      this.scatter.setLineage(on);
+    });
+    this.auto = new Toggle("Auto-refresh", loadPref("atlas.auto", true), (on) => {
+      savePref("atlas.auto", on);
+      if (on) void this.poll();
+      else window.clearTimeout(this.timer);
+    });
+    this.scatter.setRetired(this.retired.current);
+    this.scatter.setLineage(lineage.current);
+
+    this.search.addEventListener("input", () => {
+      this.hover(null, 0, 0);
+      this.paintList();
+    });
+    this.refreshButton.addEventListener("click", () => void this.refresh());
+
+    this.toolbar = h(
+      "div",
+      { class: "atlas-tools" },
+      this.search,
+      this.colorBy.el,
+      this.retired.el,
+      lineage.el,
+    );
+    const button = (label: string, title: string, run: () => void) => {
+      const el = h("button", { type: "button", title }, label);
+      el.addEventListener("click", run);
+      return el;
+    };
+    const zoomOut = button("−", "Zoom out", () => this.scatter.zoomBy(1 / 1.6));
+    const zoomIn = button("+", "Zoom in", () => this.scatter.zoomBy(1.6));
+    zoomOut.setAttribute("aria-label", "Zoom out");
+    zoomIn.setAttribute("aria-label", "Zoom in");
+    const dock = h(
+      "div",
+      { class: "atlas-dock" },
+      h(
+        "div",
+        { class: "atlas-legend" },
+        this.legend.title,
+        this.legend.lo,
+        this.legend.bar,
+        this.legend.hi,
+        h("p", {}, "Larger: more organisms, better Butterfly score. Glow: best Butterfly scores."),
+      ),
+      h("div", { class: "atlas-zoom" }, zoomOut, zoomIn, button("Fit All", "Fit all (F)", () => this.fit())),
+    );
+    const side = h(
+      "aside",
+      { class: "atlas-panel", "aria-label": "Leaderboard and inspector" },
+      this.status,
+      h("div", { class: "atlas-sync" }, this.auto.el, this.refreshButton),
+    );
+    this.panel = new AtlasPanel(side, {
+      ...actions,
+      select: (id) => this.select(id),
+      highlight: (id) => this.scatter.setHovered(id),
+    });
+    this.empty.append(
+      h("h2", {}, "No discoveries yet"),
+      h("p", {}, "Start a sweep on the GPU host, from the evaluator folder. Worlds appear here as the archive admits them."),
+      this.sweepCommand,
+    );
+    this.setGpu([], null, "idle");
+    root.append(canvas, this.empty, this.toolbar, dock, side, this.tooltip);
+
+    window.addEventListener("resize", () => this.layout());
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && this.auto.current) void this.poll();
+    });
+    this.repaint();
+    void this.poll();
+  }
+
+  // --- State in ---------------------------------------------------------------------------------
+
+  setVisible(visible: boolean): void {
+    if (visible === this.visible) return;
+    this.visible = visible;
+    this.root.hidden = !visible;
+    this.hover(null, 0, 0);
+    this.layout();
+    this.scatter.setActive(visible);
+    if (visible && this.auto.current) void this.poll();
+  }
+
+  setGpu(gpus: readonly GpuInfo[], gpu: number | null, link: LinkState): void {
+    this.panel.setGpu(gpus, gpu, link);
+    const ids = gpus.map((g) => g.gpu_id).join() || "0";
+    setText(this.sweepCommand, `uv run flutterfly-eval sweep --gpus ${ids} --trials 300`);
+  }
+
+  setCheckpoints(list: readonly CheckpointInfo[]): void {
+    this.panel.setCheckpoints(list);
+  }
+
+  fit(): void {
+    this.scatter.fit();
+  }
+
+  clearSelection(): void {
+    this.select(null);
+  }
+
+  // --- Loading ----------------------------------------------------------------------------------
+
+  private async poll(): Promise<void> {
+    window.clearTimeout(this.timer);
+    if (!document.hidden) await this.load();
+    if (!this.auto.current) return;
+    window.clearTimeout(this.timer);
+    this.timer = window.setTimeout(
+      () => void this.poll(),
+      this.visible ? POLL_VISIBLE_MS : POLL_HIDDEN_MS,
+    );
+  }
+
+  private async refresh(): Promise<void> {
+    this.refreshButton.disabled = true;
+    await this.load();
+    this.refreshButton.disabled = false;
+    if (this.failed) this.actions.onError("Could not load the archive.");
+  }
+
+  private async load(): Promise<void> {
+    if (this.loading) return;
+    this.loading = true;
+    try {
+      const archive = await fetchArchive();
+      this.failed = false;
+      const key = `${archive.updated_unix_ms}/${archive.total_evaluated}/${archive.entries.length}`;
+      // An archive without a timestamp cannot be compared, so always take it.
+      if (key !== this.archiveKey || archive.updated_unix_ms === 0) {
+        this.archiveKey = key;
+        this.archive = archive;
+        this.panel.prune(new Set(archive.entries.map((e) => e.exp_id)));
+        this.repaint();
+        this.actions.onArchive(archive.entries.filter(isActive).length);
+      }
+    } catch (err) {
+      console.warn("Archive refresh failed", err);
+      this.failed = true;
+    } finally {
+      this.loading = false;
+    }
+    this.paintStatus();
+  }
+
+  // --- Selection and hover ----------------------------------------------------------------------
+
+  private entry(id: string | null): ArchiveEntry | null {
+    return (id !== null && this.archive?.entries.find((e) => e.exp_id === id)) || null;
+  }
+
+  private select(id: string | null): void {
+    const entry = this.entry(id);
+    if (id !== null && !entry) {
+      this.actions.onError(`${id} is no longer in the archive.`);
+      return;
+    }
+    if (entry && !isActive(entry) && !this.retired.current) this.retired.commit(true);
+    this.selected = id;
+    this.scatter.setSelected(id);
+    this.panel.setSelected(entry);
+    this.panel.show(entry ? "inspector" : "leaderboard");
+  }
+
+  private hover(entry: ArchiveEntry | null, x: number, y: number): void {
+    const tip = this.tooltip;
+    tip.hidden = entry === null;
+    if (!entry) return;
+    if (entry !== this.tipFor) {
+      this.tipFor = entry;
+      tip.replaceChildren(...tipContent(entry));
+    }
+    // Beside the cursor, flipped at the right edge and clamped to the window.
+    const { offsetWidth: w, offsetHeight: hgt } = tip;
+    const left = x + 18 + w + EDGE > window.innerWidth ? x - 18 - w : x + 18;
+    tip.style.left = `${clamp(left, EDGE, Math.max(EDGE, window.innerWidth - w - EDGE))}px`;
+    tip.style.top = `${clamp(y - 30, EDGE, Math.max(EDGE, window.innerHeight - hgt - EDGE))}px`;
+  }
+
+  // --- Painting ---------------------------------------------------------------------------------
+
+  private layout(): void {
+    if (!this.visible) return;
+    const { innerWidth: w, innerHeight: hgt } = window;
+    const sheet = w < SHEET_BREAKPOINT;
+    const right = sheet ? 0 : PANEL_WIDTH;
+    const bottom = sheet ? Math.round(hgt * SHEET_HEIGHT) : 0;
+    this.scatter.layout(w, hgt, {
+      top: this.toolbar.getBoundingClientRect().bottom,
+      right,
+      bottom,
+      left: 0,
+    });
+  }
+
+  /** Everything that depends on the archive or the colour metric. */
+  private repaint(): void {
+    const entries = this.archive?.entries ?? [];
+    this.scale = new ColorScale(METRICS[this.colorBy.current], entries);
+    const { metric, empty, lo, hi, gradient } = this.scale;
+    setText(this.legend.title, metric.label);
+    this.legend.bar.style.background = gradient;
+    setText(this.legend.lo, empty ? "–" : metric.format(lo));
+    setText(this.legend.hi, empty ? "–" : metric.format(hi));
+
+    this.tipFor = null;
+    this.scatter.setData(entries, this.scale);
+    this.paintList();
+    const selected = this.entry(this.selected);
+    if (this.selected !== null && !selected) this.select(null);
+    else this.panel.setSelected(selected);
+    this.paintStatus();
+  }
+
+  private paintList(): void {
+    const all = this.archive?.entries ?? [];
+    const query = this.search.value.trim().toLowerCase();
+    const matches = (e: ArchiveEntry) =>
+      e.exp_id.toLowerCase().includes(query) || (e.preset_name ?? "").toLowerCase().includes(query);
+    this.scatter.setFilter(matches);
+    const shown = all.filter((e) => matches(e) && (this.retired.current || isActive(e)));
+    const note = shown.length || !all.length ? "" : query ? `Nothing matches “${this.search.value.trim()}”.` : "Every entry is retired.";
+    this.panel.setEntries(shown, this.scale, note);
+  }
+
+  private paintStatus(): void {
+    const { archive, failed } = this;
+    const entries = archive?.entries ?? [];
+    const parts: string[] = [];
+    if (archive) {
+      const active = entries.filter(isActive).length;
+      parts.push(
+        `${fmtInt(archive.total_evaluated)} worlds evaluated`,
+        `${fmtInt(active)} active`,
+        `${fmtInt(entries.length - active)} retired`,
+      );
+      if (archive.total_early_stopped) parts.push(`${fmtInt(archive.total_early_stopped)} stopped early`);
+      if (archive.updated_unix_ms > 0) parts.push(`updated ${fmtTime(archive.updated_unix_ms)}`);
+    } else if (!failed) parts.push("Loading the archive…");
+    if (failed) parts.push("The archive is not loading right now.");
+    setText(this.status, parts.join(" · "));
+    this.status.classList.toggle("is-failed", failed);
+
+    this.empty.hidden = !archive || entries.length > 0;
+  }
+}
+
+function tipContent(e: ArchiveEntry): HTMLElement[] {
+  const row = (label: string, value: string, note = "") => [
+    h("dt", {}, label),
+    h("dd", {}, value, note && h("span", {}, note)),
+  ];
+  return [
+    h("header", {}, h("strong", {}, e.exp_id), statusTag(e), h("span", {}, `gen ${e.generation}`)),
+    h(
+      "div",
+      { class: "shots" },
+      picture(e.thumb_url, "", "", "No world image"),
+      ...(e.best_crop_url ? [picture(e.best_crop_url, "", "", "")] : []),
+    ),
+    h(
+      "dl",
+      {},
+      ...row(
+        "Butterfly",
+        fmtSigned(e.butterfly_score, 2),
+        `z ${fmtSigned(e.target_z, 2)} · S ${fmtFixed(e.symmetry_score, 2)}`,
+      ),
+      ...row(
+        "OE",
+        fmtFixed(e.oe_score, 2),
+        `trend ${fmtSigned(e.oe_trend, 2)} · lag ${fmtFixed(e.oe_lag, 2)} · pop ${fmtFixed(e.oe_pop, 2)}`,
+      ),
+      ...row("Population", fmtCompact(e.live_count)),
+      ...row("Field Gini", fmtFixed(e.field_gini, 2)),
+      ...row("ROIs", fmtInt(e.roi_count)),
+    ),
+  ];
+}

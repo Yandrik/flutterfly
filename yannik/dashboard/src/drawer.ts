@@ -4,6 +4,7 @@ import type {
   CheckpointInfo,
   ClientMessage,
   GpuInfo,
+  LoadJob,
   Physics,
   PresetInfo,
   RenderMode,
@@ -19,7 +20,7 @@ export const MAX_STEPS = 512;
 export interface DrawerActions {
   send(msg: ClientMessage): void;
   selectGpu(id: number): void;
-  loadJob(job: { preset?: string; seed?: number; checkpoint_id?: string }): void;
+  loadJob(job: LoadJob): void;
   saveCheckpoint(name: string | undefined): void;
   refreshCheckpoints(): void;
 }
@@ -494,6 +495,7 @@ function shortcuts(): HTMLElement {
     [["[", "]"], "Halve or double steps/s"],
     [["M"], "Next render mode"],
     [["C"], "Toggle contours"],
+    [["A"], "Discovery Atlas or Live Microscope"],
     [["Tab"], "Toggle this drawer"],
     [["H"], "Toggle telemetry"],
   ];

@@ -596,6 +596,7 @@ fn handle_client_command(
             preset,
             seed,
             checkpoint_id,
+            config: inline_cfg,
         } => {
             if let Some(ckpt_id) = checkpoint_id.filter(|s| !s.is_empty()) {
                 // Sanitize filename to prevent path traversal
@@ -626,6 +627,31 @@ fn handle_client_command(
                             message: format!("Checkpoint load failed: {e}"),
                         })
                     }
+                }
+            } else if let Some(mut cfg) = inline_cfg {
+                if let Some(s) = seed {
+                    cfg.seed = s;
+                }
+                match cfg
+                    .validate()
+                    .and_then(|_| engine.reset(cfg.clone()).map(|_| cfg))
+                {
+                    Ok(cfg) => {
+                        *config = cfg;
+                        *camera = CameraState::centered(config.grid_size);
+                        *force_render = true;
+                        Some(ServerMessage::Status {
+                            ok: true,
+                            message: format!(
+                                "Launched '{}' (seed {}, G={})",
+                                config.preset_name, config.seed, config.grid_size
+                            ),
+                        })
+                    }
+                    Err(e) => Some(ServerMessage::Status {
+                        ok: false,
+                        message: format!("Inline config launch failed: {e}"),
+                    }),
                 }
             } else {
                 let preset_name = preset.unwrap_or_else(|| "search".to_string());

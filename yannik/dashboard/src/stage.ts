@@ -29,6 +29,7 @@ export class Stage {
   private frameCam: Camera | null = null;
   private insetRight = 0;
   private dirty = false;
+  private active = true;
   private drag: { id: number; x: number; y: number } | null = null;
   private zoomAnim: { target: number; x: number; y: number; last: number } | null = null;
   private reticle: { x: number; y: number; at: number } | null = null;
@@ -48,6 +49,13 @@ export class Stage {
 
   get hasFrame(): boolean {
     return this.frameCam !== null;
+  }
+
+  /** While inactive nothing is drawn; activating repaints the latest state. */
+  setActive(active: boolean): void {
+    this.active = active;
+    this.zoomAnim = null;
+    if (active) this.invalidate();
   }
 
   /** Space on the right covered by the drawer; the frame moves out from under it. */
@@ -96,7 +104,7 @@ export class Stage {
   }
 
   invalidate(): void {
-    if (this.dirty) return;
+    if (this.dirty || !this.active) return;
     this.dirty = true;
     requestAnimationFrame((now) => {
       this.dirty = false;

@@ -39,6 +39,9 @@ export class Connection {
   private lastDrawnSeq = -1;
   private lastSeq: number | null = null;
   private arrivals: { t: number; bytes: number }[] = [];
+  private paused = false;
+  /** Newest frame received but not ACKed while paused. */
+  private heldSeq: number | null = null;
 
   constructor(private readonly handlers: ConnectionHandlers) {
     window.setInterval(() => {
@@ -63,6 +66,21 @@ export class Connection {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
     this.ws.send(JSON.stringify(msg));
     return true;
+  }
+
+  /**
+   * Pauses frames without giving up the socket: telemetry and commands keep flowing. Frames are
+   * neither decoded nor ACKed, so the server's 2-in-flight window closes and it stops rendering
+   * for this viewer, apart from one probe frame every few seconds.
+   */
+  setPaused(paused: boolean): void {
+    if (paused === this.paused) return;
+    this.paused = paused;
+    this.arrivals = [];
+    if (!paused && this.heldSeq !== null) {
+      this.send({ type: "frame_ack", seq: this.heldSeq });
+      this.heldSeq = null;
+    }
   }
 
   stats(): StreamStats {
@@ -119,8 +137,12 @@ export class Connection {
       console.warn("Ignoring binary message without a FLFR header");
       return;
     }
-    this.arrivals.push({ t: performance.now(), bytes: buf.byteLength });
     this.lastSeq = header.seq;
+    if (this.paused) {
+      this.heldSeq = header.seq;
+      return;
+    }
+    this.arrivals.push({ t: performance.now(), bytes: buf.byteLength });
     try {
       const jpeg = new Uint8Array(buf, FRAME_HEADER_BYTES);
       const bitmap = await createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }));
@@ -164,6 +186,7 @@ export class Connection {
       ws.close();
     }
     this.arrivals = [];
+    this.heldSeq = null;
     this.lastSeq = null;
     this.lastDrawnSeq = -1;
   }

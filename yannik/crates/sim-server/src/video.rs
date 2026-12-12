@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -7,9 +8,10 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use sim_core::config::{CameraState, RenderConfig, RenderMode};
 use sim_core::{
-    EvalMapExtractor, GpuContext, SimEngine, SimRenderer, load_checkpoint, save_checkpoint,
+    EvalMapExtractor, GpuContext, SimEngine, SimRenderer, export_genome_bank, load_checkpoint,
+    load_genome_bank, save_checkpoint, seed_engine_from_genome_bank,
 };
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::protocol::resolve_preset;
 
@@ -174,19 +176,48 @@ pub struct HeadlessRunArgs {
     pub gpu: usize,
     pub ticks: u32,
     pub eval_interval: u32,
+    pub macro_interval: u32,
     pub out_dir: PathBuf,
     pub save_checkpoint: bool,
+    pub keep_last_checkpoints: usize,
     pub save_preview_png: bool,
+    pub genome_bank: Option<PathBuf>,
+    pub export_genome_bank: Option<PathBuf>,
+    pub export_genome_count: usize,
+    pub early_stop_pop_frac: f32,
 }
 
 /// Run a deterministic headless trial, dumping 256x256 `.flm` eval maps + `metrics.jsonl`
-/// + optional final `.flf` checkpoint & PNG snapshot (for Milestone 3 Python evaluator).
+/// + periodic macro PNGs + rolling checkpoints + optional genome bank I/O (for Milestone 3).
 pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
     std::fs::create_dir_all(&args.out_dir)?;
     let cfg = resolve_preset(&args.preset, args.seed)?;
     let gpu = GpuContext::new_headless(args.gpu)?;
     let mut engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), cfg.clone())?;
+
+    if let Some(bank_path) = &args.genome_bank {
+        let (_meta, genomes) = load_genome_bank(bank_path)?;
+        let seeded = seed_engine_from_genome_bank(&mut engine, &genomes)?;
+        info!(bank = ?bank_path, seeded, "Seeded trial from genome bank");
+    }
+
     let mut eval_extractor = EvalMapExtractor::new(gpu.device.clone(), gpu.queue.clone())?;
+    let need_renderer = args.save_preview_png || args.macro_interval > 0;
+    let mut renderer = if need_renderer {
+        Some(SimRenderer::new(
+            gpu.device.clone(),
+            gpu.queue.clone(),
+            wgpu::TextureFormat::Rgba8Unorm,
+            384,
+            384,
+        )?)
+    } else {
+        None
+    };
+    let render_hash = renderer
+        .as_ref()
+        .map(SimRenderer::shader_hash)
+        .unwrap_or_default();
 
     let metrics_path = args.out_dir.join("metrics.jsonl");
     let mut metrics_file = BufWriter::new(File::create(&metrics_path)?);
@@ -196,64 +227,128 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
     )?;
 
     let t0 = Instant::now();
-    let interval = args.eval_interval.max(1);
-    let mut remaining = args.ticks;
-    while remaining > 0 {
-        let step_now = remaining.min(interval);
-        let mut chunk_rem = step_now;
-        while chunk_rem > 0 {
-            let batch = chunk_rem.min(64);
+    let eval_iv = args.eval_interval.max(1);
+    let macro_iv = args.macro_interval;
+    let mut next_eval = eval_iv;
+    let mut next_macro = if macro_iv > 0 { macro_iv } else { u32::MAX };
+    let mut rolling_ckpts: VecDeque<PathBuf> = VecDeque::new();
+    let mut early_stopped_reason: Option<String> = None;
+
+    let macro_cam = CameraState::centered(cfg.grid_size);
+    let macro_rcfg = RenderConfig::default();
+
+    while engine.tick() < args.ticks {
+        let cur = engine.tick();
+        let next_stop = args.ticks.min(next_eval).min(next_macro);
+        let mut step_rem = next_stop.saturating_sub(cur);
+        while step_rem > 0 {
+            let batch = step_rem.min(64);
             engine.step(batch);
-            chunk_rem -= batch;
+            step_rem -= batch;
         }
         gpu.device.poll(wgpu::Maintain::Wait);
-        remaining -= step_now;
+        let tick = engine.tick();
 
-        let eval_map = eval_extractor.extract(&engine)?;
-        let flm_path = args.out_dir.join(format!("eval_t{:06}.flm", eval_map.tick));
-        eval_map.save_binary(&flm_path)?;
-        serde_json::to_writer(&mut metrics_file, &eval_map.metrics)?;
-        writeln!(metrics_file)?;
+        if tick >= next_eval || tick == args.ticks {
+            let eval_map = eval_extractor.extract(&engine)?;
+            let flm_path = args.out_dir.join(format!("eval_t{tick:06}.flm"));
+            eval_map.save_binary(&flm_path)?;
+            serde_json::to_writer(&mut metrics_file, &eval_map.metrics)?;
+            writeln!(metrics_file)?;
+            metrics_file.flush()?;
+
+            // Fast Tier-0 early-stop check right inside runner (kills broken/extinct runs in < 1s)
+            if eval_map.metrics.non_finite_count > 0 {
+                early_stopped_reason = Some(format!(
+                    "non_finite_count={} at tick={tick}",
+                    eval_map.metrics.non_finite_count
+                ));
+                break;
+            }
+            let min_pop = ((cfg.target_pop as f32) * args.early_stop_pop_frac).round() as u32;
+            if tick >= 500 && args.early_stop_pop_frac > 0.0 && eval_map.metrics.live_count < min_pop {
+                early_stopped_reason = Some(format!(
+                    "extinction live={} < min_pop={} at tick={tick}",
+                    eval_map.metrics.live_count, min_pop
+                ));
+                break;
+            }
+
+            if args.keep_last_checkpoints > 0 {
+                let ckpt_path = args.out_dir.join(format!("ckpt_t{tick:06}.flf"));
+                save_checkpoint(&engine, &gpu.info.name, &render_hash, &ckpt_path)?;
+                rolling_ckpts.push_back(ckpt_path);
+                while rolling_ckpts.len() > args.keep_last_checkpoints {
+                    if let Some(old) = rolling_ckpts.pop_front() {
+                        let _ = std::fs::remove_file(old);
+                    }
+                }
+            }
+            next_eval = tick.saturating_add(eval_iv);
+        }
+
+        if macro_iv > 0 && (tick >= next_macro || tick == args.ticks) {
+            if let Some(ren) = renderer.as_mut() {
+                let res = engine.resources();
+                ren.save_png(
+                    &res,
+                    &macro_cam,
+                    &macro_rcfg,
+                    384,
+                    384,
+                    &args.out_dir.join(format!("macro_t{tick:06}.png")),
+                )?;
+            }
+            next_macro = tick.saturating_add(macro_iv);
+        }
     }
     metrics_file.flush()?;
 
-    let mut render_hash = String::new();
-    if args.save_preview_png {
-        let mut renderer = SimRenderer::new(
-            gpu.device.clone(),
-            gpu.queue.clone(),
-            wgpu::TextureFormat::Rgba8Unorm,
-            768,
-            768,
-        )?;
-        render_hash = renderer.shader_hash();
-        let res = engine.resources();
-        let cam = CameraState::centered(cfg.grid_size);
-        let rcfg = RenderConfig::default();
-        renderer.save_png(
-            &res,
-            &cam,
-            &rcfg,
-            768,
-            768,
-            &args.out_dir.join(format!("macro_t{:06}.png", engine.tick())),
+    if let Some(reason) = &early_stopped_reason {
+        warn!(reason = %reason, "Early-stopped headless trial");
+        std::fs::write(
+            args.out_dir.join("early_stopped.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "tick": engine.tick(),
+                "reason": reason,
+            }))?,
         )?;
     }
 
-    if args.save_checkpoint {
+    if args.save_preview_png {
+        if let Some(ren) = renderer.as_mut() {
+            let final_macro = args.out_dir.join(format!("macro_t{:06}.png", engine.tick()));
+            if !final_macro.exists() {
+                let res = engine.resources();
+                ren.save_png(&res, &macro_cam, &macro_rcfg, 768, 768, &final_macro)?;
+            }
+        }
+    }
+
+    if args.save_checkpoint && early_stopped_reason.is_none() {
         let ckpt_path = args
             .out_dir
             .join(format!("{}_s{}_t{:06}.flf", cfg.preset_name, cfg.seed, engine.tick()));
         save_checkpoint(&engine, &gpu.info.name, &render_hash, &ckpt_path)?;
     }
 
+    if let Some(bank_out) = &args.export_genome_bank {
+        if early_stopped_reason.is_none() {
+            if let Ok(n) = export_genome_bank(&engine, args.export_genome_count.max(1), bank_out) {
+                info!(path = ?bank_out, genomes = n, "Exported elite genome bank");
+            }
+        }
+    }
+
     let elapsed = t0.elapsed().as_secs_f64();
-    let sps = args.ticks as f64 / elapsed.max(1e-6);
+    let ran_ticks = engine.tick();
+    let sps = ran_ticks as f64 / elapsed.max(1e-6);
     info!(
         out_dir = ?args.out_dir,
-        ticks = args.ticks,
+        ticks = ran_ticks,
         elapsed_s = elapsed,
         steps_per_sec = sps,
+        early_stopped = early_stopped_reason.is_some(),
         "Headless trial complete"
     );
     Ok(())

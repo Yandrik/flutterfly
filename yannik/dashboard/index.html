@@ -12,6 +12,13 @@
     />
   </head>
   <body>
+    <nav id="modes" aria-label="View">
+      <button id="mode-live" type="button" title="Live Microscope (A)"><span>Live<span class="mode-long"> Microscope</span></span></button>
+      <button id="mode-atlas" type="button" title="Discovery Atlas (A)">
+        <span><span class="mode-long">Discovery </span>Atlas</span>
+        <span id="atlas-count" class="badge" hidden></span>
+      </button>
+    </nav>
     <canvas id="view" aria-label="Live simulation view. Drag to pan, scroll to zoom, right-click to inspect a cell."></canvas>
     <p id="notice" role="status"></p>
     <section id="hud" aria-label="Telemetry"></section>
@@ -23,6 +30,11 @@
       </svg>
     </button>
     <aside id="drawer" aria-label="Controls"></aside>
+    <div id="specimen" hidden>
+      <span></span>
+      <button type="button">Focus Best Organism</button>
+    </div>
+    <main id="atlas" aria-label="Discovery Atlas" hidden></main>
     <div id="toasts" aria-live="polite"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

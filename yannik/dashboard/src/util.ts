@@ -66,6 +66,10 @@ export const fmtInt = (n: number): string => (Number.isFinite(n) ? grouped.forma
 export const fmtFixed = (n: number, digits: number): string =>
   Number.isFinite(n) ? n.toFixed(digits) : "–";
 
+/** Explicit sign, for z-scores and trends where zero is the reference. */
+export const fmtSigned = (n: number, digits: number): string =>
+  Number.isFinite(n) ? `${n < 0 ? "−" : "+"}${Math.abs(n).toFixed(digits)}` : "–";
+
 export function fmtCompact(n: number): string {
   if (!Number.isFinite(n)) return "–";
   if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;

@@ -70,6 +70,71 @@ export interface CheckpointInfo {
   };
 }
 
+/** Best tracked organism of a run, in world coordinates of its checkpoint. */
+export interface ArchiveRoiSummary {
+  cx: number;
+  cy: number;
+  radius: number;
+  zoom: number;
+  heading_rad: number;
+  speed: number;
+  persistence: number;
+  lineage_purity: number;
+  color_regions: number;
+  symmetry_score: number;
+  target_sim: number;
+  target_z: number;
+}
+
+export interface ArchiveEntry {
+  exp_id: string;
+  generation: number;
+  parent_exp_id: string | null;
+  status: "active" | "retired";
+  preset_name: string;
+  seed: number;
+  tick: number;
+  grid_size: number;
+  adapter_name: string;
+  shader_hash: string;
+  pc1: number;
+  pc2: number;
+  butterfly_score: number;
+  target_sim: number;
+  target_z: number;
+  symmetry_score: number;
+  oe_score: number;
+  oe_trend: number;
+  oe_lag: number;
+  oe_pop: number;
+  oe_self: number;
+  live_count: number;
+  target_pop: number;
+  field_gini: number;
+  mean_speed: number;
+  roi_count: number;
+  best_roi: ArchiveRoiSummary | null;
+  thumb_url: string | null;
+  best_crop_url: string | null;
+  motion_strip_url: string | null;
+  checkpoint_id: string | null;
+  config: Record<string, unknown>;
+  vlm_caption: string | null;
+  created_unix_ms: number;
+}
+
+export interface ArchiveResponse {
+  format_version?: number;
+  updated_unix_ms: number;
+  target_name: string;
+  embedder_model?: string;
+  total_evaluated: number;
+  total_early_stopped?: number;
+  total_admitted?: number;
+  genome_bank_path?: string | null;
+  entries: ArchiveEntry[];
+}
+
 // --- Server -> client JSON --------------------------------------------------------------------
 
 export interface Telemetry {
@@ -124,6 +189,14 @@ export type ServerMessage = Telemetry | StatusMessage | CellInspect;
 
 // --- Client -> server JSON --------------------------------------------------------------------
 
+/** What to run: a checkpoint, an inline config (archive replays) or a preset, in that priority. */
+export interface LoadJob {
+  preset?: string;
+  seed?: number;
+  checkpoint_id?: string;
+  config?: Record<string, unknown>;
+}
+
 export type ClientMessage =
   | { type: "frame_ack"; seq: number }
   | ({ type: "camera_set" } & Camera)
@@ -131,7 +204,7 @@ export type ClientMessage =
   | { type: "sim_control"; paused?: boolean; target_steps_per_sec?: number; step_once?: boolean }
   | ({ type: "render_style" } & Partial<RenderStyle>)
   | ({ type: "update_physics" } & Partial<Physics>)
-  | { type: "load_job"; preset?: string; seed?: number; checkpoint_id?: string }
+  | ({ type: "load_job" } & LoadJob)
   | { type: "save_checkpoint"; name?: string }
   | { type: "inspect_pixel"; px: number; py: number };
 

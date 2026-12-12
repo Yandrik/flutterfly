@@ -1,4 +1,5 @@
 mod protocol;
+mod synthetic;
 mod video;
 mod worker;
 
@@ -30,6 +31,7 @@ use crate::protocol::{
     ClientMessage, ServerMessage, builtin_presets, list_checkpoints, pack_binary_frame,
     resolve_preset,
 };
+use crate::synthetic::{generate_synthetic_suite, render_crops_batch};
 use crate::video::{HeadlessRunArgs, RenderVideoArgs, export_video, run_headless_trial};
 use crate::worker::{GpuWorkerHandle, WorkerCommand};
 
@@ -90,6 +92,10 @@ enum Commands {
         /// Directory for saving & listing `.flf` checkpoints.
         #[arg(long, default_value = "./checkpoints")]
         checkpoints_dir: PathBuf,
+
+        /// Discovery archive directory containing `archive.json` + thumbnails/crops for the 2D scatter atlas.
+        #[arg(long, default_value = "./archive")]
+        archive_dir: PathBuf,
 
         /// Static web dashboard build directory (`dashboard/dist`).
         #[arg(long)]
@@ -185,6 +191,10 @@ enum Commands {
         #[arg(long, default_value_t = 200)]
         eval_interval: u32,
 
+        /// Dump a 384x384 1x macro PNG every N ticks for Open-Endedness trajectory embeddings (0 = off).
+        #[arg(long, default_value_t = 0)]
+        macro_interval: u32,
+
         /// Output directory (e.g. `/dev/shm/run_001`).
         #[arg(long)]
         out_dir: PathBuf,
@@ -193,9 +203,64 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         save_checkpoint: bool,
 
+        /// Keep rolling `.flf` checkpoints from the last N eval intervals (for 4-frame organism motion strips).
+        #[arg(long, default_value_t = 0)]
+        keep_last_checkpoints: usize,
+
         /// Also save final 1x macro PNG preview.
         #[arg(long, default_value_t = false)]
         save_preview_png: bool,
+
+        /// Optional `.flgb` genome bank used to seed this run.
+        #[arg(long)]
+        genome_bank: Option<PathBuf>,
+
+        /// Optional path to export elite `.flgb` genomes at end of run.
+        #[arg(long)]
+        export_genome_bank: Option<PathBuf>,
+
+        /// Max genomes to export when `--export-genome-bank` is set.
+        #[arg(long, default_value_t = 1000)]
+        export_genome_count: usize,
+
+        /// Early-stop fraction of target_pop after tick 500 (0 = disabled).
+        #[arg(long, default_value_t = 0.05)]
+        early_stop_pop_frac: f32,
+    },
+
+    /// Render a batch of zoomed organism crops from one or more `.flf` checkpoints.
+    RenderCrops {
+        /// Optional default `.flf` checkpoint path when crop entries omit `checkpoint`.
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+
+        /// JSON file containing a list of crop specs `{ cx, cy, zoom, width, height, contours, mode, out }`.
+        #[arg(long)]
+        crops: PathBuf,
+
+        /// Hardware GPU index.
+        #[arg(long, default_value_t = 0)]
+        gpu: usize,
+    },
+
+    /// Generate synthetic Voronoi butterfly targets, negative distractors, and a 4-snapshot moving
+    /// FLM1 + checkpoint sequence rendered through our own `voronoi_splat` + `voronoi_shade` shaders.
+    RenderSynthetic {
+        /// Output directory.
+        #[arg(long)]
+        out_dir: PathBuf,
+
+        /// Hardware GPU index.
+        #[arg(long, default_value_t = 0)]
+        gpu: usize,
+
+        /// Number of randomized synthetic butterfly target images to render.
+        #[arg(long, default_value_t = 16)]
+        count: usize,
+
+        /// Crop width & height in pixels.
+        #[arg(long, default_value_t = 384)]
+        size: u32,
     },
 }
 
@@ -203,6 +268,7 @@ struct AppState {
     workers: HashMap<usize, Arc<GpuWorkerHandle>>,
     gpu_order: Vec<usize>,
     checkpoints_dir: PathBuf,
+    archive_dir: PathBuf,
 }
 
 fn parse_gpu_indices(spec: &str) -> Result<Vec<usize>> {
@@ -277,6 +343,64 @@ async fn api_checkpoints(State(state): State<Arc<AppState>>) -> impl IntoRespons
         .await
         .unwrap_or_default();
     axum::Json(list)
+}
+
+async fn api_archive(State(state): State<Arc<AppState>>) -> Response {
+    let path = state.archive_dir.join("archive.json");
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            r#"{"entries":[],"updated_unix_ms":0,"target_name":"synthetic_voronoi_butterfly","total_evaluated":0}"#,
+        )
+            .into_response(),
+    }
+}
+
+async fn api_archive_media(
+    Path(rel_path): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    // Reject path traversal cleanly
+    let rel = std::path::Path::new(&rel_path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+    {
+        return (StatusCode::BAD_REQUEST, "Invalid media path").into_response();
+    }
+    let full = state.archive_dir.join(rel);
+    match tokio::fs::read(&full).await {
+        Ok(bytes) => {
+            let mime = match full.extension().and_then(|e| e.to_str()) {
+                Some("png") => "image/png",
+                Some("jpg") | Some("jpeg") => "image/jpeg",
+                Some("webp") => "image/webp",
+                Some("json") => "application/json",
+                _ => "application/octet-stream",
+            };
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, HeaderValue::from_static(mime))],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "Archive media not found").into_response(),
+    }
 }
 
 async fn api_eval_map(
@@ -549,19 +673,45 @@ async fn main() -> Result<()> {
             gpu,
             ticks,
             eval_interval,
+            macro_interval,
             out_dir,
             save_checkpoint,
+            keep_last_checkpoints,
             save_preview_png,
+            genome_bank,
+            export_genome_bank,
+            export_genome_count,
+            early_stop_pop_frac,
         } => run_headless_trial(HeadlessRunArgs {
             preset,
             seed,
             gpu,
             ticks,
             eval_interval,
+            macro_interval,
             out_dir,
             save_checkpoint,
+            keep_last_checkpoints,
             save_preview_png,
+            genome_bank,
+            export_genome_bank,
+            export_genome_count,
+            early_stop_pop_frac,
         }),
+        Commands::RenderCrops {
+            checkpoint,
+            crops,
+            gpu,
+        } => {
+            render_crops_batch(checkpoint.as_deref(), &crops, gpu)?;
+            Ok(())
+        }
+        Commands::RenderSynthetic {
+            out_dir,
+            gpu,
+            count,
+            size,
+        } => generate_synthetic_suite(&out_dir, gpu, count, size),
         Commands::Serve {
             gpus,
             bind,
@@ -569,6 +719,7 @@ async fn main() -> Result<()> {
             seed,
             target_sps,
             checkpoints_dir,
+            archive_dir,
             dashboard_dir,
         } => {
             std::fs::create_dir_all(&checkpoints_dir)?;
@@ -589,12 +740,15 @@ async fn main() -> Result<()> {
                 workers,
                 gpu_order: gpu_indices.clone(),
                 checkpoints_dir,
+                archive_dir,
             });
 
             let mut app = Router::new()
                 .route("/api/gpus", get(api_gpus))
                 .route("/api/presets", get(api_presets))
                 .route("/api/checkpoints", get(api_checkpoints))
+                .route("/api/archive", get(api_archive))
+                .route("/api/archive/media/{*path}", get(api_archive_media))
                 .route("/api/gpu/{id}/eval-map", get(api_eval_map))
                 .route("/ws/gpu/{id}", get(ws_gpu))
                 .layer(CorsLayer::permissive())
