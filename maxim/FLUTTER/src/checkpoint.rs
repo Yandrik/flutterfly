@@ -9,7 +9,7 @@ fn metadata(o: &Opt, adapter: &str, weight_shard_floats: u32) -> Vec<u8> {
     let mut abi = Fnv::new();
     abi.add(include_bytes!("main.rs"));
     serde_json::to_vec(&serde_json::json!({
-        "model":"NPF-WGPU-14", "medium_flow":o.medium_flow, "daughter_noise":o.daughter_noise, "precision":"f32/i32", "adapter":adapter,
+        "model":"NPF-WGPU-15","bank":o.banked(),"entries":o.genome_slots(),"percent":o.cohort_percent,"genome_seed":o.genome_seed,"spatial_seed":o.spatial_seed, "medium_flow":o.medium_flow, "daughter_noise":o.daughter_noise, "precision":"f32/i32", "adapter":adapter,
         "abi_source":abi.0, "shader":shader.0, "initial":o.initial,
         "cell_layout":if o.compact_cells(){format!("compact-H{}",o.hidden_size)}else{"full-H64".into()},
         "cell_stride_bytes":o.cell_stride(), "checkpoint_cell_record_bytes":CELL_CANONICAL_BYTES,
@@ -52,7 +52,7 @@ pub(super) fn save(
         hash.add(&part);
         out.write_all(&part)?;
     }
-    let genome_bytes = o.cap as u64 * o.genome_stride() as u64 * 4;
+    let genome_bytes = o.genome_slots() as u64 * o.genome_stride() as u64 * 4;
     for offset in (0..genome_bytes).step_by(4194304) {
         let part = w.read_genome_at(offset, (genome_bytes - offset).min(4194304));
         hash.add(&part);
@@ -91,7 +91,7 @@ pub(super) fn load(path: &Path, o: &Opt, adapter: &str, gpu: &Gpu) -> std::io::R
     hash.add(&header);
     let mut cells = vec![Cell::zeroed(); o.cap as usize];
     let mut fields = vec![Texel::zeroed(); o.field_slots() as usize];
-    let mut weights = vec![0f32; o.cap as usize * o.genome_stride()];
+    let mut weights = vec![0f32; o.genome_slots() as usize * o.genome_stride()];
     for block in [
         bytemuck::cast_slice_mut(&mut cells),
         bytemuck::cast_slice_mut(&mut fields),

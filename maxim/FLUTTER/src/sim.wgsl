@@ -205,8 +205,13 @@ fn field_slope(pos: vec2<f32>, channel_id: u32, radius: f32) -> vec2<f32> {
 }
 // Field-only ecological traits: three chemical affinities and a density preference.
 // Independent genes, inherited separately from neural weights. No direct neighbor queries.
+const BANK_SIZE: u32 = 0u;
+fn genome_index(id:u32) -> u32 {
+    if BANK_SIZE == 0u {return id;}
+    return cells[id].immigrants; // bank index in closed, frozen worlds
+}
 fn traits(id:u32) -> vec4<f32> {
-    let b=id*GENE_STRIDE+P;
+    let b=genome_index(id)*GENE_STRIDE+P;
     return vec4<f32>(weight_at(b),weight_at(b+1u),weight_at(b+2u),weight_at(b+3u));
 }
 fn medium_density(pos:vec2<f32>)->f32 {
@@ -387,7 +392,7 @@ fn propose(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     obs[48]=f32(cells[j].energy)/8192.0;obs[49]=vel.x/0.5;obs[50]=vel.y/0.5;
     if cfg.sensor_frame==3u {let axis=polar_axis(j);obs[49]=dot(vel,axis)/0.5;obs[50]=dot(vel,vec2<f32>(-axis.y,axis.x))/0.5;}
-    let base=j*GENE_STRIDE; var nh: array<f32,64>;
+    let base=genome_index(j)*GENE_STRIDE; var nh: array<f32,64>;
     for(var k=0u;k<H;k++) {
         var z=weight_at(base+H*(I+H)+k);
         for(var q=0u;q<I;q++){z+=weight_at(base+k*I+q)*obs[q];}
@@ -545,7 +550,7 @@ fn spawn(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dst=birth[j].target_slot;if dst==NONE {return;}
     if atomicLoad(&birth[dst].winner)!=j {return;}
     // All winners were alive, all targets dead after settle. No overlap between parents/targets.
-    var child=cells[j];cells[j].births+=1u;child.births=cells[dst].births;child.deaths=cells[dst].deaths;child.immigrants=cells[dst].immigrants;let half=(child.energy-cfg.division_cost)/2u;cells[j].energy-=half+cfg.division_cost;child.energy=half;
+    var child=cells[j];cells[j].births+=1u;child.births=cells[dst].births;child.deaths=cells[dst].deaths;if BANK_SIZE==0u {child.immigrants=cells[dst].immigrants;}let half=(child.energy-cfg.division_cost)/2u;cells[j].energy-=half+cfg.division_cost;child.energy=half;
     let key=hash32(cfg.seed ^ hash32(cfg.tick) ^ hash32(j) ^ hash32(child.born));
     child.x=wrap_pos(child.x+(rand01(key^91u)-0.5)*1.0);
     child.y=wrap_pos(child.y+(rand01(key^173u)-0.5)*1.0);
@@ -561,6 +566,7 @@ fn spawn(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     for(var k=0u;k<O;k++){child.a[k]=0.0;}
     cells[dst]=child;
+    if BANK_SIZE > 0u {return;}
     for(var k=0u;k<P;k++){
         let r=hash32(key^hash32(k+1u));var w=weight_at(j*GENE_STRIDE+k);
         if cfg.controller_mode==2u {

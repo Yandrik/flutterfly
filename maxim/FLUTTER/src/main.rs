@@ -1,4 +1,5 @@
 //! Native wgpu compute host. Local manager owns lifecycle; snapshots are immutable commits.
+mod bank;
 mod checkpoint;
 use bytemuck::{Pod, Zeroable};
 use serde::Serialize;
@@ -107,6 +108,7 @@ struct Cell {
     generation: u32,
     age: u32,
     demand: u32,
+    // Closed bank mode uses this mutually exclusive word for the inherited genome index.
     immigrants: u32,
     h: [f32; H],
     a: [f32; O],
@@ -222,6 +224,11 @@ struct Opt {
     resource_decay: u32,
     founder_mode: u32,
     genome_groups: u32,
+    cohort_percent: Vec<u32>,
+    genome_seed: Option<u32>,
+    spatial_seed: Option<u32>,
+    bank_input: Option<std::path::PathBuf>,
+    bank_output: Option<std::path::PathBuf>,
     source_count: u32,
 }
 impl Default for Opt {
@@ -306,6 +313,11 @@ impl Default for Opt {
             resource_decay: 0,
             founder_mode: 0,
             genome_groups: 0,
+            cohort_percent: Vec::new(),
+            genome_seed: None,
+            spatial_seed: None,
+            bank_input: None,
+            bank_output: None,
             source_count: 3,
         }
     }
@@ -383,6 +395,42 @@ impl Opt {
     fn genome_stride(&self) -> usize {
         self.parameters() + 4
     }
+    fn banked(&self) -> bool {
+        self.genome_groups > 0 && self.controller_mode == 1
+    }
+    fn genome_slots(&self) -> u32 {
+        if self.banked() {
+            self.genome_groups
+        } else {
+            self.cap
+        }
+    }
+    // A single B-only override is possible per experiment. Allocate matching
+    // zero scratch on A/C only for this experiment so final comparisons include it.
+    fn device_genomes(&self) -> u32 {
+        self.genome_slots()
+            + u32::from(self.banked() && self.perturb == "weight" && self.target_mode < 2)
+    }
+    fn cohort_sizes(&self) -> Vec<u32> {
+        let k = self.genome_groups;
+        if self.cohort_percent.is_empty() {
+            return (0..k)
+                .map(|i| self.initial / k + u32::from(i < self.initial % k))
+                .collect();
+        }
+        let mut sizes: Vec<_> = self
+            .cohort_percent
+            .iter()
+            .map(|v| self.initial * v / 100)
+            .collect();
+        let mut indices: Vec<_> = (0..sizes.len()).collect();
+        indices.sort_by_key(|&i| std::cmp::Reverse(self.initial * self.cohort_percent[i] % 100));
+        let remaining = self.initial - sizes.iter().sum::<u32>();
+        for &i in &indices[..remaining as usize] {
+            sizes[i] += 1;
+        }
+        sizes
+    }
     fn compact_cells(&self) -> bool {
         !self.full_cell_layout
             && (self.hidden_size == 8 || (self.hidden_size == 16 && self.compact_cell_layout))
@@ -407,6 +455,13 @@ impl Opt {
     }
     fn shader_with_shards(&self, shard_floats: u32) -> String {
         let shader = include_str!("sim.wgsl")
+            .replace(
+                "const BANK_SIZE: u32 = 0u;",
+                &format!(
+                    "const BANK_SIZE: u32 = {}u;",
+                    if self.banked() { self.genome_groups } else { 0 }
+                ),
+            )
             .replace(
                 "const MEDIUM_FLOW: u32 = 0u;",
                 &format!("const MEDIUM_FLOW: u32 = {}u;", self.medium_flow),
@@ -614,6 +669,19 @@ fn parse() -> Result<Opt, String> {
             "--mutation-budget" => num!(mutation_budget),
             "--resource-decay" => num!(resource_decay),
             "--founder-mode" => num!(founder_mode),
+            "--genome-seed" => o.genome_seed = Some(v.parse().map_err(|_| "invalid genome seed")?),
+            "--spatial-seed" => {
+                o.spatial_seed = Some(v.parse().map_err(|_| "invalid spatial seed")?)
+            }
+            "--bank-input" => o.bank_input = Some(v.into()),
+            "--bank-output" => o.bank_output = Some(v.into()),
+            "--cohort-percent" => {
+                o.cohort_percent = v
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| "invalid proportions")?
+            }
             "--genome-groups" => num!(genome_groups),
             "--source-count" => num!(source_count),
             "--resume" => o.resume = Some(v.into()),
@@ -717,6 +785,7 @@ fn parse() -> Result<Opt, String> {
         || o.resource_decay == 1
         || o.founder_mode > 1
         || o.genome_groups > 64
+        || o.genome_groups > o.initial
         || (o.genome_groups != 0 && o.founder_mode != 0)
         || (o.sensor_frame == 3 && o.polar_signals == 0)
     {
@@ -736,10 +805,37 @@ fn parse() -> Result<Opt, String> {
     {
         return Err("invalid polar ecology or mutation budget".into());
     }
+    if o.banked() && o.immigration_period != 0 {
+        return Err("frozen bank requires immigration off".into());
+    }
+    if !o.cohort_percent.is_empty()
+        && (!o.banked()
+            || o.cohort_percent.len() != o.genome_groups as usize
+            || o.cohort_percent.iter().any(|&v| !(1..=100).contains(&v))
+            || o.cohort_percent.iter().sum::<u32>() != 100
+            || o.cohort_sizes().contains(&0))
+    {
+        return Err(
+            "need positive frozen cohort percentages totaling 100 with at least one founder each"
+                .into(),
+        );
+    }
+    if (o.bank_input.is_some() || o.bank_output.is_some()) && !o.banked()
+        || o.bank_input.is_some() && o.resume.is_some()
+    {
+        return Err("bank I/O requires grouped frozen genomes; cannot import over restore".into());
+    }
+    if o.target_mode >= 2
+        && (!o.banked()
+            || o.perturb != "weight"
+            || (o.target_mode == 2 && o.slot >= o.genome_groups as usize))
+    {
+        return Err("use a position for individual changes or explicitly select frozen cohort/world weights".into());
+    }
     if (o.ticks != 0 && o.intervention_tick > o.ticks)
         || o.weight_index >= P
         || o.resolved_weight() >= o.parameters()
-        || o.target_mode > 1
+        || o.target_mode > 3
     {
         return Err("invalid intervention schedule/index/target".into());
     }
@@ -772,7 +868,7 @@ fn density_footprint(o: &Opt, x: f32, y: f32) -> [(usize, i32); 4] {
 fn initial_state(o: &Opt) -> (Vec<Cell>, Vec<f32>, Vec<Texel>) {
     let mut rng = Rng(o.seed);
     let mut c = vec![Cell::zeroed(); o.cap as usize];
-    let mut w = vec![0.0; o.cap as usize * o.genome_stride()];
+    let mut w = vec![0.0; o.genome_slots() as usize * o.genome_stride()];
     let mut field = vec![Texel::zeroed(); o.field_slots() as usize];
     for (i, f) in field
         .iter_mut()
@@ -792,9 +888,17 @@ fn initial_state(o: &Opt) -> (Vec<Cell>, Vec<f32>, Vec<Texel>) {
         };
     }
     let groups = o.genome_groups.min(o.initial) as usize;
+    // A founder label is inherited on slot reuse. Its residue is the immutable bank index.
+    let mut labels = Vec::new();
+    if !o.cohort_percent.is_empty() {
+        for (i, count) in o.cohort_sizes().into_iter().enumerate() {
+            labels.extend((0..count).map(|rank| rank * o.genome_groups + i as u32));
+        }
+        labels.sort_by_key(|&v| hash32(v ^ o.spatial_seed.unwrap_or(o.seed)));
+    }
     for j in 0..o.initial as usize {
         // Anchor positions and per-founder random streams to the old full architecture.
-        rng.0 = o.seed.wrapping_add(
+        rng.0 = o.spatial_seed.unwrap_or(o.seed).wrapping_add(
             (j as u32)
                 .wrapping_mul((2 + H * (I + H + O)) as u32)
                 .wrapping_mul(0x9e3779b9),
@@ -819,10 +923,24 @@ fn initial_state(o: &Opt) -> (Vec<Cell>, Vec<f32>, Vec<Texel>) {
         for (idx, units) in density_footprint(o, x, y) {
             field[idx].v[1] += units;
         }
-        // In grouped mode only initialize representative genomes, then copy
+        let genome_seed = o.genome_seed.unwrap_or(o.seed);
+        rng.0 = rng
+            .0
+            .wrapping_sub(o.spatial_seed.unwrap_or(o.seed))
+            .wrapping_add(genome_seed);
+        // Evolving cohorts initialize representative genomes, then copy
         // them into private slots. RNG is re-anchored for each founding cell.
         // This preserves positions, headings, and the ordinary representative bits.
-        if groups > 0 {
+        if o.banked() {
+            if !labels.is_empty() {
+                c[j].founder = labels[j];
+            }
+            // Immigration is forbidden here. Reuse the inactive counter word as the bank index.
+            c[j].immigrants = c[j].founder % o.genome_groups;
+            if j >= groups {
+                continue;
+            }
+        } else if groups > 0 {
             let group = j % groups;
             c[j].founder = group as u32;
             if j >= groups {
@@ -845,7 +963,8 @@ fn initial_state(o: &Opt) -> (Vec<Cell>, Vec<f32>, Vec<Texel>) {
         }
         for k in 0..4 {
             w[b + o.parameters() + k] = 2.0
-                * ((hash32(o.seed ^ hash32(j as u32) ^ hash32(0x5e71 + k as u32)) >> 8) as f32
+                * ((hash32(genome_seed ^ hash32(j as u32) ^ hash32(0x5e71 + k as u32)) >> 8)
+                    as f32
                     / 16777216.0)
                 - 1.0;
         }
@@ -951,7 +1070,7 @@ impl Gpu {
         let timestamp_queries = o.gpu_profile && timestamp_supported;
         let max_single =
             (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size) & !3;
-        let genome_bytes = o.cap as u64 * o.genome_stride() as u64 * 4;
+        let genome_bytes = o.device_genomes() as u64 * o.genome_stride() as u64 * 4;
         let shard_bytes = max_single.min(u32::MAX as u64 - 3) & !3;
         let shard_floats = (shard_bytes / 4) as u32;
         let cell_bytes = o.cap as u64 * o.cell_stride() as u64;
@@ -1525,7 +1644,9 @@ impl World {
         for (id, c) in cells.enumerate() {
             births += c.births as u64;
             deaths += c.deaths as u64;
-            immigrants += c.immigrants as u64;
+            if !o.banked() {
+                immigrants += c.immigrants as u64;
+            }
             if c.alive == 0 {
                 continue;
             }
@@ -1552,6 +1673,8 @@ impl World {
                 vy: c.vy,
                 energy: c.energy,
                 founder: c.founder,
+                genome_index: if o.banked() { c.immigrants } else { id as u32 },
+                cohort: o.banked().then(|| c.founder % o.genome_groups),
                 slot: id as u32,
                 born: c.born,
                 age: c.age,
@@ -1686,6 +1809,8 @@ struct Point {
     vy: f32,
     energy: u32,
     founder: u32,
+    cohort: Option<u32>,
+    genome_index: u32,
     slot: u32,
     born: u32,
     age: u32,
@@ -1724,6 +1849,8 @@ struct Snapshot {
 }
 #[derive(Serialize)]
 struct Intervention {
+    scope: &'static str,
+    bank_changes: Vec<(usize, f32, f32)>,
     kind: String,
     slot: usize,
     requested_delta: f32,
@@ -1760,6 +1887,29 @@ fn apply_intervention(o: &Opt, worlds: &[World], i: &mut Intervention, tick: u32
         return;
     }
     let b = &worlds[1];
+    if o.target_mode >= 2 {
+        let entries = if o.target_mode == 2 {
+            o.slot..o.slot + 1
+        } else {
+            0..o.genome_groups as usize
+        };
+        i.status = "rounded away";
+        for index in entries {
+            let offset = ((index * o.genome_stride() + o.resolved_weight()) * 4) as u64;
+            let old = f32::from_le_bytes(b.read_genome_at(offset, 4).try_into().unwrap());
+            let next = old + o.delta;
+            if old != next {
+                i.status = "applied";
+            }
+            b.write_genome_at(offset, &next.to_le_bytes());
+            i.bank_changes.push((index, old, next));
+        }
+        (_, i.before, i.after) = i.bank_changes[0];
+        i.before_bits = format!("{:08x}", i.before.to_bits());
+        i.after_bits = format!("{:08x}", i.after.to_bits());
+        i.applied_tick = Some(tick);
+        return;
+    }
     let raw = b.read_cells_canonical(o);
     let cells: Vec<Cell> = raw
         .chunks_exact(CELL_CANONICAL_BYTES)
@@ -1787,7 +1937,17 @@ fn apply_intervention(o: &Opt, worlds: &[World], i: &mut Intervention, tick: u32
     }
     i.target_born = Some(c.born);
     let (before, after) = if o.perturb == "weight" {
-        let offset = ((slot * o.genome_stride() + o.resolved_weight()) * 4) as u64;
+        let index = if o.banked() {
+            let bytes = o.genome_stride() as u64 * 4;
+            let original = b.read_genome_at(bytes * c.immigrants as u64, bytes);
+            b.write_genome_at(bytes * o.genome_groups as u64, &original);
+            c.immigrants = o.genome_groups;
+            b.write_cell(o, slot, &c);
+            o.genome_groups as usize
+        } else {
+            slot
+        };
+        let offset = ((index * o.genome_stride() + o.resolved_weight()) * 4) as u64;
         let raw = b.read_genome_at(offset, 4);
         let old = f32::from_le_bytes(raw.try_into().unwrap());
         let next = old + o.delta;
@@ -1895,7 +2055,7 @@ fn final_genomes(worlds: &[World], o: &Opt) -> (Option<bool>, Option<bool>, Opti
     if !compare && !o.hash_genomes {
         return (None, None, None);
     }
-    let n = o.cap as u64 * o.genome_stride() as u64 * 4;
+    let n = o.device_genomes() as u64 * o.genome_stride() as u64 * 4;
     let mut offset = 0;
     let mut ab = true;
     let mut ac = true;
@@ -1923,6 +2083,7 @@ fn final_genomes(worlds: &[World], o: &Opt) -> (Option<bool>, Option<bool>, Opti
 }
 #[derive(Serialize)]
 struct Frame<'a> {
+    founding_bank_hashes: &'a [String],
     model: &'static str,
     tick: u32,
     grid: u32,
@@ -2271,7 +2432,7 @@ fn main() {
         return;
     }
     if env::args().any(|x| x == "--help") {
-        println!("flutter-wgpu --list-adapters | --limits | [--batch 1..32] [--checkpoint FILE] [--resume FILE] [--medium-flow 0..2] [--daughter-noise -1..100] [--genome-groups 0..64] --adapters 0,0,0 --grid 64 --initial 256 --capacity 3072 --seed 42 --ticks 2000 --every 20 --out out --perturb position|weight|none --slot 0 --delta 0.001 [--intervention-tick 0 --weight-index 0 --target-mode 0] [--verify-weights] [--supply 75 --basal 10 --move-cost 6 --crowd 2 --max-age 0 --mutation-rate 0.005 --mutation-step 0.12 --signal-decay 16 --resource-mode 2 --donation 1 --uptake 64 --signal-diff 8 --pressure 0 --affinity 0 --chemotaxis 0 --reach 3 --source-period 3000 --source-radius 7 --reserve-diff 32 --reserve-decay 128 --morphogen-scale 0 --sensor-frame 0 --brain-period 1 --memory-percent 100 --birth-density 0 --controller-mode 0 --pulse-period 0 --signal-cost 0 --cic 0 --ambient 0 --immigration-period 0 --smooth-transport 0 --directional-signals 0 --hidden-size 64 --niche-strength 0 --chemistry-strength 0 --age-cost 0 --division-cost 0 --trait-mutation 0.06 --polar-signals 0 --alignment-strength 0 --polar-turn 15 --polar-decay 32 --native-fields 0 --mutation-budget -1] [--legacy-live-readback] [--full-cell-layout] [--compact-cell-layout] [--gpu-profile] [--legacy-submit] [--ungrouped-live] [--hash-genomes] [--final-only-files] [--stream-port PORT --analysis-min-ms N --record-snapshots]");
+        println!("flutter-wgpu --list-adapters | --limits | [--batch 1..32] [--checkpoint FILE] [--resume FILE] [--medium-flow 0..2] [--daughter-noise -1..100] [--genome-groups 0..64] [--cohort-percent 10,20,30,40 --genome-seed N --spatial-seed N --bank-input JSON --bank-output JSON] --adapters 0,0,0 --grid 64 --initial 256 --capacity 3072 --seed 42 --ticks 2000 --every 20 --out out --perturb position|weight|none --slot 0 --delta 0.001 [--intervention-tick 0 --weight-index 0 --target-mode 0..3] [--verify-weights] [--supply 75 --basal 10 --move-cost 6 --crowd 2 --max-age 0 --mutation-rate 0.005 --mutation-step 0.12 --signal-decay 16 --resource-mode 2 --donation 1 --uptake 64 --signal-diff 8 --pressure 0 --affinity 0 --chemotaxis 0 --reach 3 --source-period 3000 --source-radius 7 --reserve-diff 32 --reserve-decay 128 --morphogen-scale 0 --sensor-frame 0 --brain-period 1 --memory-percent 100 --birth-density 0 --controller-mode 0 --pulse-period 0 --signal-cost 0 --cic 0 --ambient 0 --immigration-period 0 --smooth-transport 0 --directional-signals 0 --hidden-size 64 --niche-strength 0 --chemistry-strength 0 --age-cost 0 --division-cost 0 --trait-mutation 0.06 --polar-signals 0 --alignment-strength 0 --polar-turn 15 --polar-decay 32 --native-fields 0 --mutation-budget -1] [--legacy-live-readback] [--full-cell-layout] [--compact-cell-layout] [--gpu-profile] [--legacy-submit] [--ungrouped-live] [--hash-genomes] [--final-only-files] [--stream-port PORT --analysis-min-ms N --record-snapshots]");
         return;
     }
     let o = parse().unwrap_or_else(|e| panic!("{e}"));
@@ -2303,7 +2464,7 @@ fn main() {
             .or_insert_with(|| Arc::new(Gpu::new(&adapters[index], &o)));
     }
     let adapter = format!("{:?}", adapters[o.adapters[0]].get_info());
-    let (start_tick, c, w, f) = if let Some(path) = &o.resume {
+    let (start_tick, c, mut w, f) = if let Some(path) = &o.resume {
         assert!(
             o.adapters.iter().all(|a| *a == o.adapters[0]),
             "restore requires one adapter"
@@ -2313,8 +2474,26 @@ fn main() {
         let (c, w, f) = initial_state(&o);
         (0, c, w, f)
     };
+    if o.banked() {
+        bank::initialize(&o, &mut w).expect("frozen genome bank");
+    }
+    w.resize(o.device_genomes() as usize * o.genome_stride(), 0.);
+    let bank_hashes: Vec<_> = if o.banked() {
+        w.chunks_exact(o.genome_stride())
+            .take(o.genome_groups as usize)
+            .map(bank::fingerprint)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut worlds = Vec::new();
     let mut intervention = Intervention {
+        scope: match o.target_mode {
+            2 => "cohort",
+            3 => "world",
+            _ => "individual",
+        },
+        bank_changes: vec![],
         kind: o.perturb.clone(),
         slot: o.slot,
         requested_delta: o.delta,
@@ -2522,7 +2701,10 @@ fn main() {
             }
             let secs = start.elapsed().saturating_sub(paused_time).as_secs_f64();
             let frame = Frame {
-                model: if o.medium_flow != 0 {
+                founding_bank_hashes: &bank_hashes,
+                model: if o.banked() {
+                    "NPF-WGPU-15-bank"
+                } else if o.medium_flow != 0 {
                     "NPF-WGPU-14-flow"
                 } else if o.daughter_noise < 0 {
                     "NPF-WGPU-14"
@@ -2716,7 +2898,8 @@ fn main() {
         "live_readback_source_bytes_per_slot":if o.legacy_live{o.cell_stride()}else{48},
         "gpu_cell_record_bytes_per_slot":o.cell_stride(),
         "gpu_cell_layout":if o.compact_cells(){format!("compact-H{}",o.hidden_size)}else{"full-H64".to_owned()},
-        "canonical_genome_bytes_per_world":o.cap as u64*o.genome_stride() as u64*4,
+        "device_genome_entries":o.device_genomes(),"genome_entries":o.genome_slots(),"cohort_sizes":o.cohort_sizes(),"frozen_bank":o.banked(),
+        "canonical_genome_bytes_per_world":o.genome_slots() as u64*o.genome_stride() as u64*4,
         "checkpoint_cell_record_bytes_per_slot":CELL_CANONICAL_BYTES,
         "gpu_buffer_bytes":gpu_buffer_bytes,
         "gpu_staging_bytes_allocated":gpu_staging_bytes,
@@ -2784,11 +2967,20 @@ mod tests {
     #[test]
     fn grouped_genomes_balanced_and_independent_state() {
         for h in [8, 16, 32, 64] {
-            let base = Opt { initial: 13, cap: 16, grid: 16, hidden_size: h, ..Opt::default() };
+            let base = Opt {
+                initial: 13,
+                cap: 16,
+                grid: 16,
+                hidden_size: h,
+                ..Opt::default()
+            };
             let (old, original, fields) = initial_state(&base);
             let stride = base.genome_stride();
             for requested in [1, 2, 3, 4, 8, 16, 64] {
-                let o = Opt { genome_groups: requested, ..base.clone() };
+                let o = Opt {
+                    genome_groups: requested,
+                    ..base.clone()
+                };
                 let (cells, weights, actual_fields) = initial_state(&o);
                 let n = requested.min(base.initial) as usize;
                 let mut counts = vec![0; n];
@@ -2796,21 +2988,68 @@ mod tests {
                     let group = j % n;
                     assert_eq!(cells[j].founder, group as u32);
                     counts[group] += 1;
-                    assert_eq!(&weights[j*stride..(j+1)*stride], &original[group*stride..(group+1)*stride]);
+                    assert_eq!(
+                        &weights[j * stride..(j + 1) * stride],
+                        &original[group * stride..(group + 1) * stride]
+                    );
                     let mut reconstructed = cells[j];
                     reconstructed.founder = old[j].founder;
-                    assert_eq!(bytemuck::bytes_of(&reconstructed), bytemuck::bytes_of(&old[j]));
+                    assert_eq!(
+                        bytemuck::bytes_of(&reconstructed),
+                        bytemuck::bytes_of(&old[j])
+                    );
                 }
                 assert!(counts.iter().max().unwrap() - counts.iter().min().unwrap() <= 1);
-                assert_eq!(bytemuck::cast_slice::<_, u8>(&actual_fields), bytemuck::cast_slice::<_, u8>(&fields));
-                assert_eq!(&weights[base.initial as usize*stride..], &original[base.initial as usize*stride..]);
+                assert_eq!(
+                    bytemuck::cast_slice::<_, u8>(&actual_fields),
+                    bytemuck::cast_slice::<_, u8>(&fields)
+                );
+                assert_eq!(
+                    &weights[base.initial as usize * stride..],
+                    &original[base.initial as usize * stride..]
+                );
                 let (_, repeat, _) = initial_state(&o);
                 assert_eq!(weights, repeat);
                 for group in 1..n {
-                    assert_ne!(&weights[..stride], &weights[group*stride..(group+1)*stride]);
+                    assert_ne!(
+                        &weights[..stride],
+                        &weights[group * stride..(group + 1) * stride]
+                    );
                 }
             }
         }
+    }
+    #[test]
+    fn frozen_bank_is_bounded_and_seed_streams_independent() {
+        let o = Opt {
+            initial: 157,
+            cap: 1000,
+            hidden_size: 8,
+            genome_groups: 4,
+            controller_mode: 1,
+            cohort_percent: vec![10, 20, 30, 40],
+            ..Opt::default()
+        };
+        let (cells, bank, _) = initial_state(&o);
+        assert_eq!(bank.len(), 4 * o.genome_stride());
+        let mut counts = [0; 4];
+        for c in &cells[..157] {
+            counts[c.immigrants as usize] += 1;
+            assert_eq!(c.immigrants, c.founder % 4);
+        }
+        assert_eq!(counts, [16, 31, 47, 63]);
+        let (other, w, _) = initial_state(&Opt {
+            genome_seed: Some(99),
+            ..o.clone()
+        });
+        assert_ne!(bank, w);
+        assert_eq!(cells[0].x, other[0].x);
+        let (other, w, _) = initial_state(&Opt {
+            spatial_seed: Some(99),
+            ..o.clone()
+        });
+        assert_eq!(bank, w);
+        assert_ne!(cells[0].x, other[0].x);
     }
     #[test]
     fn initial_polarity_is_unit_and_seeded() {
