@@ -860,15 +860,6 @@ impl ViewerState {
                                             .text("Div thresh"),
                                     )
                                     .changed();
-                                config_dirty |= ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut self.config.mutations_per_genome,
-                                            0.0..=3.0,
-                                        )
-                                        .text("Mut/genome"),
-                                    )
-                                    .changed();
                             });
 
                         ui.separator();

@@ -1,7 +1,7 @@
-//! Checkpoints (`.flf`), genome banks (`.flgb`) and specimens (`.flsp`).
+//! Checkpoints (`.flf`) and specimens (`.flsp`) for the shared-genome developmental engine.
 //!
-//! All three share one container: a 4-byte magic, a little-endian `u32` JSON length, uncompressed
-//! JSON metadata (so directory listings never touch the payload) and a zstd-compressed body of raw
+//! Both share one container: a 4-byte magic, a little-endian `u32` JSON length, uncompressed JSON
+//! metadata (so directory listings never touch the payload) and a zstd-compressed body of raw
 //! little-endian GPU words. Files are written to a temporary sibling and renamed into place.
 
 use std::ffi::OsString;
@@ -11,16 +11,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail, ensure};
-use bytemuck::Zeroable;
+use anyhow::{Context, Result, ensure};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::config::SimConfig;
 use crate::engine::{EngineState, SimEngine};
-use crate::layout::{
-    ALIVE_BIT, CELL_HIDDEN, Cell, SimStats, fresh_cell_id, hsv_to_rgb, pack_flags_color, pack2x16snorm, pcg4d,
-};
+use crate::genome::{GENOME_FORMAT_VERSION, WorldGenome};
+use crate::layout::{ALIVE_BIT, Cell, SimStats, fresh_cell_id};
 use crate::rnn::RnnShape;
 
 const _: () = assert!(
@@ -29,16 +27,15 @@ const _: () = assert!(
 );
 
 const CHECKPOINT_MAGIC: [u8; 4] = *b"FLF1";
-const GENOME_BANK_MAGIC: [u8; 4] = *b"FLGB";
 const SPECIMEN_MAGIC: [u8; 4] = *b"FLSP";
-/// Version 2 added configurable network sizes. Version 1 files always hold the default network.
-/// Version 3 added cell ids to checkpoints; older ones get fresh ids when they are loaded.
-const FORMAT_VERSION: u32 = 3;
+/// Version 4 switched from per-cell i8 weight shards to a single shared `f32` `WorldGenome`.
+/// Legacy versions <= 3 belong to `yannik_singlecell/` and are rejected explicitly.
+const FORMAT_VERSION: u32 = 4;
 const ZSTD_LEVEL: i32 = 3;
 /// Upper bound on the JSON header, so a corrupt length cannot trigger a huge allocation.
 const MAX_META_LEN: u32 = 16 * 1024 * 1024;
 
-/// Network size of genome banks and specimens (checkpoints record it in their config).
+/// Network size of specimens (checkpoints record it in their config).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RnnMeta {
@@ -82,13 +79,14 @@ pub struct CheckpointMeta {
     pub compute_shader_hash: String,
     pub render_shader_hash: String,
     pub state_hash: String,
+    #[serde(default)]
+    pub genome_hash: String,
     pub created_unix_ms: u64,
     /// Always names the fan-in explicitly, so that files outlive changes of the default.
     #[serde(deserialize_with = "config_with_fan_in")]
     pub config: SimConfig,
 }
 
-/// Files that left the fan-in to the default were written when that meant fully connected.
 fn config_with_fan_in<'de, D: serde::Deserializer<'de>>(de: D) -> Result<SimConfig, D::Error> {
     let mut config = SimConfig::deserialize(de)?;
     if config.rnn_fan_in == 0 {
@@ -97,33 +95,12 @@ fn config_with_fan_in<'de, D: serde::Deserializer<'de>>(de: D) -> Result<SimConf
     Ok(config)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct GenomeBankMeta {
-    pub format_version: u32,
-    pub source_preset: String,
-    pub source_seed: u64,
-    pub source_tick: u32,
-    pub count: u32,
-    #[serde(flatten)]
-    pub rnn: RnnMeta,
-}
-
-/// Single heritable cell genome exported into a `.flgb` genome bank.
-#[derive(Clone, Debug)]
-pub struct GenomeEntry {
-    pub traits_packed: [u32; 2],
-    pub lineage_id: u32,
-    pub shape: RnnShape,
-    pub weights: Vec<u32>,
-}
-
 /// Single cell inside an exported multicellular specimen (positions relative to specimen centroid).
 #[derive(Clone, Debug)]
 pub struct SpecimenEntry {
     pub cell: Cell,
     /// Activations that do not fit into `cell`.
     pub hidden_ext: Vec<u32>,
-    pub weights: Vec<u32>,
 }
 
 /// JSON header of a `.flsp` specimen.
@@ -150,7 +127,6 @@ pub(crate) fn write_atomic(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
 ) -> Result<()> {
-    // Unique per call, so concurrent writers of the same path cannot interleave.
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let mut tmp = OsString::from(path);
     tmp.push(format!(
@@ -162,7 +138,9 @@ pub(crate) fn write_atomic(
 
     let write_and_rename = || -> Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
         let mut file = BufWriter::new(File::create(&tmp)?);
         write(&mut file)?;
@@ -174,7 +152,6 @@ pub(crate) fn write_atomic(
     };
     let result = write_and_rename();
     if result.is_err() {
-        // Best effort: the write error is the one worth reporting.
         let _ = std::fs::remove_file(&tmp);
     }
     result.with_context(|| format!("cannot write {}", path.display()))
@@ -223,8 +200,8 @@ fn read_header<M: DeserializeOwned>(reader: &mut impl Read, magic: [u8; 4]) -> R
     let Version { format_version } =
         serde_json::from_slice(&json).context("corrupt metadata JSON")?;
     ensure!(
-        (1..=FORMAT_VERSION).contains(&format_version),
-        "unsupported format version {format_version} (expected 1..={FORMAT_VERSION})"
+        format_version == FORMAT_VERSION,
+        "unsupported format version {format_version} (expected {FORMAT_VERSION}; legacy single-cell files <= 3 are unsupported)"
     );
     serde_json::from_slice(&json).context("corrupt metadata JSON")
 }
@@ -289,7 +266,8 @@ pub fn save_checkpoint(
         adapter_name: adapter_name.to_owned(),
         compute_shader_hash: engine.shader_hash(),
         render_shader_hash: render_shader_hash.to_owned(),
-        state_hash: state_hash(&state, FORMAT_VERSION),
+        state_hash: state_hash(&state),
+        genome_hash: state.genome.hash(),
         created_unix_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .context("system clock is before 1970")?
@@ -300,7 +278,6 @@ pub fn save_checkpoint(
         },
     };
     let json = serde_json::to_vec(&meta)?;
-    // JSON has no NaN or infinity. Refuse now rather than write a checkpoint that cannot resume.
     let parsed: CheckpointMeta = serde_json::from_slice(&json)
         .context("config contains values that JSON cannot represent")?;
     ensure!(
@@ -331,14 +308,12 @@ pub fn read_checkpoint_meta(path: &Path) -> Result<CheckpointMeta> {
         .with_context(|| format!("cannot read {}", path.display()))
 }
 
-/// Restores a checkpoint, including its config. The file is fully decoded and verified against its
-/// state hash first, so a damaged checkpoint leaves the running world untouched.
-///
+/// Restores a checkpoint, including its config and shared `WorldGenome`.
 /// On the same GPU model and shaders, stepping on is bit-identical to never having stopped.
 pub fn load_checkpoint(engine: &mut SimEngine, path: &Path) -> Result<CheckpointMeta> {
     let (meta, state) = read_container(path, CHECKPOINT_MAGIC, read_state)?;
     ensure!(
-        state_hash(&state, meta.format_version) == meta.state_hash,
+        state_hash(&state) == meta.state_hash,
         "cannot read {}: state does not match its recorded hash",
         path.display()
     );
@@ -347,11 +322,10 @@ pub fn load_checkpoint(engine: &mut SimEngine, path: &Path) -> Result<Checkpoint
     if (current.grid_size, current.max_cells) != (meta.grid_size, meta.max_cells)
         || engine.rnn_shape() != state.shape
     {
-        engine.reset(meta.config.clone())?;
+        engine.reset_with_genome(meta.config.clone(), state.genome.clone())?;
     } else {
         engine.update_config(meta.config.clone());
     }
-    // Only now is the engine running the shaders for the checkpoint's network size.
     if meta.compute_shader_hash != engine.shader_hash() {
         tracing::warn!(
             path = %path.display(),
@@ -365,7 +339,6 @@ pub fn load_checkpoint(engine: &mut SimEngine, path: &Path) -> Result<Checkpoint
 
 fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState> {
     let config = &meta.config;
-    // `SimEngine::update_config` would silently ignore an invalid config.
     config.validate()?;
     ensure!(
         (config.grid_size, config.max_cells) == (meta.grid_size, meta.max_cells),
@@ -379,17 +352,14 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
     );
     let stats = read_pod::<SimStats>(body)?;
 
-    // Check every length before allocating anything.
     let shape = config.rnn_shape()?;
-    let words = shape.weight_words() as usize;
+    let weight_floats = shape.weight_vec4s() as usize * 4;
     let slots = config.max_cells as usize;
-    let lo = slots.div_ceil(2);
     let texels = |n: u32| n as usize * n as usize;
     let fine = texels(config.grid_size);
     let expected = [
         slots,
-        lo * words,
-        (slots - lo) * words,
+        weight_floats,
         slots * shape.hidden_ext_words() as usize,
         fine,
         fine,
@@ -397,54 +367,44 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
         texels(config.grid_size / 8),
         slots,
     ];
-    let lengths = match meta.format_version {
-        1 => {
-            let [cells, lo, hi, grids @ ..] = read_pod::<[u32; 7]>(body)?;
-            let [fine_a, fine_b, med, coarse] = grids;
-            [cells, lo, hi, 0, fine_a, fine_b, med, coarse, config.max_cells]
-        }
-        2 => {
-            let [cells, lo, hi, ext, grids @ ..] = read_pod::<[u32; 8]>(body)?;
-            let [fine_a, fine_b, med, coarse] = grids;
-            [cells, lo, hi, ext, fine_a, fine_b, med, coarse, config.max_cells]
-        }
-        _ => read_pod::<[u32; 9]>(body)?,
-    }
-    .map(|n| n as usize);
+    let lengths = read_pod::<[u32; 8]>(body)?.map(|n| n as usize);
     ensure!(
         lengths == expected,
         "section lengths {lengths:?} do not match the config (expected {expected:?})"
     );
-    let [cells, weights_lo, weights_hi, hidden_ext, fine_a, fine_b, med, coarse, cell_ids] = lengths;
+    let [cells, weights, hidden_ext, fine_a, fine_b, med, coarse, cell_ids] = lengths;
+    let cells = read_pods(body, cells)?;
+    let weights: Vec<f32> = read_pods(body, weights)?;
+    let genome = WorldGenome {
+        format_version: GENOME_FORMAT_VERSION,
+        rnn_hidden: shape.hidden(),
+        rnn_fan_in: shape.fan_in(),
+        weights,
+    };
+    genome.validate(shape)?;
     Ok(EngineState {
         shape,
         tick,
         stats,
-        cells: read_pods(body, cells)?,
-        weights_lo: read_pods(body, weights_lo)?,
-        weights_hi: read_pods(body, weights_hi)?,
+        cells,
+        genome,
         hidden_ext: read_pods(body, hidden_ext)?,
         fine_a: read_pods(body, fine_a)?,
         fine_b: read_pods(body, fine_b)?,
         med: read_pods(body, med)?,
         coarse: read_pods(body, coarse)?,
-        cell_ids: if meta.format_version < 3 {
-            (0..config.max_cells).map(|slot| fresh_cell_id(tick, slot)).collect()
-        } else {
-            read_pods(body, cell_ids)?
-        },
+        cell_ids: read_pods(body, cell_ids)?,
     })
 }
 
 /// Element count and raw bytes of every state array, in file and hash order.
-fn state_sections(state: &EngineState) -> [(usize, &[u8]); 9] {
+fn state_sections(state: &EngineState) -> [(usize, &[u8]); 8] {
     fn section<T: bytemuck::Pod>(values: &[T]) -> (usize, &[u8]) {
         (values.len(), bytemuck::cast_slice(values))
     }
     [
         section(&state.cells),
-        section(&state.weights_lo),
-        section(&state.weights_hi),
+        section(&state.genome.weights),
         section(&state.hidden_ext),
         section(&state.fine_a),
         section(&state.fine_b),
@@ -455,14 +415,11 @@ fn state_sections(state: &EngineState) -> [(usize, &[u8]); 9] {
 }
 
 /// Hex [`SimEngine::compute_state_hash`] of a downloaded state, without a second GPU readback.
-/// For older format versions this covers only what their files store, i.e. not the cell ids.
-fn state_hash(state: &EngineState, format_version: u32) -> String {
+fn state_hash(state: &EngineState) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&state.tick.to_le_bytes());
     hasher.update(bytemuck::bytes_of(&state.stats));
-    let sections = state_sections(state);
-    let stored = if format_version < 3 { &sections[..8] } else { &sections[..] };
-    for (_, bytes) in stored {
+    for (_, bytes) in state_sections(state) {
         hasher.update(bytes);
     }
     hasher.finalize().to_hex().to_string()
@@ -476,32 +433,6 @@ fn is_alive(cell: &Cell) -> bool {
     cell.flags_color & ALIVE_BIT != 0
 }
 
-/// Finds a genome in the structure-of-arrays shards: whether it is in the second shard, its column,
-/// and the row length.
-fn weight_column(state: &EngineState, slot: usize) -> (bool, usize, usize) {
-    let lo = state.cells.len().div_ceil(2);
-    if slot < lo {
-        (false, slot, lo)
-    } else {
-        (true, slot - lo, state.cells.len() - lo)
-    }
-}
-
-fn genome_of(state: &EngineState, slot: usize) -> Vec<u32> {
-    let (second, column, row) = weight_column(state, slot);
-    let shard = if second { &state.weights_hi } else { &state.weights_lo };
-    shard[column..].iter().step_by(row).copied().collect()
-}
-
-fn set_genome(state: &mut EngineState, slot: usize, genome: &[u32]) {
-    let (second, column, row) = weight_column(state, slot);
-    let shard = if second { &mut state.weights_hi } else { &mut state.weights_lo };
-    for (stored, &value) in shard[column..].iter_mut().step_by(row).zip(genome) {
-        *stored = value;
-    }
-}
-
-/// Gathers the activations of one cell that do not fit into `Cell`.
 fn hidden_ext_of(state: &EngineState, slot: usize) -> Vec<u32> {
     let slots = state.cells.len();
     let rows = state.hidden_ext.chunks_exact(slots);
@@ -515,231 +446,17 @@ fn set_hidden_ext(state: &mut EngineState, slot: usize, values: &[u32]) {
     }
 }
 
-/// Wraps a coordinate into `[0, g)`.
 fn wrap(v: f32, g: f32) -> f32 {
     let wrapped = v.rem_euclid(g);
-    // rem_euclid can round up to exactly `g` for tiny negative inputs.
     if wrapped < g { wrapped } else { 0.0 }
-}
-
-// ================================================================================================
-// Genome bank
-// ================================================================================================
-
-/// Exports up to `max_genomes` genomes of live cells, best first, and returns how many.
-///
-/// The bank takes the highest-energy cell of every lineage, most numerous lineage first, then every
-/// lineage's second-best cell, and so on. Fails if nothing is alive.
-pub fn export_genome_bank(engine: &SimEngine, max_genomes: usize, path: &Path) -> Result<usize> {
-    let state = engine.download_state();
-    let slots = select_representatives(&state.cells, max_genomes);
-    ensure!(!slots.is_empty(), "there are no live cells to export");
-
-    let config = engine.config();
-    let meta = GenomeBankMeta {
-        format_version: FORMAT_VERSION,
-        source_preset: config.preset_name.clone(),
-        source_seed: config.seed,
-        source_tick: state.tick,
-        count: slots.len() as u32,
-        rnn: state.shape.into(),
-    };
-    write_container(
-        path,
-        GENOME_BANK_MAGIC,
-        &serde_json::to_vec(&meta)?,
-        |body| {
-            for &slot in &slots {
-                let cell = &state.cells[slot];
-                body.write_all(bytemuck::bytes_of(&cell.traits_packed))?;
-                body.write_all(&cell.lineage_id.to_le_bytes())?;
-                body.write_all(bytemuck::cast_slice(&genome_of(&state, slot)))?;
-            }
-            Ok(())
-        },
-    )?;
-    Ok(slots.len())
-}
-
-fn select_representatives(cells: &[Cell], max: usize) -> Vec<usize> {
-    let mut live: Vec<usize> = (0..cells.len()).filter(|&i| is_alive(&cells[i])).collect();
-    let by_energy =
-        |a: usize, b: usize| cells[b].energy.total_cmp(&cells[a].energy).then(a.cmp(&b));
-    let lineage = |slot: usize| cells[slot].lineage_id;
-    live.sort_unstable_by(|&a, &b| lineage(a).cmp(&lineage(b)).then(by_energy(a, b)));
-
-    // (rank within the lineage, lineage size, slot)
-    let mut ranked: Vec<(usize, usize, usize)> = live
-        .chunk_by(|&a, &b| lineage(a) == lineage(b))
-        .flat_map(|members| {
-            members
-                .iter()
-                .enumerate()
-                .map(|(rank, &slot)| (rank, members.len(), slot))
-        })
-        .collect();
-    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(by_energy(a.2, b.2)));
-    ranked.truncate(max);
-    ranked.into_iter().map(|(_, _, slot)| slot).collect()
-}
-
-pub fn load_genome_bank(path: &Path) -> Result<(GenomeBankMeta, Vec<GenomeEntry>)> {
-    read_container(
-        path,
-        GENOME_BANK_MAGIC,
-        |meta: &GenomeBankMeta, body: &mut dyn Read| {
-            let shape = meta.rnn.shape()?;
-            (0..meta.count)
-                .map(|_| {
-                    Ok(GenomeEntry {
-                        traits_packed: read_pod(body)?,
-                        lineage_id: read_pod(body)?,
-                        shape,
-                        weights: read_pods(body, shape.weight_words() as usize)?,
-                    })
-                })
-                .collect()
-        },
-    )
-}
-
-/// Cells per founder pocket, like the engine's own clonal initialization.
-const POCKET_CELLS: usize = 12;
-/// Founder energy multiplier; pockets need reserves to survive until they found a colony.
-const POCKET_ENERGY_BOOST: f32 = 1.25;
-/// `seed_hi` tweak separating this from the engine's initialization and per-tick streams.
-const SEED_SALT: u32 = 0x6E0_BA2C;
-const STREAM_POCKET: u32 = 0x3000;
-const STREAM_CELL: u32 = 0x3001;
-/// First of one stream per four neurons.
-const STREAM_HIDDEN: u32 = 0x3002;
-
-/// Restarts the world at tick 0 with the current config and `config.initial_pop` cells in small
-/// clonal pockets, one genome per pocket in bank order (cycling if there are more pockets than
-/// genomes). Deterministic in the config and `genomes`; returns the number of live cells.
-///
-/// Lineage ids are kept, so ancestry can be traced back to the bank. They are only unique within
-/// one source run: genomes merged from several banks may share ids.
-pub fn seed_engine_from_genome_bank(
-    engine: &mut SimEngine,
-    genomes: &[GenomeEntry],
-) -> Result<usize> {
-    ensure!(!genomes.is_empty(), "the genome bank is empty");
-    let shape = engine.rnn_shape();
-    if let Some(other) = genomes.iter().find(|genome| genome.shape != shape) {
-        bail!(
-            "the genome bank was bred with {}, but this world uses {shape}",
-            other.shape
-        );
-    }
-    // Start from the engine's own tick-0 fields and stats; only the population is replaced.
-    engine.reset(engine.config().clone())?;
-    let mut state = engine.download_state();
-    let config = engine.config();
-    let count = config.initial_pop as usize;
-
-    let genome_at = |slot: usize| &genomes[(slot / POCKET_CELLS) % genomes.len()];
-    state.cells.fill(Cell::zeroed());
-    for (slot, cell) in state.cells[..count].iter_mut().enumerate() {
-        *cell = pocket_cell(config, slot, genome_at(slot));
-    }
-    state.hidden_ext.fill(0);
-    let slots = state.cells.len();
-    for (row, pair) in state
-        .hidden_ext
-        .chunks_exact_mut(slots)
-        .zip(CELL_HIDDEN as usize / 2..)
-    {
-        for (slot, packed) in row[..count].iter_mut().enumerate() {
-            *packed = pocket_hidden_pair(config, slot, pair);
-        }
-    }
-    // Word by word, i.e. along the rows of the structure-of-arrays layout.
-    let lo = engine.weights_half_slots() as usize;
-    for (shard, row_len, first) in [
-        (&mut state.weights_lo, lo, 0),
-        (&mut state.weights_hi, slots - lo, lo),
-    ] {
-        for (word, row) in shard.chunks_exact_mut(row_len).enumerate() {
-            for (slot, value) in (first..).zip(row) {
-                *value = if slot < count {
-                    genome_at(slot).weights[word]
-                } else {
-                    0
-                };
-            }
-        }
-    }
-    state.stats = SimStats {
-        live_count: config.initial_pop,
-        free_count: config.max_cells - config.initial_pop,
-        pop_ema: config.initial_pop as f32,
-        oasis_power_eff: config.oasis_power,
-        ambient_energy_eff: config.ambient_energy,
-        ..SimStats::zeroed()
-    };
-    engine.upload_state(&state)?;
-    Ok(count)
-}
-
-/// Four uniforms in `[0, 1)`.
-fn pocket_unit(config: &SimConfig, id: usize, stream: u32) -> [f32; 4] {
-    pcg4d([
-        config.seed as u32,
-        (config.seed >> 32) as u32 ^ SEED_SALT,
-        id as u32,
-        stream,
-    ])
-    .map(|r| (r >> 8) as f32 / 16_777_216.0)
-}
-
-/// Activations `2 * pair` and `2 * pair + 1`: small and random, to break the symmetry between clones.
-fn pocket_hidden_pair(config: &SimConfig, slot: usize, pair: usize) -> u32 {
-    let r = pocket_unit(config, slot, STREAM_HIDDEN + pair as u32 / 2);
-    let [a, b] = [r[pair % 2 * 2], r[pair % 2 * 2 + 1]].map(|x| 0.4 * (x - 0.5));
-    pack2x16snorm(a, b)
-}
-
-fn pocket_cell(config: &SimConfig, slot: usize, genome: &GenomeEntry) -> Cell {
-    let unit = |id, stream| pocket_unit(config, id, stream);
-    let g = config.grid_size as f32;
-    let pocket = unit(slot / POCKET_CELLS, STREAM_POCKET);
-    let own = unit(slot, STREAM_CELL);
-
-    // Uniform disc at roughly unit density: pocket cells touch but do not overlap.
-    let pocket_radius =
-        (POCKET_CELLS as f32 / std::f32::consts::PI).sqrt() * config.cell_diameter_texels;
-    let radius = pocket_radius * own[0].sqrt();
-    let (sin, cos) = (std::f32::consts::TAU * own[1]).sin_cos();
-    let pos = [pocket[0] * g + radius * cos, pocket[1] * g + radius * sin].map(|v| wrap(v, g));
-
-    // Pocket mates share a heading up to +-0.3 rad, so they start out cohesive.
-    let (sin, cos) = (std::f32::consts::TAU * pocket[2] + 0.6 * (own[2] - 0.5)).sin_cos();
-    let [r, g, b] = hsv_to_rgb(genome.lineage_id as f32 / 4_294_967_296.0, 0.85, 0.8);
-    Cell {
-        pos,
-        vel: [0.0; 2],
-        polarity: [cos, sin],
-        // +-20% energy and staggered ages de-synchronize the first divisions and deaths.
-        energy: (config.initial_energy * POCKET_ENERGY_BOOST * (0.8 + 0.4 * own[3]))
-            .min(config.max_cell_energy),
-        age: 100.0 * own[2],
-        hidden_packed: std::array::from_fn(|pair| pocket_hidden_pair(config, slot, pair)),
-        traits_packed: genome.traits_packed,
-        lineage_id: genome.lineage_id,
-        flags_color: pack_flags_color(r, g, b, true),
-    }
 }
 
 // ================================================================================================
 // Specimens
 // ================================================================================================
 
-/// Exports every live cell inside the box (texel coordinates, edges included) with its complete
-/// state and genome, and returns how many. Fails if the box contains none.
-///
-/// The box may cross the seam of the torus, either with `bbox_max < bbox_min` or by reaching
-/// outside `[0, grid_size)`; an axis at least `grid_size` long covers the whole world.
+/// Exports every live cell inside the box (texel coordinates, edges included) with its state and
+/// the world's shared `WorldGenome`, and returns how many cells were exported.
 pub fn export_specimen(
     engine: &SimEngine,
     bbox_min: [f32; 2],
@@ -761,11 +478,8 @@ pub fn export_specimen(
             length
         }
     });
-    // A normalized corner makes the export independent of how the caller wrote the box.
     let corner = bbox_min.map(|v| wrap(v, g));
 
-    // Offsets from the box corner are continuous across the seam, so a plain mean of them is the
-    // toroidal centroid.
     let mut centroid = [0.0f64; 2];
     let mut members: Vec<(usize, [f32; 2])> = Vec::new();
     for (slot, cell) in state.cells.iter().enumerate() {
@@ -793,6 +507,7 @@ pub fn export_specimen(
         rnn: state.shape.into(),
     };
     write_container(path, SPECIMEN_MAGIC, &serde_json::to_vec(&meta)?, |body| {
+        body.write_all(state.genome.as_bytes())?;
         for &(slot, offset) in &members {
             let cell = Cell {
                 pos: [offset[0] - centroid[0], offset[1] - centroid[1]],
@@ -800,38 +515,42 @@ pub fn export_specimen(
             };
             body.write_all(bytemuck::bytes_of(&cell))?;
             body.write_all(bytemuck::cast_slice(&hidden_ext_of(&state, slot)))?;
-            body.write_all(bytemuck::cast_slice(&genome_of(&state, slot)))?;
         }
         Ok(())
     })?;
     Ok(members.len())
 }
 
-fn load_specimen(path: &Path) -> Result<(SpecimenMeta, Vec<SpecimenEntry>)> {
-    read_container(
+fn load_specimen(path: &Path) -> Result<(SpecimenMeta, WorldGenome, Vec<SpecimenEntry>)> {
+    let (meta, (genome, entries)) = read_container(
         path,
         SPECIMEN_MAGIC,
         |meta: &SpecimenMeta, body: &mut dyn Read| {
             let shape = meta.rnn.shape()?;
-            (0..meta.count)
+            let weights: Vec<f32> = read_pods(body, shape.weight_vec4s() as usize * 4)?;
+            let genome = WorldGenome {
+                format_version: GENOME_FORMAT_VERSION,
+                rnn_hidden: shape.hidden(),
+                rnn_fan_in: shape.fan_in(),
+                weights,
+            };
+            genome.validate(shape)?;
+            let entries = (0..meta.count)
                 .map(|_| {
                     Ok(SpecimenEntry {
                         cell: read_pod(body)?,
                         hidden_ext: read_pods(body, shape.hidden_ext_words() as usize)?,
-                        weights: read_pods(body, shape.weight_words() as usize)?,
                     })
                 })
-                .collect()
+                .collect::<Result<Vec<_>>>()?;
+            Ok((genome, entries))
         },
-    )
+    )?;
+    Ok((meta, genome, entries))
 }
 
-/// Adds a specimen to the running world, centred on `target_center` (wrapped onto the torus), and
-/// returns the number of cells placed.
-///
-/// Cells go into free slots; once those run out they replace the lowest-energy residents. Resident
-/// cells at the landing site are not cleared, and the morphogen fields are left as they are.
-/// Offsets and velocities are rescaled if the two worlds use different cell diameters.
+/// Adds a specimen to the running world, centred on `target_center` (wrapped onto the torus),
+/// applies its shared `WorldGenome`, and returns the number of cells placed.
 pub fn transplant_specimen(
     engine: &mut SimEngine,
     path: &Path,
@@ -841,7 +560,7 @@ pub fn transplant_specimen(
         target_center.iter().all(|v| v.is_finite()),
         "target centre {target_center:?} is not finite"
     );
-    let (meta, specimen) = load_specimen(path)?;
+    let (meta, genome, specimen) = load_specimen(path)?;
     ensure!(
         meta.rnn.shape()? == engine.rnn_shape(),
         "the specimen has {}, but this world uses {}",
@@ -857,6 +576,7 @@ pub fn transplant_specimen(
         meta.cell_diameter_texels
     );
     let mut state = engine.download_state();
+    state.genome = genome;
 
     let (residents, mut targets): (Vec<usize>, Vec<usize>) =
         (0..state.cells.len()).partition(|&slot| is_alive(&state.cells[slot]));
@@ -880,7 +600,6 @@ pub fn transplant_specimen(
             ..entry.cell
         };
         set_hidden_ext(&mut state, slot, &entry.hidden_ext);
-        set_genome(&mut state, slot, &entry.weights);
         state.cell_ids[slot] = fresh_cell_id(state.tick, slot as u32);
         placed += 1;
     }
@@ -894,10 +613,8 @@ pub fn transplant_specimen(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::InitMode;
     use crate::gpu::GpuContext;
 
-    /// Every hardware GPU of this machine (empty on GPU-less CI, where GPU tests pass vacuously).
     fn gpus() -> Vec<GpuContext> {
         (0..GpuContext::list_adapters().len())
             .filter_map(|i| GpuContext::new_headless(i).ok())
@@ -908,7 +625,6 @@ mod tests {
         SimEngine::new(gpu.device.clone(), gpu.queue.clone(), cfg).unwrap()
     }
 
-    /// Odd `max_cells` gives unequal weight shards; non-default floats test the JSON round trip.
     fn small() -> SimConfig {
         SimConfig {
             seed: 0xDEAD_BEEF_1234_5678,
@@ -922,7 +638,6 @@ mod tests {
         }
     }
 
-    /// A directory that is removed again when the test ends.
     struct TempDir(PathBuf);
 
     impl TempDir {
@@ -967,13 +682,13 @@ mod tests {
             let path = dir.file("nested/run.flf");
             let meta = save_checkpoint(&sim, &gpu.info.name, "render-hash", &path).unwrap();
             assert_eq!(meta.state_hash, hex(sim.compute_state_hash()));
+            assert_eq!(meta.genome_hash, sim.genome().hash());
             assert_eq!(meta.compute_shader_hash, sim.shader_hash());
             assert_eq!(meta.live_count, sim.read_stats().live_count);
             assert_eq!((meta.tick, meta.seed), (120, small().seed));
             let files = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
             assert_eq!(files, 1, "temporary file left behind");
 
-            // Fresh engines: one of the same size, one that has to reallocate.
             let other_size = SimConfig {
                 grid_size: 256,
                 max_cells: 30_000,
@@ -1023,7 +738,6 @@ mod tests {
                     "world changed by a failed load"
                 );
             };
-            // Header only: the metadata is intact, the state is not.
             rejects(&bytes[..header]);
             let peeked = read_checkpoint_meta(&damaged).unwrap();
             assert_eq!(peeked.state_hash, meta.state_hash);
@@ -1039,110 +753,34 @@ mod tests {
     }
 
     #[test]
-    fn representatives_cover_lineages_before_repeating_them() {
-        let cell = |lineage_id, energy, alive| Cell {
-            lineage_id,
-            energy,
-            flags_color: if alive { ALIVE_BIT } else { 0 },
-            ..Cell::zeroed()
-        };
-        let cells = [
-            cell(7, 1.0, true),
-            cell(7, 3.0, true),
-            cell(9, 4.0, true),
-            cell(7, 2.0, true),
-            cell(5, 9.0, false),
-            cell(8, 4.5, true),
-        ];
-        // Lineage 7 is the largest, then the singletons by energy, then 7 again.
-        assert_eq!(select_representatives(&cells, 10), [1, 5, 2, 3, 0]);
-        assert_eq!(select_representatives(&cells, 2), [1, 5]);
-    }
-
-    #[test]
-    fn genome_bank_seeds_a_living_world() {
-        let dir = TempDir::new("bank");
-        for gpu in gpus() {
-            let mut source = engine(&gpu, small());
-            source.step(150);
-            let path = dir.file("elite.flgb");
-            assert_eq!(export_genome_bank(&source, 500, &path).unwrap(), 500);
-            let (meta, genomes) = load_genome_bank(&path).unwrap();
-            assert_eq!((meta.count, meta.source_tick), (500, 150));
-            assert_eq!(genomes.len(), 500);
-
-            // Every entry is the unscrambled genome of its cell.
-            let state = source.download_state();
-            let slots = select_representatives(&state.cells, 500);
-            let lo = source.weights_half_slots() as usize;
-            assert!(slots.iter().any(|&s| s < lo) && slots.iter().any(|&s| s >= lo));
-            for (&slot, entry) in slots.iter().zip(&genomes) {
-                assert_eq!(entry.lineage_id, state.cells[slot].lineage_id);
-                assert_eq!(entry.traits_packed, state.cells[slot].traits_packed);
-                for (word, &value) in entry.weights.iter().enumerate() {
-                    let stored = if slot < lo {
-                        state.weights_lo[word * lo + slot]
-                    } else {
-                        state.weights_hi[word * (20_001 - lo) + slot - lo]
-                    };
-                    assert_eq!(value, stored);
-                }
-            }
-
-            // 15,000 cells reach into the second weight shard; 1,250 pockets cycle the bank.
-            let cfg = SimConfig {
-                seed: 7,
-                init_mode: InitMode::GenomeBank,
-                grid_size: 256,
-                initial_pop: 15_000,
-                ..small()
-            };
-            let mut sim = engine(&gpu, cfg.clone());
-            sim.step(10);
-            assert_eq!(
-                seed_engine_from_genome_bank(&mut sim, &genomes).unwrap(),
-                15_000
-            );
-            assert_eq!(sim.tick(), 0);
-            let seeded = sim.download_state();
-            assert_eq!(live(&seeded).len(), 15_000);
-            assert_eq!(seeded.stats.live_count, 15_000);
-            for slot in [0, 11, 12, 6_000, 10_000, 10_001, 14_999] {
-                let genome = &genomes[slot / 12 % 500];
-                assert_eq!(genome_of(&seeded, slot), genome.weights, "slot {slot}");
-                assert_eq!(seeded.cells[slot].traits_packed, genome.traits_packed);
-            }
+    fn legacy_checkpoint_versions_are_rejected() {
+        let dir = TempDir::new("legacy-v3");
+        let gpu = &gpus()[0];
+        let sim = engine(gpu, small());
+        let path = dir.file("v4.flf");
+        let meta = save_checkpoint(&sim, "", "", &path).unwrap();
+        for old_ver in [1u32, 2, 3] {
+            let mut json_val = serde_json::to_value(&meta).unwrap();
+            json_val["format_version"] = old_ver.into();
+            let json = serde_json::to_vec(&json_val).unwrap();
+            let old_path = dir.file(&format!("v{old_ver}.flf"));
+            write_container(&old_path, CHECKPOINT_MAGIC, &json, |_| Ok(())).unwrap();
+            let err = format!("{:#}", read_checkpoint_meta(&old_path).unwrap_err());
             assert!(
-                seeded
-                    .cells
-                    .iter()
-                    .all(|c| c.pos.iter().all(|v| (0.0..256.0).contains(v)))
+                err.contains("unsupported format version"),
+                "expected legacy rejection for v{old_ver}, got: {err}"
             );
-            let hash = sim.compute_state_hash();
-
-            sim.step(50);
-            let stats = sim.read_stats();
-            assert_eq!(stats.non_finite_count, 0);
-            assert!(stats.live_count > 5_000, "{} survived", stats.live_count);
-
-            // Seeding is a pure function of config and bank.
-            let mut again = engine(&gpu, cfg);
-            seed_engine_from_genome_bank(&mut again, &genomes).unwrap();
-            assert_eq!(again.compute_state_hash(), hash);
-            assert!(seed_engine_from_genome_bank(&mut again, &[]).is_err());
-            assert_eq!(again.compute_state_hash(), hash);
         }
     }
 
     #[test]
-    fn specimen_transplant_preserves_shape_state_and_genomes() {
+    fn specimen_transplant_preserves_shape_state_and_genome() {
         let dir = TempDir::new("specimen");
         for gpu in gpus() {
             let mut source = engine(&gpu, small());
             source.step(60);
             let path = dir.file("organism.flsp");
             let g = 136.0f32;
-            // A 20x20 box straddling both seams, given in both supported notations.
             let count = export_specimen(&source, [126.0, 126.0], [10.0, 10.0], &path).unwrap();
             let bytes = std::fs::read(&path).unwrap();
             assert_eq!(&bytes[..4], b"FLSP");
@@ -1169,7 +807,6 @@ mod tests {
             );
             target.step(10);
             let before = live(&target.download_state()).len();
-            // Near the seam of the target world, so the specimen wraps there too.
             let center = [2.0, 250.0];
             assert_eq!(
                 transplant_specimen(&mut target, &path, center).unwrap(),
@@ -1177,22 +814,21 @@ mod tests {
             );
             assert_eq!(target.tick(), 10);
             let after = target.download_state();
+            assert_eq!(after.genome, state.genome);
             assert_eq!(live(&after).len(), before + count);
             assert_eq!(after.stats.live_count as usize, before + count);
 
-            // Signed toroidal difference.
             let diff = |a: f32, b: f32, g: f32| (a - b + 1.5 * g).rem_euclid(g) - 0.5 * g;
             let placed: Vec<usize> = members
                 .iter()
                 .map(|&i| {
-                    let weights = genome_of(&state, i);
                     let cell = &state.cells[i];
                     live(&after)
                         .into_iter()
                         .find(|&j| {
                             after.cells[j].hidden_packed == cell.hidden_packed
                                 && after.cells[j].energy == cell.energy
-                                && genome_of(&after, j) == weights
+                                && after.cells[j].age == cell.age
                         })
                         .expect("specimen cell missing from the target world")
                 })
@@ -1239,7 +875,6 @@ mod tests {
             source.step(60);
             let state = source.download_state();
 
-            // A checkpoint switches a running world to its own network size.
             let path = dir.file("run.flf");
             let meta = save_checkpoint(&source, &gpu.info.name, "", &path).unwrap();
             assert_eq!(meta.state_hash, hex(source.compute_state_hash()));
@@ -1250,45 +885,27 @@ mod tests {
             source.step(20);
             assert_eq!(sim.compute_state_hash(), source.compute_state_hash());
 
-            // Banks and specimens need a world with the same network, and say so otherwise.
             sim.upload_state(&state).unwrap();
-            let (bank, specimen) = (dir.file("a.flgb"), dir.file("a.flsp"));
-            export_genome_bank(&sim, 200, &bank).unwrap();
+            let specimen = dir.file("a.flsp");
             let count = export_specimen(&sim, [10.0, 10.0], [40.0, 40.0], &specimen).unwrap();
-            let (_, genomes) = load_genome_bank(&bank).unwrap();
             let mut other = engine(&gpu, small());
             let untouched = other.compute_state_hash();
-            for error in [
-                seed_engine_from_genome_bank(&mut other, &genomes).unwrap_err(),
-                transplant_specimen(&mut other, &specimen, [5.0, 5.0]).unwrap_err(),
-            ] {
-                assert!(error.to_string().contains("24 neurons"), "{error}");
-            }
+            let err = transplant_specimen(&mut other, &specimen, [5.0, 5.0]).unwrap_err();
+            assert!(err.to_string().contains("24 neurons"), "{err}");
             assert_eq!(other.compute_state_hash(), untouched);
 
-            seed_engine_from_genome_bank(&mut sim, &genomes).unwrap();
-            let seeded = sim.download_state();
-            let slots = select_representatives(&state.cells, 200);
-            for slot in [0, 13, 8_999] {
-                let original = slots[slot / POCKET_CELLS % 200];
-                assert_eq!(genome_of(&seeded, slot), genome_of(&state, original));
-                assert_ne!(hidden_ext_of(&seeded, slot), [0; 8]);
-            }
-            let placed = transplant_specimen(&mut sim, &specimen, [5.0, 5.0]).unwrap();
+            let mut target = engine(&gpu, SimConfig { seed: 99, ..cfg });
+            let placed = transplant_specimen(&mut target, &specimen, [5.0, 5.0]).unwrap();
             assert_eq!(placed, count);
-            let after = sim.download_state();
-            let (_, entries) = load_specimen(&specimen).unwrap();
+            let after = target.download_state();
+            assert_eq!(after.genome, state.genome);
+            let (_, _, entries) = load_specimen(&specimen).unwrap();
             for (slot, entry) in (9_000..).zip(&entries) {
                 assert_eq!(after.cells[slot].hidden_packed, entry.cell.hidden_packed);
                 assert_eq!(hidden_ext_of(&after, slot), entry.hidden_ext);
-                assert_eq!(genome_of(&after, slot), entry.weights);
-                assert!(live(&state).iter().any(|&i| {
-                    genome_of(&state, i) == entry.weights
-                        && hidden_ext_of(&state, i) == entry.hidden_ext
-                }));
             }
-            sim.step(20);
-            assert_eq!(sim.read_stats().non_finite_count, 0);
+            target.step(20);
+            assert_eq!(target.read_stats().non_finite_count, 0);
         }
     }
 
@@ -1301,85 +918,10 @@ mod tests {
             let saved =
                 save_checkpoint(&engine(gpu, config), "", "", &dir.file("c.flf")).unwrap();
             assert_eq!(saved.config.rnn_fan_in, resolved);
-            // Older files say 0, which used to mean fully connected.
             let mut json = serde_json::to_value(&saved).unwrap();
             json["config"]["rnn_fan_in"] = 0.into();
             let old: CheckpointMeta = serde_json::from_value(json).unwrap();
             assert_eq!(old.config.rnn_fan_in, 40);
-        }
-    }
-
-    /// Version 2 checkpoints have no cell ids. Version 1 files also have no network size in their
-    /// metadata and no `hidden_ext` section.
-    #[test]
-    fn older_files_load() {
-        let dir = TempDir::new("old");
-        let without_network = |meta: serde_json::Value| {
-            let mut meta = meta;
-            meta["format_version"] = 1.into();
-            for fields in ["", "config"] {
-                let object = if fields.is_empty() { &mut meta } else { &mut meta[fields] };
-                if let Some(object) = object.as_object_mut() {
-                    object.remove("rnn_hidden");
-                    object.remove("rnn_fan_in");
-                }
-            }
-            serde_json::to_vec(&meta).unwrap()
-        };
-        for gpu in gpus() {
-            let mut source = engine(&gpu, small());
-            source.step(30);
-            let state = source.download_state();
-            let mut meta = save_checkpoint(&source, "", "", &dir.file("new.flf")).unwrap();
-            meta.state_hash = state_hash(&state, 2);
-            meta.format_version = 2;
-            let mut sim = engine(&gpu, SimConfig { rnn_hidden: 16, ..small() });
-
-            for version in [1, 2] {
-                let old = dir.file(&format!("v{version}.flf"));
-                let json = if version == 1 {
-                    without_network(serde_json::to_value(&meta).unwrap())
-                } else {
-                    serde_json::to_vec(&meta).unwrap()
-                };
-                write_container(&old, CHECKPOINT_MAGIC, &json, |body| {
-                    body.write_all(&state.tick.to_le_bytes())?;
-                    body.write_all(bytemuck::bytes_of(&state.stats))?;
-                    let sections = state_sections(&state);
-                    let stored = || (0..8).filter(|&i| version == 2 || i != 3).map(|i| sections[i]);
-                    for (len, _) in stored() {
-                        body.write_all(&(len as u32).to_le_bytes())?;
-                    }
-                    for (_, bytes) in stored() {
-                        body.write_all(bytes)?;
-                    }
-                    Ok(())
-                })
-                .unwrap();
-                load_checkpoint(&mut sim, &old).unwrap();
-                assert_eq!(sim.rnn_shape(), RnnShape::default());
-                let loaded = sim.download_state();
-                assert_eq!(state_hash(&loaded, 2), meta.state_hash);
-                let distinct: std::collections::HashSet<_> = loaded.cell_ids.iter().collect();
-                assert!(distinct.len() > loaded.cells.len() - 5);
-            }
-
-            // The payload of banks did not change for the default network, only the header.
-            let (bank, old_bank) = (dir.file("v2.flgb"), dir.file("v1.flgb"));
-            export_genome_bank(&source, 50, &bank).unwrap();
-            let (bank_meta, genomes) = load_genome_bank(&bank).unwrap();
-            let json = without_network(serde_json::to_value(&bank_meta).unwrap());
-            write_container(&old_bank, GENOME_BANK_MAGIC, &json, |body| {
-                for genome in &genomes {
-                    body.write_all(bytemuck::bytes_of(&genome.traits_packed))?;
-                    body.write_all(&genome.lineage_id.to_le_bytes())?;
-                    body.write_all(bytemuck::cast_slice(&genome.weights))?;
-                }
-                Ok(())
-            })
-            .unwrap();
-            let (_, loaded) = load_genome_bank(&old_bank).unwrap();
-            assert_eq!(seed_engine_from_genome_bank(&mut sim, &loaded).unwrap(), 9_000);
         }
     }
 
@@ -1406,7 +948,6 @@ mod tests {
             let after = sim.download_state();
             assert_eq!(after.stats.live_count, 9_001);
             assert_eq!(live(&after).len(), 9_001);
-            // 11 free slots, everything else evicts residents from the low-energy end.
             let replaced: Vec<usize> = (0..8_990)
                 .filter(|&i| after.cells[i].pos != before.cells[i].pos)
                 .collect();

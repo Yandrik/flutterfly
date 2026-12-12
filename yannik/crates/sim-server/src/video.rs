@@ -9,9 +9,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sim_core::config::{CameraState, RenderConfig, RenderMode, SimConfig};
 use sim_core::{
-    EVAL_MAP_SIZE, EvalMapExtractor, GpuContext, SimEngine, SimRenderer, export_genome_bank,
-    export_specimen, load_checkpoint, load_genome_bank, read_checkpoint_meta, save_checkpoint,
-    seed_engine_from_genome_bank, transplant_specimen,
+    EVAL_MAP_SIZE, EvalMapExtractor, GpuContext, SimEngine, SimRenderer, WorldGenome,
+    export_specimen, load_checkpoint, read_checkpoint_meta, save_checkpoint, transplant_specimen,
 };
 use tracing::{info, warn};
 
@@ -413,7 +412,7 @@ pub struct BreedHeroArgs {
     pub copies: u32,
     pub seed: Option<u64>,
     pub warmup_ticks: u32,
-    pub genome_bank: Option<PathBuf>,
+    pub genome: Option<PathBuf>,
 }
 
 /// Build a constant-density Hero SimConfig scaled from `base` onto `grid_size` & `target_pop`.
@@ -476,13 +475,13 @@ pub fn breed_hero_cli(args: BreedHeroArgs) -> Result<usize> {
     hero_cfg.validate()?;
 
     let gpu = GpuContext::new_headless(args.gpu)?;
-    let mut engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), hero_cfg.clone())?;
-
-    if let Some(bank_path) = &args.genome_bank {
-        let (_meta, genomes) = load_genome_bank(bank_path)?;
-        let seeded = seed_engine_from_genome_bank(&mut engine, &genomes)?;
-        info!(bank = ?bank_path, seeded, "Seeded hero background from genome bank");
-    }
+    let mut engine = if let Some(genome_path) = &args.genome {
+        let genome = WorldGenome::load_json(genome_path)?;
+        info!(genome = ?genome_path, hash = %genome.hash(), "Loaded shared world genome for hero");
+        SimEngine::new_with_genome(gpu.device.clone(), gpu.queue.clone(), hero_cfg.clone(), genome)?
+    } else {
+        SimEngine::new(gpu.device.clone(), gpu.queue.clone(), hero_cfg.clone())?
+    };
 
     let centers = specimen_ring_centers(hero_cfg.grid_size, args.copies);
     let mut total_transplanted = 0usize;
@@ -546,25 +545,24 @@ pub struct HeadlessRunArgs {
     pub save_checkpoint: bool,
     pub keep_last_checkpoints: usize,
     pub save_preview_png: bool,
-    pub genome_bank: Option<PathBuf>,
-    pub export_genome_bank: Option<PathBuf>,
-    pub export_genome_count: usize,
+    pub genome: Option<PathBuf>,
+    pub export_genome: Option<PathBuf>,
     pub early_stop_pop_frac: f32,
 }
 
 /// Run a deterministic headless trial, dumping 256x256 `.flm` eval maps + `metrics.jsonl`
-/// + periodic macro PNGs + rolling checkpoints + optional genome bank I/O (for Milestone 3).
+/// + periodic macro PNGs + rolling checkpoints + optional shared `WorldGenome` I/O.
 pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
     std::fs::create_dir_all(&args.out_dir)?;
     let cfg = args.network.apply(resolve_preset(&args.preset, args.seed)?)?;
     let gpu = GpuContext::new_headless(args.gpu)?;
-    let mut engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), cfg.clone())?;
-
-    if let Some(bank_path) = &args.genome_bank {
-        let (_meta, genomes) = load_genome_bank(bank_path)?;
-        let seeded = seed_engine_from_genome_bank(&mut engine, &genomes)?;
-        info!(bank = ?bank_path, seeded, "Seeded trial from genome bank");
-    }
+    let mut engine = if let Some(genome_path) = &args.genome {
+        let genome = WorldGenome::load_json(genome_path)?;
+        info!(genome = ?genome_path, hash = %genome.hash(), "Loaded shared world genome");
+        SimEngine::new_with_genome(gpu.device.clone(), gpu.queue.clone(), cfg.clone(), genome)?
+    } else {
+        SimEngine::new(gpu.device.clone(), gpu.queue.clone(), cfg.clone())?
+    };
 
     let mut eval_extractor = EvalMapExtractor::new(gpu.device.clone(), gpu.queue.clone())?;
     let need_renderer = args.save_preview_png || args.macro_interval > 0;
@@ -697,11 +695,10 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
         save_checkpoint(&engine, &gpu.info.name, &render_hash, &ckpt_path)?;
     }
 
-    if let Some(bank_out) = &args.export_genome_bank {
+    if let Some(genome_out) = &args.export_genome {
         if early_stopped_reason.is_none() {
-            if let Ok(n) = export_genome_bank(&engine, args.export_genome_count.max(1), bank_out) {
-                info!(path = ?bank_out, genomes = n, "Exported elite genome bank");
-            }
+            engine.genome().save_json(genome_out)?;
+            info!(path = ?genome_out, hash = %engine.genome().hash(), "Exported shared world genome");
         }
     }
 

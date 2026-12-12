@@ -12,8 +12,6 @@ pub const RNN_OUTPUTS: u32 = 16;
 /// keep the rest in a separate buffer; see `rnn::RnnShape` for the sizes that follow from it.
 pub const CELL_HIDDEN: u32 = 8;
 
-pub const WEIGHT_SCALE: f32 = 4.0;
-
 /// Fixed-point integer scaling factor for deterministic atomicAdd scatter.
 pub const FIXED_SCALE: f32 = 1024.0;
 
@@ -254,7 +252,7 @@ impl SimUniforms {
             coarse_size: cfg.grid_size / 8,
             max_cells: cfg.max_cells,
 
-            weights_half_slots: cfg.max_cells.div_ceil(2),
+            weights_half_slots: 0,
             tick,
             seed_lo,
             seed_hi,
@@ -325,9 +323,9 @@ impl SimUniforms {
             crowd_repulsion: cfg.crowd_repulsion,
 
             emit_strength: cfg.emit_strength,
-            mutations_per_genome: cfg.mutations_per_genome,
-            mutation_step_i8: cfg.mutation_step_i8,
-            trait_mutation_sigma: cfg.trait_mutation_sigma,
+            mutations_per_genome: 0.0,
+            mutation_step_i8: 0.0,
+            trait_mutation_sigma: 0.0,
 
             epigenetic_asym_sigma: cfg.epigenetic_asym_sigma,
             lineage_drift_prob: cfg.lineage_drift_prob,

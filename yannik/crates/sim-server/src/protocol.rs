@@ -227,7 +227,7 @@ impl From<&SimConfig> for PhysicsSnapshot {
             lenia_strength: c.lenia_strength,
             oasis_power: c.oasis_power,
             ambient_energy: c.ambient_energy,
-            mutations_per_genome: c.mutations_per_genome,
+            mutations_per_genome: 0.0,
         }
     }
 }

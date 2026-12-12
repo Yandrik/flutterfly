@@ -1,23 +1,25 @@
-//! Size and wiring of the per-cell network, and the WGSL that is generated from it.
+//! Size and wiring of the shared developmental network, and the WGSL that is generated from it.
 //!
-//! The network is `24 inputs -> H leaky tanh -> 16 outputs` with int8 weights. Neurons are handled
-//! four at a time ("groups"), matching the four weights in a word and the `vec4` ALU. Each neuron
-//! listens to `fan_in` neurons, i.e. `fan_in / 4` whole groups.
+//! Every cell in the world executes the same `RNN_INPUTS -> H leaky tanh -> RNN_OUTPUTS` network
+//! with full-`f32` weights stored in a single uniform buffer (`WorldWeights`, <= 32 KiB even at 64
+//! dense neurons). Neurons are handled four at a time ("groups"), matching `vec4<f32>` ALU lanes.
 //!
-//! Sizes are baked into the shaders as fully unrolled code instead of being read from a uniform:
-//! that keeps the hidden state in registers and every weight address a compile-time offset. Changing
-//! the shape therefore recompiles the pipelines and reallocates the genomes.
+//! Sizes are baked into the shaders as fully unrolled code so hidden activations live in registers
+//! and every weight index is a compile-time constant. Changing the shape recompiles the pipelines
+//! and reallocates the uniform buffer and `hidden_ext`.
 
 use anyhow::{Context, Result, ensure};
 
-use crate::layout::{CELL_HIDDEN, RNN_INPUTS, RNN_OUTPUTS, WEIGHT_SCALE};
+use crate::layout::{CELL_HIDDEN, RNN_INPUTS, RNN_OUTPUTS};
 
 /// Largest network the single-pass shader supports.
 pub const MAX_RNN_HIDDEN: u32 = 64;
 /// Default fan-in; networks up to this size are fully connected.
 const DEFAULT_FAN_IN: u32 = 32;
+/// WebGPU guaranteed minimum `max_uniform_buffer_binding_size` (64 KiB).
+pub const MAX_UNIFORM_BYTES: u32 = 65_536;
 
-/// Word rows of one genome, in order.
+/// `vec4<f32>` row offsets of one shared genome, in order.
 pub(crate) struct Offsets {
     pub(crate) w_rec: u32,
     pub(crate) b_h: u32,
@@ -35,7 +37,7 @@ pub struct RnnShape {
 }
 
 impl Default for RnnShape {
-    /// The original fixed network; also the shape of files that predate configurable sizes.
+    /// Default network shape for Commit B (will move to 16 in Commit D).
     fn default() -> Self {
         Self {
             hidden: CELL_HIDDEN,
@@ -65,7 +67,13 @@ impl RnnShape {
             (4..=hidden).contains(&fan_in) && fan_in % 4 == 0,
             "rnn_fan_in ({fan_in}) must be 0 (automatic) or a multiple of 4 in [4, rnn_hidden = {hidden}]"
         );
-        Ok(Self { hidden, fan_in })
+        let shape = Self { hidden, fan_in };
+        let bytes = shape.weight_vec4s() * 16;
+        ensure!(
+            bytes <= MAX_UNIFORM_BYTES,
+            "{shape} needs {bytes} bytes of shared weights, exceeding {MAX_UNIFORM_BYTES}"
+        );
+        Ok(shape)
     }
 
     pub fn hidden(self) -> u32 {
@@ -76,8 +84,8 @@ impl RnnShape {
         self.fan_in
     }
 
-    /// Packed `u32` words per genome (four int8 weights each).
-    pub fn weight_words(self) -> u32 {
+    /// Number of `vec4<f32>` entries in the shared `WorldWeights` uniform buffer.
+    pub fn weight_vec4s(self) -> u32 {
         self.offsets().total
     }
 
@@ -155,22 +163,26 @@ fn join(items: impl IntoIterator<Item = String>, separator: &str) -> String {
     items.into_iter().collect::<Vec<_>>().join(separator)
 }
 
+fn input_field(index: u32) -> char {
+    (b'a' + index as u8) as char
+}
+
 fn apply_block(shape: RnnShape) -> String {
     format!(
         "{BEGIN}{NOTE}\
-         const WEIGHT_WORDS: u32 = {}u;\n\
          // Groups of four neurons kept in `hidden_ext` (the first two live in `Cell`).\n\
          const EXT_GROUPS: u32 = {}u;\n",
-        shape.weight_words(),
         shape.hidden_ext_words() / 2,
     )
 }
 
 fn sense_block(shape: RnnShape) -> String {
     let (hidden, groups, taps) = (shape.hidden, shape.groups(), shape.taps());
+    let in_groups = RNN_INPUTS / 4;
+    let out_groups = RNN_OUTPUTS / 4;
     let at = shape.offsets();
-    // Sums over more neurons get proportionally smaller weights, which keeps the drive of randomly
-    // initialized networks (and the effect of one mutation step relative to it) independent of size.
+    // Sums over more neurons get proportionally smaller weights, keeping random drive independent
+    // of network width.
     let gain = |n: u32| (CELL_HIDDEN as f32 / n as f32).sqrt();
 
     let mut s = format!("{BEGIN}{NOTE}");
@@ -179,10 +191,11 @@ fn sense_block(shape: RnnShape) -> String {
         s.push('\n');
     };
     line(format!(
-        "// 24 inputs -> {hidden} leaky tanh (fan-in {}) -> 16 outputs, {} words per genome.",
+        "// {RNN_INPUTS} inputs -> {hidden} leaky tanh (fan-in {}) -> {RNN_OUTPUTS} outputs, {} vec4<f32> shared weights.",
         shape.fan_in, at.total
     ));
     for (name, value) in [
+        ("WEIGHT_VEC4S", at.total),
         ("W_IN", 0),
         ("W_REC", at.w_rec),
         ("B_H", at.b_h),
@@ -195,25 +208,21 @@ fn sense_block(shape: RnnShape) -> String {
     line(format!("const GAIN_REC: f32 = {:?};", gain(shape.fan_in)));
     line(format!("const GAIN_OUT: f32 = {:?};\n", gain(hidden)));
 
-    // Unpacking dominates larger networks: converting the raw integers and scaling each finished sum
-    // once is about 25% faster than normalizing every weight. The results differ in the last bit, so
-    // the smallest network keeps the original arithmetic and with it bit-exact replays of old runs.
-    line("// Four weights; one word of all genomes is contiguous, so neighbouring threads share".into());
-    line("// cache lines.".into());
-    line("fn w4(word: u32, local: u32) -> vec4<f32> {".into());
-    let (open, close) = if hidden == CELL_HIDDEN {
-        line(format!(
-            "    return unpack4x8snorm(weights[word * shard.count + local]) * {WEIGHT_SCALE:?};"
-        ));
-        ("", "")
-    } else {
-        line("    return vec4<f32>(unpack4xI8(weights[word * shard.count + local]));".into());
-        ("SCALE * (", ")")
-    };
+    line("struct WorldWeights {".into());
+    line("    w: array<vec4<f32>, WEIGHT_VEC4S>,".into());
     line("}\n".into());
-    if hidden != CELL_HIDDEN {
-        line(format!("const SCALE: f32 = {WEIGHT_SCALE:?} / 127.0;\n"));
-    }
+
+    line("fn w4(word: u32) -> vec4<f32> {".into());
+    line("    return world_weights.w[word];".into());
+    line("}\n".into());
+
+    line("struct Inputs {".into());
+    let fields = join(
+        (0..in_groups).map(|i| format!("{}: vec4<f32>", input_field(i))),
+        ", ",
+    );
+    line(format!("    {fields},"));
+    line("}\n".into());
 
     line("struct Hidden {".into());
     (0..groups).for_each(|g| line(format!("    v{g}: vec4<f32>,")));
@@ -265,61 +274,48 @@ fn sense_block(shape: RnnShape) -> String {
 
     line("// Input drive of neuron `n`; `r*` are the groups it listens to.".into());
     line(format!(
-        "fn hidden_drive(n: u32, local: u32, x: Inputs, {}) -> f32 {{",
+        "fn hidden_drive(n: u32, x: Inputs, {}) -> f32 {{",
         args(taps, "r")
     ));
-    line(format!("    let i = W_IN + n * {}u;", RNN_INPUTS / 4));
+    line(format!("    let i = W_IN + n * {in_groups}u;"));
     line(format!("    let r = W_REC + n * {taps}u;"));
-    let inputs = (0u32..)
-        .zip(["a", "b", "c", "d", "e", "f"])
-        .map(|(i, c)| format!("dot(w4({}, local), x.{c})", word("i", i)));
-    let recurrent = (0..taps).map(|t| format!("dot(w4({}, local), r{t})", word("r", t)));
+    let inputs = (0..in_groups).map(|i| format!("dot(w4({}), x.{})", word("i", i), input_field(i)));
+    let recurrent = (0..taps).map(|t| format!("dot(w4({}), r{t})", word("r", t)));
     line(format!(
         "    return {};",
         join(inputs.chain(recurrent), "\n        + ")
     ));
     line("}\n".into());
 
-    line(format!(
-        "fn output(o: u32, local: u32, {}) -> f32 {{",
-        args(groups, "h")
-    ));
+    line(format!("fn output(o: u32, {}) -> f32 {{", args(groups, "h")));
     line(format!("    let i = W_OUT + o * {groups}u;"));
-    let terms = (0..groups).map(|g| format!("dot(w4({}, local), h{g})", word("i", g)));
+    let terms = (0..groups).map(|g| format!("dot(w4({}), h{g})", word("i", g)));
     line(format!("    return {};", join(terms, "\n        + ")));
     line("}\n".into());
 
     line("struct Thought {".into());
     line("    h: Hidden,".into());
     line("    activity: f32,  // mean |dh|".into());
-    for (i, what) in [
-        "thrust, chemotaxis E, U, M0",
-        "chemotaxis M3, M6, chirality, emit M0",
-        "emit M1..M4",
-        "emit M5..M7, division drive",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        line(format!("    y{i}: vec4<f32>,  // {what}"));
+    for y in 0..out_groups {
+        line(format!("    y{y}: vec4<f32>,"));
     }
     line("}\n".into());
 
-    line("fn think(x: Inputs, h: Hidden, local: u32) -> Thought {".into());
+    line("fn think(x: Inputs, h: Hidden) -> Thought {".into());
     (0..groups).for_each(|g| line(format!("    let r{g} = h.v{g} * GAIN_REC;")));
     for g in 0..groups {
         let sources = join(shape.sources(g).iter().map(|s| format!("r{s}")), ", ");
         let drives = (g * 4..g * 4 + 4)
-            .map(|n| format!("        hidden_drive({n}u, local, x, {sources}),\n"));
+            .map(|n| format!("        hidden_drive({n}u, x, {sources}),\n"));
         line(format!(
-            "    let z{g} = act({open}w4({}, local) + vec4<f32>(\n{}    ){close});",
+            "    let z{g} = act(w4({}) + vec4<f32>(\n{}    ));",
             word("B_H", g),
             join(drives, "")
         ));
     }
     for g in 0..groups {
         line(format!(
-            "    let d{g} = (1.0 / (1.0 + exp(-{open}w4({}, local){close}))) * (z{g} - h.v{g});",
+            "    let d{g} = (1.0 / (1.0 + exp(-w4({})))) * (z{g} - h.v{g});",
             word("B_LEAK", g)
         ));
     }
@@ -333,10 +329,10 @@ fn sense_block(shape: RnnShape) -> String {
     ));
     (0..groups).for_each(|g| line(format!("    let h{g} = t.h.v{g} * GAIN_OUT;")));
     let state = join((0..groups).map(|g| format!("h{g}")), ", ");
-    for y in 0..RNN_OUTPUTS / 4 {
-        let outputs = (y * 4..y * 4 + 4).map(|o| format!("        output({o}u, local, {state}),\n"));
+    for y in 0..out_groups {
+        let outputs = (y * 4..y * 4 + 4).map(|o| format!("        output({o}u, {state}),\n"));
         line(format!(
-            "    t.y{y} = {open}w4({}, local) + vec4<f32>(\n{}    ){close};",
+            "    t.y{y} = w4({}) + vec4<f32>(\n{}    );",
             word("B_OUT", y),
             join(outputs, "")
         ));
@@ -357,20 +353,18 @@ mod tests {
     fn shape_limits_and_defaults() {
         let default = RnnShape::default();
         assert_eq!(RnnShape::new(8, 0).unwrap(), default);
-        assert_eq!((default.weight_words(), default.hidden_ext_words()), (104, 0));
+        assert_eq!((default.weight_vec4s(), default.hidden_ext_words()), (104, 0));
         for (hidden, fan_in) in [(32, 32), (40, 32), (64, 32)] {
             assert_eq!(RnnShape::new(hidden, 0).unwrap().fan_in(), fan_in);
         }
         let dense = RnnShape::new(64, 64).unwrap();
-        assert_eq!((dense.fan_in(), dense.weight_words()), (64, 1700));
+        assert_eq!((dense.fan_in(), dense.weight_vec4s()), (64, 1700));
         assert_eq!(dense.hidden_ext_words(), 28);
-        assert_eq!(RnnShape::new(64, 32).unwrap().weight_words(), 1188);
+        assert_eq!(RnnShape::new(64, 32).unwrap().weight_vec4s(), 1188);
+        assert!(dense.weight_vec4s() * 16 <= MAX_UNIFORM_BYTES);
         for (hidden, fan_in) in [(0, 0), (4, 0), (12, 0), (72, 0), (16, 2), (16, 6), (16, 20)] {
             assert!(RnnShape::new(hidden, fan_in).is_err(), "{hidden} {fan_in}");
         }
-        // Genome words double as random streams in lifecycle_apply.wgsl and engine.rs, whose other
-        // streams start at 0x1000.
-        assert!(dense.weight_words() <= 0x1000);
     }
 
     #[test]

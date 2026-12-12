@@ -264,9 +264,9 @@ enum Commands {
         #[arg(long, default_value_t = 120)]
         warmup_ticks: u32,
 
-        /// Optional `.flgb` elite genome bank for background ecosystem cells.
+        /// Optional shared `WorldGenome` JSON path for the hero world.
         #[arg(long)]
-        genome_bank: Option<PathBuf>,
+        genome: Option<PathBuf>,
     },
 
     /// Run a headless seeded trial and dump 256x256 `.flm` eval maps + `metrics.jsonl`.
@@ -314,17 +314,13 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         save_preview_png: bool,
 
-        /// Optional `.flgb` genome bank used to seed this run.
+        /// Optional shared `WorldGenome` JSON path to load into this run.
         #[arg(long)]
-        genome_bank: Option<PathBuf>,
+        genome: Option<PathBuf>,
 
-        /// Optional path to export elite `.flgb` genomes at end of run.
+        /// Optional path to export the run's shared `WorldGenome` JSON at end of run.
         #[arg(long)]
-        export_genome_bank: Option<PathBuf>,
-
-        /// Max genomes to export when `--export-genome-bank` is set.
-        #[arg(long, default_value_t = 1000)]
-        export_genome_count: usize,
+        export_genome: Option<PathBuf>,
 
         /// Early-stop fraction of target_pop after tick 500 (0 = disabled).
         #[arg(long, default_value_t = 0.05)]
@@ -801,7 +797,7 @@ async fn main() -> Result<()> {
             copies,
             seed,
             warmup_ticks,
-            genome_bank,
+            genome,
         } => {
             breed_hero_cli(BreedHeroArgs {
                 specimen,
@@ -814,7 +810,7 @@ async fn main() -> Result<()> {
                 copies,
                 seed,
                 warmup_ticks,
-                genome_bank,
+                genome,
             })?;
             Ok(())
         }
@@ -830,9 +826,8 @@ async fn main() -> Result<()> {
             save_checkpoint,
             keep_last_checkpoints,
             save_preview_png,
-            genome_bank,
-            export_genome_bank,
-            export_genome_count,
+            genome,
+            export_genome,
             early_stop_pop_frac,
         } => run_headless_trial(HeadlessRunArgs {
             preset,
@@ -846,9 +841,8 @@ async fn main() -> Result<()> {
             save_checkpoint,
             keep_last_checkpoints,
             save_preview_png,
-            genome_bank,
-            export_genome_bank,
-            export_genome_count,
+            genome,
+            export_genome,
             early_stop_pop_frac,
         }),
         Commands::RenderCrops {

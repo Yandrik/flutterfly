@@ -8,10 +8,8 @@ use crate::rnn::RnnShape;
 pub enum InitMode {
     /// Uniform random soup across the entire torus (cells3/cells4 style abiotic emergence).
     Uniform,
-    /// Sparse random founders (5k-10k) expanding into clonal colonies for rapid kin selection.
+    /// Sparse random founder pockets expanding into colonies.
     Clonal,
-    /// Seed founders from a saved elite genome bank / specimen list.
-    GenomeBank,
 }
 
 impl InitMode {
@@ -19,7 +17,6 @@ impl InitMode {
         match self {
             Self::Uniform => 0,
             Self::Clonal => 1,
-            Self::GenomeBank => 2,
         }
     }
 }
@@ -188,17 +185,21 @@ pub struct SimConfig {
     /// Morphogen emission amplitude scale.
     pub emit_strength: f32,
 
-    // --- Evolution & mutation ---
-    /// Expected number of weight mutations per genome per division (0.2..1.0 recommended).
-    pub mutations_per_genome: f32,
-    /// Quantized int8 mutation step amplitude (in i8 units, e.g. 6..20).
-    pub mutation_step_i8: f32,
-    /// Trait mutation sigma for affinity & target_density mu_i.
-    pub trait_mutation_sigma: f32,
+    // --- Developmental genome initialization & epigenetics ---
     /// Asymmetric epigenetic hidden-state noise sigma_asym on daughter cell.
     pub epigenetic_asym_sigma: f32,
-    /// Initial random weight scale (fraction of full i8 range, e.g. 0.25).
+    /// Base random weight scale for `WorldGenome::from_seed` (multiplied by 4.0).
     pub init_weight_std: f32,
+    /// Recurrent weight gain multiplier for `WorldGenome::from_seed`.
+    pub init_rec_gain: f32,
+    /// Output weight gain multiplier for `WorldGenome::from_seed`.
+    pub init_out_gain: f32,
+    /// Fraction of weights zeroed on `WorldGenome::from_seed` (`0.0..0.95`).
+    pub init_sparsity: f32,
+    /// Minimum leak logit `b_leak` on `WorldGenome::from_seed` (slow developmental memory).
+    pub init_leak_min: f32,
+    /// Maximum leak logit `b_leak` on `WorldGenome::from_seed` (fast response).
+    pub init_leak_max: f32,
     /// Probability of mutating lineage hue tag slightly on division (0 = strict clonal ID).
     pub lineage_drift_prob: f32,
 }
@@ -276,11 +277,13 @@ impl SimConfig {
             crowd_repulsion: 1.75,
             emit_strength: 0.32,
 
-            mutations_per_genome: 0.55,
-            mutation_step_i8: 12.0,
-            trait_mutation_sigma: 0.06,
             epigenetic_asym_sigma: 0.08,
             init_weight_std: 0.28,
+            init_rec_gain: 1.0,
+            init_out_gain: 1.0,
+            init_sparsity: 0.0,
+            init_leak_min: -1.2,
+            init_leak_max: 1.2,
             lineage_drift_prob: 0.002,
         }
     }
@@ -300,7 +303,6 @@ impl SimConfig {
         cfg.drag = 0.72;
         cfg.polarity_relax = 0.04;
         cfg.motor_strength = 0.26;
-        cfg.mutations_per_genome = 0.5;
         cfg
     }
 

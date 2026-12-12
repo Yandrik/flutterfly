@@ -8,9 +8,8 @@ use anyhow::{Context, Result};
 use jpeg_encoder::{ColorType, Encoder};
 use sim_core::config::{CameraState, RenderConfig, SimConfig};
 use sim_core::{
-    CellInspectInfo, EvalMapExtractor, FieldAutoRange, GpuContext, SimEngine, SimRenderer, SimStats,
-    export_specimen, load_checkpoint, load_genome_bank, save_checkpoint,
-    seed_engine_from_genome_bank, transplant_specimen,
+    CellInspectInfo, EvalMapExtractor, FieldAutoRange, GpuContext, SimEngine, SimRenderer,
+    SimStats, WorldGenome, export_specimen, load_checkpoint, save_checkpoint, transplant_specimen,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{error, info, warn};
@@ -604,7 +603,7 @@ fn handle_client_command(
             lenia_strength,
             oasis_power,
             ambient_energy,
-            mutations_per_genome,
+            mutations_per_genome: _,
         } => {
             if let Some(v) = sensor_frame {
                 config.sensor_frame = v;
@@ -623,9 +622,6 @@ fn handle_client_command(
             }
             if let Some(v) = ambient_energy {
                 config.ambient_energy = v.clamp(0.0, 0.1);
-            }
-            if let Some(v) = mutations_per_genome {
-                config.mutations_per_genome = v.clamp(0.0, 5.0);
             }
             engine.update_config(config.clone());
             None
@@ -689,18 +685,27 @@ fn handle_client_command(
                 };
                 match target_cfg_res.and_then(|cfg| engine.reset(cfg.clone()).map(|_| cfg)) {
                     Ok(cfg) => {
-                        let mut bank_note = String::new();
-                        if let Some(bank_id) = genome_bank_id.filter(|s| !s.is_empty()) {
-                            if let Some(safe) = Path::new(&bank_id).file_name() {
-                                let bank_path = archive_dir.join(safe);
-                                if bank_path.is_file() {
-                                    match load_genome_bank(&bank_path)
-                                        .and_then(|(_, g)| seed_engine_from_genome_bank(engine, &g))
+                        let mut genome_note = String::new();
+                        if let Some(rel) = genome_bank_id.filter(|s| !s.is_empty()) {
+                            let rel_path = Path::new(&rel);
+                            let safe = !rel_path.is_absolute()
+                                && !rel_path.components().any(|c| {
+                                    matches!(
+                                        c,
+                                        std::path::Component::ParentDir
+                                            | std::path::Component::RootDir
+                                    )
+                                });
+                            if safe {
+                                let gpath = archive_dir.join(rel_path);
+                                if gpath.is_file() {
+                                    match WorldGenome::load_json(&gpath)
+                                        .and_then(|g| engine.set_genome(g))
                                     {
-                                        Ok(n) => bank_note = format!(" + {n} bank cells"),
+                                        Ok(()) => genome_note = format!(" + genome {rel}"),
                                         Err(e) => {
-                                            warn!("Failed loading genome bank {:?}: {e}", bank_path);
-                                            bank_note = format!(" without genome bank: {e}");
+                                            warn!("Failed loading genome {:?}: {e}", gpath);
+                                            genome_note = format!(" without genome: {e}");
                                         }
                                     }
                                 }
@@ -712,7 +717,7 @@ fn handle_client_command(
                         Some(ServerMessage::Status {
                             ok: true,
                             message: format!(
-                                "Launched '{}' (seed {}, G={}, {} neurons){bank_note}",
+                                "Launched '{}' (seed {}, G={}, {} neurons){genome_note}",
                                 config.preset_name,
                                 config.seed,
                                 config.grid_size,

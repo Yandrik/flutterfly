@@ -8,8 +8,8 @@ use sim_core::layout::{
     ALIVE_BIT, Cell, fresh_cell_id, hsv_to_rgb, pack_flags_color, pack2x16snorm, pcg4d,
 };
 use sim_core::{
-    EngineState, EvalMapExtractor, GpuContext, SimEngine, SimRenderer, SimStats, load_checkpoint,
-    read_checkpoint_meta, save_checkpoint,
+    EngineState, EvalMapExtractor, GpuContext, SimEngine, SimRenderer, SimStats, WorldGenome,
+    load_checkpoint, read_checkpoint_meta, save_checkpoint,
 };
 use tracing::info;
 
@@ -333,10 +333,7 @@ fn append_noise_distractor(
 fn upload_synthetic_cells(engine: &mut SimEngine, live_cells: &[Cell], tick: u32) -> Result<()> {
     let cfg = engine.config().clone();
     let slots = cfg.max_cells as usize;
-    let lo_slots = engine.weights_half_slots() as usize;
-    let hi_slots = slots - lo_slots;
     let shape = engine.rnn_shape();
-    let words = shape.weight_words() as usize;
     let g = cfg.grid_size as usize;
     let m = g / 2;
     let c = g / 8;
@@ -356,8 +353,7 @@ fn upload_synthetic_cells(engine: &mut SimEngine, live_cells: &[Cell], tick: u32
             ..SimStats::default()
         },
         cells,
-        weights_lo: vec![0u32; lo_slots * words],
-        weights_hi: vec![0u32; hi_slots * words],
+        genome: WorldGenome::zero(shape),
         hidden_ext: vec![0u32; slots * shape.hidden_ext_words() as usize],
         fine_a: vec![[0.0; 4]; g * g],
         fine_b: vec![[0.0; 4]; g * g],

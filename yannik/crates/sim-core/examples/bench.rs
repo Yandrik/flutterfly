@@ -239,7 +239,7 @@ fn bench_network_sizes(gpu: &GpuContext, sizes: &str) -> Result<()> {
             "  {:7} {:6} {:11} |",
             shape.hidden(),
             shape.fan_in(),
-            shape.weight_words() * 4
+            shape.weight_vec4s() * 16
         );
         for cfg in [fixed, evolving] {
             let mut engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), cfg)?;
