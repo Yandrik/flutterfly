@@ -548,10 +548,37 @@ pub struct HeadlessRunArgs {
     pub out_dir: PathBuf,
     pub save_checkpoint: bool,
     pub keep_last_checkpoints: usize,
+    pub tail_checkpoints: bool,
     pub save_preview_png: bool,
     pub genome: Option<PathBuf>,
     pub export_genome: Option<PathBuf>,
     pub early_stop_pop_frac: f32,
+}
+
+// A partial last interval also produces a snapshot at the requested final tick.
+fn in_checkpoint_tail(tick: u32, end: u32, interval: u32, keep: usize) -> bool {
+    ((end - tick).div_ceil(interval) as usize) < keep
+}
+
+#[test]
+fn checkpoint_tail_counts_final_partial_interval() {
+    let selected = |end, keep| {
+        [160, 320, 480, end]
+            .into_iter()
+            .filter(|&t| in_checkpoint_tail(t, end, 160, keep))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(selected(640, 2), [480, 640]);
+    assert_eq!(selected(481, 2), [480, 481]);
+    assert_eq!(selected(481, 4), [160, 320, 480, 481]);
+    assert!(selected(640, 0).is_empty());
+}
+
+fn finish_snapshot(writer: &mut Option<std::thread::JoinHandle<Result<()>>>) -> Result<()> {
+    if let Some(handle) = writer.take() {
+        handle.join().map_err(|_| anyhow::anyhow!("checkpoint writer panicked"))??;
+    }
+    Ok(())
 }
 
 /// Run a deterministic headless trial, dumping 256x256 `.flm` eval maps + `metrics.jsonl`
@@ -598,6 +625,7 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
     let macro_iv = args.macro_interval;
     let mut next_eval = eval_iv;
     let mut next_macro = if macro_iv > 0 { macro_iv } else { u32::MAX };
+    let mut writer = None;
     let mut rolling_ckpts: VecDeque<PathBuf> = VecDeque::new();
     let mut early_stopped_reason: Option<String> = None;
 
@@ -645,7 +673,17 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
                 break;
             }
 
-            if args.keep_last_checkpoints > 0 {
+            if args.tail_checkpoints {
+                if in_checkpoint_tail(tick, args.ticks, eval_iv, args.keep_last_checkpoints) {
+                    // Bound host memory to one downloaded state per worker, even on slow disks.
+                    finish_snapshot(&mut writer)?;
+                    let path = args.out_dir.join(format!("ckpt_t{tick:06}.flf"));
+                    let write = sim_core::checkpoint::capture_checkpoint(
+                        &engine, &gpu.info.name, &render_hash,
+                    );
+                    writer = Some(std::thread::spawn(move || write(&path).map(|_| ())));
+                }
+            } else if args.keep_last_checkpoints > 0 {
                 let ckpt_path = args.out_dir.join(format!("ckpt_t{tick:06}.flf"));
                 save_checkpoint(&engine, &gpu.info.name, &render_hash, &ckpt_path)?;
                 rolling_ckpts.push_back(ckpt_path);
@@ -673,6 +711,7 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
             next_macro = tick.saturating_add(macro_iv);
         }
     }
+    finish_snapshot(&mut writer)?;
     metrics_file.flush()?;
 
     if let Some(reason) = &early_stopped_reason {

@@ -40,6 +40,8 @@ if [[ "$TORCH_BUILD" == rocm ]]; then
   UV_RUN+=(--no-sync)
 fi
 
+# Small matrix operations and the archive SVD otherwise start a machine-wide BLAS team.
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
 echo "Starting sweep (archive=${ARCHIVE_DIR}, checkpoints=${CHECKPOINTS_DIR})..."
 # Trials are numbered per archive, so sweeps running side by side need separate work folders too.
 exec "${UV_RUN[@]}" flutterfly-eval sweep \

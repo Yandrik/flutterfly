@@ -292,6 +292,26 @@ def test_one_sweep_per_archive(tmp_path):
         pass
 
 
+def test_projection_only_changes_on_admission(tmp_path, monkeypatch):
+    sizes = []
+    project = A.pca_2d
+
+    def counted(rows):
+        sizes.append(len(rows))
+        return project(rows)
+
+    monkeypatch.setattr(A, "pca_2d", counted)
+    archive = A.Archive(tmp_path, "mock")
+    archive.submit(entry(1), at(0))
+    archive.save()
+    archive.record_early_stop()
+    archive.save()
+    archive.submit(entry(2), at(1))
+    archive.save()
+    assert sizes == [1, 2]
+    assert A.Archive(tmp_path, "mock").total_evaluated == 3
+
+
 def test_pca_handles_tiny_archives():
     assert A.pca_2d(np.zeros((0, 0))).shape == (0, 2)
     assert A.pca_2d(at(0)[None]).tolist() == [[0.0, 0.0]]

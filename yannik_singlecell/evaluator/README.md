@@ -66,16 +66,27 @@ uv run flutterfly-eval report --archive-dir ../archive --output report.html --to
 Images are linked relative to the report, so keep it next to the archive. `--embed-images` puts
 them into the file instead, 1 to 3 MB per entry; the hero video always stays a separate file.
 
-## AMD GPUs
+## Running on multiple Radeon GPUs
 
-`uv.lock` pins the PyPI (CUDA) build of PyTorch, which falls back to the CPU on a ROCm host. That
-works, only slower. To embed on a Radeon, replace the wheels with a ROCm build from
-<https://pytorch.org/get-started/locally/> and keep uv from restoring the locked ones:
+From this directory, try a short sweep in a fresh archive with a unique tag.
 
 ```sh
-uv pip install --reinstall torch torchvision --index-url https://download.pytorch.org/whl/<rocm version>
-uv run --no-sync flutterfly-eval sweep --gpus 0,1,2
+../run_eval.sh --tag perf-test --gpus 0,1,2 --workers-per-gpu 2 --trials 30
 ```
 
-ROCm builds report themselves as `cuda`, so no flag is needed. `--gpus` are `sim-server list-gpus`
-indices; the embedder's GPU is chosen separately with `--device`.
+The launcher builds the matching simulator and uses ROCm PyTorch on Linux when
+`/dev/kfd` is present and `nvidia-smi` finds no GPU. Override detection with
+`FLUTTERFLY_TORCH=rocm` or `locked` and the wheel index with `FLUTTERFLY_ROCM_INDEX`.
+Use `uv run --no-sync` for other commands after setup. A regular sync restores the CUDA wheels.
+Look for `Loaded … on cuda` even on ROCm. The shared embedder uses one device, selectable
+with `--device cuda:1`. The simulation GPUs use the indices from `sim-server list-gpus`.
+
+Compare completed trials per minute with one and two workers per GPU using separate tags.
+More workers overlap simulation and CPU analysis but require more host memory, VRAM and
+`/dev/shm`. The timing log separates simulation, tracking, crop scoring and time waiting for
+and updating the archive. The launcher defaults OpenBLAS to one thread unless
+`OPENBLAS_NUM_THREADS` is already set.
+
+The evaluator requests `--tail-checkpoints` so only the last four planned snapshots are
+downloaded and compressed. An interrupted trial may have none. Standalone `sim-server run`
+keeps its rolling checkpoint behavior unless you pass this flag.

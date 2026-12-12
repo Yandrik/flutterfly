@@ -276,51 +276,67 @@ pub fn save_checkpoint(
     render_shader_hash: &str,
     path: &Path,
 ) -> Result<CheckpointMeta> {
-    let state = engine.download_state();
-    let config = engine.config();
-    let meta = CheckpointMeta {
-        format_version: FORMAT_VERSION,
-        preset_name: config.preset_name.clone(),
-        seed: config.seed,
-        tick: state.tick,
-        grid_size: config.grid_size,
-        max_cells: config.max_cells,
-        live_count: state.stats.live_count,
-        adapter_name: adapter_name.to_owned(),
-        compute_shader_hash: engine.shader_hash(),
-        render_shader_hash: render_shader_hash.to_owned(),
-        state_hash: state_hash(&state, FORMAT_VERSION),
-        created_unix_ms: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .context("system clock is before 1970")?
-            .as_millis() as u64,
-        config: SimConfig {
-            rnn_fan_in: state.shape.fan_in(),
-            ..config.clone()
-        },
-    };
-    let json = serde_json::to_vec(&meta)?;
-    // JSON has no NaN or infinity. Refuse now rather than write a checkpoint that cannot resume.
-    let parsed: CheckpointMeta = serde_json::from_slice(&json)
-        .context("config contains values that JSON cannot represent")?;
-    ensure!(
-        serde_json::to_vec(&parsed)? == json,
-        "config does not survive a JSON round trip"
-    );
+    capture_checkpoint(engine, adapter_name, render_shader_hash)(path)
+}
 
-    write_container(path, CHECKPOINT_MAGIC, &json, |body| {
-        body.write_all(&state.tick.to_le_bytes())?;
-        body.write_all(bytemuck::bytes_of(&state.stats))?;
-        let sections = state_sections(&state);
-        for (len, _) in sections {
-            body.write_all(&(len as u32).to_le_bytes())?;
-        }
-        for (_, bytes) in sections {
-            body.write_all(bytes)?;
-        }
-        Ok(())
-    })?;
-    Ok(meta)
+/// Download once on the simulation thread. The returned writer owns the snapshot so hashing
+/// and compression can overlap subsequent ticks without touching the live engine.
+pub fn capture_checkpoint(
+    engine: &SimEngine,
+    adapter_name: &str,
+    render_shader_hash: &str,
+) -> impl FnOnce(&Path) -> Result<CheckpointMeta> + Send + 'static {
+    let state = engine.download_state();
+    let config = engine.config().clone();
+    let compute_shader_hash = engine.shader_hash();
+    let adapter_name = adapter_name.to_owned();
+    let render_shader_hash = render_shader_hash.to_owned();
+    let created = SystemTime::now();
+    move |path| {
+        let meta = CheckpointMeta {
+            format_version: FORMAT_VERSION,
+            preset_name: config.preset_name.clone(),
+            seed: config.seed,
+            tick: state.tick,
+            grid_size: config.grid_size,
+            max_cells: config.max_cells,
+            live_count: state.stats.live_count,
+            adapter_name,
+            compute_shader_hash,
+            render_shader_hash,
+            state_hash: state_hash(&state, FORMAT_VERSION),
+            created_unix_ms: created
+                .duration_since(UNIX_EPOCH)
+                .context("system clock is before 1970")?
+                .as_millis() as u64,
+            config: SimConfig {
+                rnn_fan_in: state.shape.fan_in(),
+                ..config
+            },
+        };
+        let json = serde_json::to_vec(&meta)?;
+        // JSON has no NaN or infinity. Refuse now rather than write a checkpoint that cannot resume.
+        let parsed: CheckpointMeta = serde_json::from_slice(&json)
+            .context("config contains values that JSON cannot represent")?;
+        ensure!(
+            serde_json::to_vec(&parsed)? == json,
+            "config does not survive a JSON round trip"
+        );
+
+        write_container(path, CHECKPOINT_MAGIC, &json, |body| {
+            body.write_all(&state.tick.to_le_bytes())?;
+            body.write_all(bytemuck::bytes_of(&state.stats))?;
+            let sections = state_sections(&state);
+            for (len, _) in sections {
+                body.write_all(&(len as u32).to_le_bytes())?;
+            }
+            for (_, bytes) in sections {
+                body.write_all(bytes)?;
+            }
+            Ok(())
+        })?;
+        Ok(meta)
+    }
 }
 
 /// Reads only the uncompressed header of a checkpoint.
@@ -952,6 +968,22 @@ mod tests {
 
     fn hex(hash: [u8; 32]) -> String {
         blake3::Hash::from_bytes(hash).to_hex().to_string()
+    }
+
+    #[test]
+    fn deferred_checkpoint_keeps_the_captured_tick() {
+        let dir = TempDir::new("deferred");
+        for gpu in gpus() {
+            let mut sim = engine(&gpu, small());
+            sim.step(3);
+            let expected = sim.compute_state_hash();
+            let write = capture_checkpoint(&sim, &gpu.info.name, "");
+            sim.step(5);
+            let path = dir.file("deferred.flf");
+            assert_eq!(write(&path).unwrap().tick, 3);
+            load_checkpoint(&mut sim, &path).unwrap();
+            assert_eq!(sim.compute_state_hash(), expected);
+        }
     }
 
     #[test]

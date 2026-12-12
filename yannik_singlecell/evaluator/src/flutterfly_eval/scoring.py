@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Executor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,6 +46,16 @@ class ScoredROI:
         return self.crops[-1]
 
 
+def _prepare_crop(task: tuple[Path, float, bool]):
+    path, heading, slow = task
+    with Image.open(path) as image:
+        if slow:
+            crop, _ = align_crop_to_best_axis(image, CROP_SIZE)
+        else:
+            crop = align_crop_to_motion(image, heading, CROP_SIZE)
+    return crop, compute_bilateral_symmetry(crop)
+
+
 def score_rois(
     rois: Sequence[TrackedROI],
     checkpoints: Mapping[int, Path],
@@ -54,6 +65,8 @@ def score_rois(
     work_dir: Path,
     gpu: int = 0,
     max_frames: int = 4,
+    *,
+    cpu: Executor | None = None,
 ) -> list[ScoredROI]:
     """Crops every organism at its newest `max_frames` checkpointed positions and scores it.
 
@@ -78,22 +91,22 @@ def score_rois(
         return []
     sim.render_crops([f[2] for _, frames in plan for f in frames], work_dir / "crops.json", gpu)
 
-    aligned: list[list[Image.Image]] = []
-    for roi, frames in plan:
-        slow = roi.displacement < roi.radius
-        row = []
-        for _, heading, request in frames:
-            with Image.open(request.out) as image:
-                if slow:
-                    crop, _ = align_crop_to_best_axis(image, CROP_SIZE)
-                    row.append(crop)
-                else:
-                    row.append(align_crop_to_motion(image, heading, CROP_SIZE))
-        aligned.append(row)
-    embeddings = iter(embedder.embed_images([crop for row in aligned for crop in row]))
+    tasks = [
+        (request.out, heading, roi.displacement < roi.radius)
+        for roi, frames in plan
+        for _, heading, request in frames
+    ]
+    # Both maps preserve frame order. Only the parent owns the embedding model.
+    prepare = cpu.map if cpu is not None else map
+    prepared = list(prepare(_prepare_crop, tasks))
+    embeddings = iter(embedder.embed_images([crop for crop, _ in prepared]))
     out: list[ScoredROI] = []
-    for (roi, frames), row in zip(plan, aligned, strict=True):
-        sym_metrics = [compute_bilateral_symmetry(c) for c in row]
+    offset = 0
+    for roi, frames in plan:
+        group = prepared[offset : offset + len(frames)]
+        offset += len(frames)
+        row = [crop for crop, _ in group]
+        sym_metrics = [metrics for _, metrics in group]
         symmetry = float(np.mean([m.score for m in sym_metrics]))
         raw_symmetry = float(np.mean([m.raw_score for m in sym_metrics]))
         isolation = float(np.mean([m.isolation for m in sym_metrics]))

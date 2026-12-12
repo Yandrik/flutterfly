@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 import logging
+import multiprocessing
+import os
 import random
 import shutil
+import signal
 import threading
 import time
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -98,6 +102,16 @@ class OnlineGate:
         return False
 
 
+def _init_analysis_worker() -> None:
+    # Let the parent coordinate Ctrl-C, including shutdown of live sim-server processes.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+def _track_files(paths: list[Path], roi: RoiConfig, top_k: int):
+    # Read in the subprocess instead of sending megabytes of arrays through a pipe.
+    return track_rois([load_flm(path) for path in paths], roi, top_k=top_k)
+
+
 class Sweep:
     def __init__(self, config: SweepConfig, sim: SimServer, embedder: Embedder):
         self.config = config
@@ -135,8 +149,20 @@ class Sweep:
                     else f"{cfg.search_space.min_target_pop}..{cfg.search_space.max_target_pop}"
                 ),
             )
-            with ThreadPoolExecutor(len(slots), thread_name_prefix="gpu") as pool:
-                workers = [pool.submit(self._worker, gpu) for gpu in slots]
+            # Python tracking loops contend on the GIL across GPUs. Spawn clean CPU workers
+            # without forking a live torch/GPU runtime. One trial can simply run inline.
+            count = min(len(slots), cfg.trials, os.cpu_count() or 1)
+            analysis = (
+                ProcessPoolExecutor(
+                    count,
+                    mp_context=multiprocessing.get_context("spawn"),
+                    initializer=_init_analysis_worker,
+                )
+                if count > 1
+                else nullcontext()
+            )
+            with analysis as cpu, ThreadPoolExecutor(len(slots), thread_name_prefix="gpu") as pool:
+                workers = [pool.submit(self._worker, gpu, cpu) for gpu in slots]
                 # Futures rather than `Thread.join`: on Python 3.12 an interrupted join marks the
                 # running thread as finished, and its simulation would outlive this process.
                 try:
@@ -173,13 +199,13 @@ class Sweep:
                 space=self.config.search_space,
             )
 
-    def _worker(self, gpu: int) -> None:
+    def _worker(self, gpu: int, cpu: ProcessPoolExecutor | None) -> None:
         failures = 0
         while (proposal := self._next_proposal()) is not None:
             work = self.config.work_dir / proposal.exp_id
             shutil.rmtree(work, ignore_errors=True)
             try:
-                self._trial(proposal, gpu, work)
+                self._trial(proposal, gpu, work, cpu)
                 failures = 0
             except (SimError, OSError, ValueError) as error:
                 if self._stop.is_set():
@@ -221,7 +247,9 @@ class Sweep:
         child.save(out)
         return out
 
-    def _trial(self, proposal: Proposal, gpu: int, work: Path) -> None:
+    def _trial(
+        self, proposal: Proposal, gpu: int, work: Path, cpu: ProcessPoolExecutor | None
+    ) -> None:
         cfg = self.config
         start = time.monotonic()
         run_dir = work / "run"
@@ -247,8 +275,9 @@ class Sweep:
         if self._stop.is_set():
             return
 
+        simulated = time.monotonic()
         maps = load_flm_sequence(run_dir)
-        verdict = gate.verdict or check_tier0(maps)
+        verdict = gate.verdict if gate.verdict is not None else check_tier0(maps)
         if not verdict:
             with self._lock:
                 self.archive.record_early_stop()
@@ -265,9 +294,15 @@ class Sweep:
             return
 
         checkpoints = {int(p.stem.split("_t")[1]): p for p in run_dir.glob("ckpt_t*.flf")}
-        rois = track_rois(maps[-cfg.track_window :], cfg.roi, top_k=cfg.max_rois)
+        window = maps[-cfg.track_window :]
+        if cpu is None:
+            rois = track_rois(window, cfg.roi, top_k=cfg.max_rois)
+        else:
+            paths = [run_dir / f"eval_t{m.tick:06}.flm" for m in window]
+            rois = cpu.submit(_track_files, paths, cfg.roi, cfg.max_rois).result()
+        tracked = time.monotonic()
         scored = score_rois(
-            rois, checkpoints, self.sim, self.embedder, self.bank, work / "crops", gpu
+            rois, checkpoints, self.sim, self.embedder, self.bank, work / "crops", gpu, cpu=cpu
         )
         macro_paths = sorted(run_dir.glob("macro_t*.png"))
         if not macro_paths or not checkpoints:
@@ -277,12 +312,19 @@ class Sweep:
             with Image.open(path) as image:
                 macros.append(image.convert("RGB"))
         trajectory = self.embedder.embed_images(macros)
+        scored_at = time.monotonic()
 
         with self._lock:
             self._archive_trial(
                 proposal, maps[-1], scored, trajectory, macro_paths[-1],
                 checkpoints[max(checkpoints)], genome_out, gpu, start,
             )  # fmt: skip
+
+        log.info(
+            "%s timing: sim %.2fs, gate+track %.2fs, crops+score %.2fs, archive incl. wait %.2fs",
+            proposal.exp_id, simulated - start, tracked - simulated, scored_at - tracked,
+            time.monotonic() - scored_at,
+        )
 
     def _archive_trial(
         self, proposal: Proposal, last, scored: list[ScoredROI], trajectory: np.ndarray,

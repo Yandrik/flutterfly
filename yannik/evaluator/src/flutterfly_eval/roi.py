@@ -9,7 +9,7 @@ are reported. Positions, radii and speeds are in world texels, with +x right and
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -259,6 +259,22 @@ def _smooth(plane: np.ndarray, sigma: float) -> np.ndarray:
     return ndimage.gaussian_filter(plane.astype(np.float32), sigma, mode="wrap")
 
 
+@dataclass
+class _Candidate:
+    """Only the features needed for linking. Measure isolation and colors on stable tracks."""
+
+    tick: int
+    cx: float
+    cy: float
+    radius: float
+    area: float
+    vx: float
+    vy: float
+    lineages: tuple[int, ...]
+    measure: Callable[[], Component]
+    mean_rgb: tuple[float, float, float]
+
+
 class _Frame:
     """One eval map with the smoothed planes shared by all threshold levels."""
 
@@ -283,7 +299,7 @@ class _Frame:
     def threshold(self, factor: float) -> float:
         return max(self.config.min_density, factor * float(self.density.mean()))
 
-    def components(self, sigma: float, threshold: float) -> list[Component]:
+    def components(self, sigma: float, threshold: float) -> list[_Candidate]:
         cfg, em = self.config, self.map
         bin_size = em.grid_size / em.width
         labels, count = label_periodic(self.smoothed(sigma) > threshold)
@@ -299,13 +315,13 @@ class _Frame:
         order = np.argsort(labels.ravel(), kind="stable")
         ends = np.cumsum(areas)
         return [
-            self._measure(labels, i, order[ends[i - 1] : ends[i]], float(radii[i]), bin_size)
+            self._candidate(labels, i, order[ends[i - 1] : ends[i]], float(radii[i]), bin_size)
             for i in np.flatnonzero(wanted)
         ]
 
-    def _measure(
+    def _candidate(
         self, labels: np.ndarray, label: int, index: np.ndarray, radius: float, bin_size: float
-    ) -> Component:
+    ) -> _Candidate:
         em = self.map
         h, w = labels.shape
         ys, xs = np.divmod(index, w)
@@ -313,38 +329,48 @@ class _Frame:
         # Smoothing can admit a few empty bins, so a tiny floor keeps the weights usable.
         weight = np.maximum(density, 1e-3).astype(np.float64)
         bx, by = circular_centroid(xs + 0.5, ys + 0.5, weight, w, h)
-        dist = np.hypot(wrap_delta(xs + 0.5 - bx, w), wrap_delta(ys + 0.5 - by, h))
-
         lineage = em.dominant_lineage.ravel()[index]
         occupied = density > 0
         ids, inverse = np.unique(lineage[occupied], return_inverse=True)
         share = np.bincount(inverse.ravel(), weights=weight[occupied])
         top = np.argsort(share)[::-1][:2]
-        mass = float(density.sum())
-        extent = float(dist.max() + 0.5)
-
-        void_ratio, void_empty = self._void_margin(
-            labels, label, (bx, by), radius / bin_size, extent, mass / len(index), bin_size
-        )
         comp_rgb = self.rgb.reshape(-1, 3)[index]
         mean_rgb_arr = np.average(comp_rgb, axis=0, weights=weight) / 255.0
         mean_rgb = (float(mean_rgb_arr[0]), float(mean_rgb_arr[1]), float(mean_rgb_arr[2]))
-        return Component(
-            tick=em.tick,
-            cx=bx * bin_size,
-            cy=by * bin_size,
-            radius=radius,
-            extent=extent * bin_size,
-            area=float(len(index)),
-            mass=mass,
-            vx=float(np.dot(weight, em.vx.ravel()[index]) / weight.sum()),
-            vy=float(np.dot(weight, em.vy.ravel()[index]) / weight.sum()),
-            void_margin_ratio=void_ratio,
-            void_empty_fraction=void_empty,
-            lineage_purity=float(share[top].sum() / share.sum()) if len(ids) else 0.0,
-            color_regions=count_color_regions(comp_rgb, weight),
-            lineages=tuple(int(ids[t]) for t in top),
-            mean_rgb=mean_rgb,
+        vx = float(np.dot(weight, em.vx.ravel()[index]) / weight.sum())
+        vy = float(np.dot(weight, em.vy.ravel()[index]) / weight.sum())
+        lineages = tuple(int(ids[t]) for t in top)
+
+        def measure() -> Component:
+            dist = np.hypot(wrap_delta(xs + 0.5 - bx, w), wrap_delta(ys + 0.5 - by, h))
+
+            mass = float(density.sum())
+            extent = float(dist.max() + 0.5)
+
+            void_ratio, void_empty = self._void_margin(
+                labels, label, (bx, by), radius / bin_size, extent, mass / len(index), bin_size
+            )
+            return Component(
+                tick=em.tick,
+                cx=bx * bin_size,
+                cy=by * bin_size,
+                radius=radius,
+                extent=extent * bin_size,
+                area=float(len(index)),
+                mass=mass,
+                vx=vx,
+                vy=vy,
+                void_margin_ratio=void_ratio,
+                void_empty_fraction=void_empty,
+                lineage_purity=float(share[top].sum() / share.sum()) if len(ids) else 0.0,
+                color_regions=count_color_regions(comp_rgb, weight),
+                lineages=lineages,
+                mean_rgb=mean_rgb,
+            )
+
+        return _Candidate(
+            em.tick, bx * bin_size, by * bin_size, radius, float(len(index)), vx, vy,
+            lineages, measure, mean_rgb,
         )
 
     def _void_margin(
@@ -386,7 +412,7 @@ def segment(
 ) -> list[Component]:
     """Components of one map at one `(sigma, factor)` level."""
     frame = _Frame(em, config)
-    return frame.components(level[0], frame.threshold(level[1]))
+    return [c.measure() for c in frame.components(level[0], frame.threshold(level[1]))]
 
 
 # ------------------------------------------------------------------------------------------------
@@ -396,12 +422,12 @@ def segment(
 
 @dataclass
 class _Track:
-    parts: list[Component]
+    parts: list[_Candidate]
     #: Torus-unwrapped centroids, continuous across the world edges.
     points: list[tuple[float, float]]
 
 
-def _link(track: _Track, cand: Component, grid: float, cfg: RoiConfig):
+def _link(track: _Track, cand: _Candidate, grid: float, cfg: RoiConfig):
     """Matching cost and unwrapped position of `cand` as the next point, or None if impossible."""
     last = track.parts[-1]
     ratio = max(cand.area / last.area, last.area / cand.area)
@@ -417,13 +443,6 @@ def _link(track: _Track, cand: Component, grid: float, cfg: RoiConfig):
         step = dt / (last.tick - track.parts[-2].tick)
         moves.insert(0, ((px - qx) * step, (py - qy) * step))
     gate = max(last.radius, cfg.max_missing_distance)
-    color_dist = math.sqrt(
-        sum((a - b) * (a - b) for a, b in zip(cand.mean_rgb, last.mean_rgb, strict=True))
-    )
-    shared_lineage = cand.lineages == (1,) and last.lineages == (1,)
-    lineage_foreign = not (set(cand.lineages) & set(last.lineages))
-    color_foreign = color_dist > cfg.max_link_color_dist
-    foreign = color_foreign if shared_lineage else (lineage_foreign or color_foreign)
     best = None
     for mx, my in moves:
         dx = float(wrap_delta(cand.cx - px - mx, grid))
@@ -434,6 +453,13 @@ def _link(track: _Track, cand: Component, grid: float, cfg: RoiConfig):
             best = (distance, (px + mx + dx, py + my + dy))
     if best is None:
         return None
+    color_dist = math.sqrt(
+        sum((a - b) * (a - b) for a, b in zip(cand.mean_rgb, last.mean_rgb, strict=True))
+    )
+    shared_lineage = cand.lineages == (1,) and last.lineages == (1,)
+    lineage_foreign = not (set(cand.lineages) & set(last.lineages))
+    color_foreign = color_dist > cfg.max_link_color_dist
+    foreign = color_foreign if shared_lineage else (lineage_foreign or color_foreign)
     # In a crowded world any blob lies near some prediction: a jump clear of the old position only
     # counts as motion if the same clone / color signature arrives.
     if foreign and math.hypot(best[1][0] - px, best[1][1] - py) > gate:
@@ -441,7 +467,7 @@ def _link(track: _Track, cand: Component, grid: float, cfg: RoiConfig):
     return best[0] + math.log(ratio) + 0.35 * color_dist + 0.5 * foreign, best[1]
 
 
-def _build_tracks(frames: Sequence[list[Component]], grid: float, cfg: RoiConfig) -> list[_Track]:
+def _build_tracks(frames: Sequence[list[_Candidate]], grid: float, cfg: RoiConfig) -> list[_Track]:
     done: list[_Track] = []
     active: list[_Track] = []
     for components in frames:
@@ -488,7 +514,7 @@ def _local_headings(
 
 
 def _to_roi(track: _Track, area_cv: float, grid: float, bin_size: float, cfg: RoiConfig):
-    parts = track.parts
+    parts = [candidate.measure() for candidate in track.parts]
 
     def median(name: str) -> float:
         return float(np.median([getattr(p, name) for p in parts]))
