@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FLUTTER — Triptych Monitor</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header>
+    <h1>FLUTTER <span class="sub">neural-particle ecosystems — counterfactual triptych</span></h1>
+    <div class="controls">
+      <label>
+        API
+        <input id="apiBase" type="text" value="http://127.0.0.1:7878" size="26" />
+      </label>
+      <label>
+        Poll&nbsp;ms
+        <input id="pollMs" type="number" value="500" min="100" step="100" />
+      </label>
+      <label>
+        <input id="showField" type="checkbox" checked /> energy field
+      </label>
+      <label>
+        <input id="showCells" type="checkbox" checked /> cells
+      </label>
+      <button id="pauseBtn">Pause polling</button>
+      <button id="simBtn" title="Pause or resume the backend simulation">Pause sim</button>
+      <span id="status" class="status">connecting…</span>
+    </div>
+  </header>
+
+  <main id="triptych">
+    <section class="world" data-world="0">
+      <div class="world-head">
+        <h2>A <span class="tag control">control</span></h2>
+        <span class="meta" data-role="meta"></span>
+      </div>
+      <canvas data-role="canvas"></canvas>
+    </section>
+    <section class="world" data-world="1">
+      <div class="world-head">
+        <h2>B <span class="tag perturb">butterfly</span></h2>
+        <span class="meta" data-role="meta"></span>
+      </div>
+      <canvas data-role="canvas"></canvas>
+    </section>
+    <section class="world" data-world="2">
+      <div class="world-head">
+        <h2>C <span class="tag twin">twin</span></h2>
+        <span class="meta" data-role="meta"></span>
+      </div>
+      <canvas data-role="canvas"></canvas>
+    </section>
+  </main>
+
+  <footer>
+    <span>Positions in texel units on toroidal [0,G). Velocity in texels/tick.</span>
+    <span id="legend">Field: dark blue → teal → amber (low → high energy).</span>
+  </footer>
+
+  <script src="app.js?v=3"></script>
+</body>
+</html>

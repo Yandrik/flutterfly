@@ -21,13 +21,9 @@
 // ============================================================
 
 use bytemuck::{Pod, Zeroable};
-use winit::{
-    application::ApplicationHandler,
-    event::WindowEvent,
-    event_loop::ActiveEventLoop,
-    keyboard::{KeyCode, PhysicalKey},
-    window::Window,
-};
+use std::io::{Read as _, Write as _};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 // ---- model constants (must match shaders/common.wgsl) ----
 const F_CH: u32 = 8;
@@ -35,8 +31,16 @@ const IN: u32 = 3 * F_CH + 3; // 27
 const HID: u32 = 32;
 const OUT: u32 = 10;
 const BRAIN: u32 = IN * HID + HID + HID * HID + HID * OUT + OUT; // 2250 floats
-const CELL_SIZE: u64 = 192; // bytes per Cell record
-const ACTION_SIZE: u64 = 48; // 12 floats per ActionRec
+const NT: u32 = 5; // number of traits (cell_specifications_final.md)
+// The spec's ATP economy (production 71, upkeep 10-30, kill 100,
+// divide 350) is scaled to the existing field-energy scale so both
+// economies coexist on one ATP pool. 0.02 keeps spec numbers at a
+// readable magnitude while fitting e_cell_max = 8.
+const ATP_SCALE: f32 = 0.02;
+const CELL_SIZE: u64 = 288; // bytes per Cell record (28 scalars + 32 hidden
+                            // + 5 traits + 4 bind slots + pad = 288, 32-byte
+                            // aligned; must match shaders/common.wgsl struct Cell)
+const ACTION_SIZE: u64 = 64; // 16 floats per ActionRec (12 base + spec eligibility)
 
 fn env_u32(name: &str, default: u32) -> u32 {
     std::env::var(name)
@@ -47,6 +51,14 @@ fn env_u32(name: &str, default: u32) -> u32 {
 
 fn grid_size() -> u32 {
     env_u32("FLUTTER_GRID", 192).clamp(64, 1024)
+}
+
+// Cached at startup so the API can report the domain size without
+// re-reading the environment.
+static GRID_N: AtomicU32 = AtomicU32::new(0);
+
+fn grid_n() -> u32 {
+    GRID_N.load(Ordering::Relaxed)
 }
 
 fn max_cells(grid: u32) -> u32 {
@@ -71,6 +83,7 @@ struct SimParams {
     tick: u32,
     initial_count: u32,
     seed: u32,
+    _hdr_pad: u32,
     founder_energy: f32,
     founder_field_energy: f32,
     v_max: f32,
@@ -97,7 +110,26 @@ struct SimParams {
     iv_lo: f32,
     iv_dx: f32,
     iv_dy: f32,
-    _tail: u32,
+    e_norm: f32,          // sensor normalization bound for E channel
+    // ---- cell_specifications_final.md parameters ----
+    t_init: f32,          // initial trait value (0.5)
+    t_mut: f32,           // per-trait mutation magnitude (0.04 absolute)
+    start_atp: f32,       // ATP every cell/founder starts with (20)
+    e_prod_max: f32,      // max ATP/tick produced per unit trait (71)
+    upkeep_repro: f32,    // ATP/tick upkeep per unit reproduction trait (20)
+    upkeep_struct: f32,   // ATP/tick upkeep per unit structural trait (10)
+    upkeep_move: f32,     // ATP/tick upkeep per unit movement trait (10)
+    upkeep_overtake: f32, // ATP/tick upkeep per unit overtaking trait (30)
+    kill_atp_min: f32,    // ATP needed to initiate a kill (100)
+    kill_cost: f32,       // base ATP cost of a kill (100)
+    divide_base: f32,     // base CellEnergy division threshold (400)
+    divide_repro_cut: f32, // threshold reduction per unit repro trait (100)
+    divide_parent_cost: f32, // ATP the parent pays to divide (350)
+    divide_child_atp: f32,   // ATP the newborn starts with (20)
+    field_regen: f32,     // background energy regen per texel per tick (0.1)
+    base_speed: f32,      // base movement speed expression (1.0)
+    base_resil: f32,      // base resilience expression (1.0)
+    base_overtake: f32,   // base overtaking expression (0.5)
 }
 
 impl SimParams {
@@ -108,12 +140,14 @@ impl SimParams {
             tick,
             initial_count: founders,
             seed,
+            _hdr_pad: 0,
             founder_energy: 2.0,
             founder_field_energy: 0.02,
             v_max: 0.25,
             u_max: 0.04,
             e_cell_max: 8.0,
             e_max: 4.0,
+            e_norm: 0.5,
             inflow: 0.001,
             basal: 0.003,
             motion_cost: 0.004,
@@ -134,22 +168,29 @@ impl SimParams {
             iv_lo: 0.0,
             iv_dx: 0.0,
             iv_dy: 0.0,
-            _tail: 0,
+            // Spec-layer parameters (cell_specifications_final.md),
+            // scaled by ATP_SCALE so the spec's ATP economy lives on the
+            // same scale as the existing field energy (0..e_cell_max).
+            t_init: 0.5,
+            t_mut: 0.04,
+            start_atp: 20.0 * ATP_SCALE,
+            e_prod_max: 71.0 * ATP_SCALE,
+            upkeep_repro: 20.0 * ATP_SCALE,
+            upkeep_struct: 10.0 * ATP_SCALE,
+            upkeep_move: 10.0 * ATP_SCALE,
+            upkeep_overtake: 30.0 * ATP_SCALE,
+            kill_atp_min: 100.0 * ATP_SCALE,
+            kill_cost: 100.0 * ATP_SCALE,
+            divide_base: 400.0 * ATP_SCALE,
+            divide_repro_cut: 100.0 * ATP_SCALE,
+            divide_parent_cost: 350.0 * ATP_SCALE,
+            divide_child_atp: 20.0 * ATP_SCALE,
+            field_regen: 0.1,
+            base_speed: 1.0,
+            base_resil: 1.0,
+            base_overtake: 0.5,
         }
     }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct ViewParams {
-    grid_size: u32,
-    max_cells: u32,
-    tick: u32,
-    _pad0: u32,
-    zoom: f32,
-    show_field: f32,
-    show_density: f32,
-    _pad1: f32,
 }
 
 // One independent world: its own buffers, bind group, counters.
@@ -172,10 +213,8 @@ struct World {
 }
 
 struct Gpu {
-    surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
     grid: u32,
     max_cells: u32,
     founders: u32,
@@ -183,11 +222,6 @@ struct Gpu {
     sim_bind_group_layout: wgpu::BindGroupLayout,
     sim_pipe_layout: wgpu::PipelineLayout,
     pipes: SimPipes,
-    render_bind_group_layout: wgpu::BindGroupLayout,
-    render_pipe_layout: wgpu::PipelineLayout,
-    pipe_field: wgpu::RenderPipeline,
-    pipe_cells: wgpu::RenderPipeline,
-    view_params_buf: wgpu::Buffer,
 }
 
 struct SimPipes {
@@ -203,29 +237,95 @@ struct SimPipes {
     uptake: wgpu::ComputePipeline,
     credit: wgpu::ComputePipeline,
     births: wgpu::ComputePipeline,
+    binds: wgpu::ComputePipeline,
+    bind_springs: wgpu::ComputePipeline,
+    kills: wgpu::ComputePipeline,
     commit: wgpu::ComputePipeline,
     swap: wgpu::ComputePipeline,
     clear_accum: wgpu::ComputePipeline,
 }
 
+// One record per living cell, written by the read_cells pass.
+// Layout must match shaders/sim.wgsl struct ReadRec:
+// 8 base floats/u32s + 5 traits + n_bind + attacking = 60 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ReadRec {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    energy: f32,
+    speed: f32,
+    id_lo: u32,
+    id_hi: u32,
+    traits: [f32; 5],
+    n_bind: u32,
+    attacking: u32,
+}
+
+const READREC_SIZE: usize = std::mem::size_of::<ReadRec>();
+
+// Coarse energy-field texture side length for the frontend.
+const FIELD_N: u32 = 96;
+
+// Shared snapshot the HTTP API serves. Refreshed from the GPU every
+// poll interval; the server thread only touches the Arc<Mutex<...>>.
+struct CellSnapshot {
+    tick: u32,
+    recs: Vec<ReadRec>,
+    field: Vec<f32>, // FIELD_N x FIELD_N downsampled E channel
+    captured_at_ms: u64,
+}
+
+struct Readback {
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipe_layout: wgpu::PipelineLayout,
+    pipes: ReadbackPipes,
+    // Per world: staging buffers + bind group for that world's cells.
+    worlds: Vec<WorldReadback>,
+    // CPU-side snapshot per world, refreshed by the render loop.
+    snapshots: Arc<Vec<Mutex<CellSnapshot>>>,
+    api_running: Arc<AtomicBool>,
+}
+
+struct ReadbackPipes {
+    read_cells: wgpu::ComputePipeline,
+    read_field: wgpu::ComputePipeline,
+}
+
+struct WorldReadback {
+    recs_buf: wgpu::Buffer,
+    count_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    staging_recs: wgpu::Buffer,
+    staging_count: wgpu::Buffer,
+    // Downsampled energy field for the frontend heatmap.
+    field_buf: wgpu::Buffer,
+    staging_field: wgpu::Buffer,
+}
+
 struct App {
     gpu: Gpu,
-    window: std::sync::Arc<Window>,
     worlds: Vec<World>,
     live_staging: [wgpu::Buffer; 3],
     live_polling: bool,
-    focus: u32, // 0 = triptych, else world index
-    paused: bool,
-    show_field: bool,
-    show_density: bool,
-    zoom: f32,
+    readback: Readback,
+    // Staging buffer for reading the full ledger (spec-layer telemetry).
+    ledger_staging: wgpu::Buffer,
+    ledger_polling: bool,
+    last_spec_log_tick: u32,
 }
+
+// Shared pause flag: the API server thread flips it from
+// GET/POST /pause?1|0; the main loop reads it each iteration.
+static PAUSED: AtomicBool = AtomicBool::new(false);
 
 const FP_UNIT: f32 = 1.0 / 256.0; // one representable fixed-point unit
 
 impl App {
-    async fn new(window: std::sync::Arc<Window>) -> Self {
-        let gpu = Self::init_gpu(&window).await;
+    async fn new() -> Self {
+        let gpu = Self::init_gpu().await;
         let mut worlds = Vec::new();
         for (i, label) in ["A", "B", "C"].iter().enumerate() {
             // World B and C get distinct seeds only after a validated
@@ -244,17 +344,306 @@ impl App {
             })
         });
 
+        let readback = Self::init_readback(&gpu, gpu.founders);
+
+        let ledger_staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ledger-staging"),
+            size: 64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
         Self {
             gpu,
-            window,
             worlds,
             live_staging,
             live_polling: false,
-            focus: 0,
-            paused: false,
-            show_field: true,
-            show_density: false,
-            zoom: 1.0,
+            readback,
+            ledger_staging,
+            ledger_polling: false,
+            last_spec_log_tick: 0,
+        }
+    }
+
+    // ---- inspection API (read_cells pass + HTTP server) ----
+
+    fn init_readback(gpu: &Gpu, max_recs: u32) -> Readback {
+        let d = &gpu.device;
+        let queue = &gpu.queue;
+
+        // group(1) for the readback shaders: [0] out_recs, [1] out_count,
+        // [2] out_field (downsampled E for the frontend heatmap).
+        let storage_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let bind_group_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("readback-bgl"),
+            entries: &[storage_entry(0), storage_entry(1), storage_entry(2)],
+        });
+
+        // The read_cells pipeline needs group(0) = sim layout AND
+        // group(1) = readback layout (borrowed; kept alive by Gpu).
+        let pipe_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("readback-pl"),
+            bind_group_layouts: &[&gpu.sim_bind_group_layout, &bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        // Separate shader module: only the read_cells entry point, so we
+        // don't recompile every sim pass.
+        let read_cells_src = format!(
+            "{}\n{}",
+            include_str!("../shaders/common.wgsl"),
+            include_str!("../shaders/sim.wgsl"),
+        );
+        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sim-readback.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(read_cells_src.into()),
+        });
+        let read_cells = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("read_cells"),
+            layout: Some(&pipe_layout),
+            module: &module,
+            entry_point: "read_cells",
+            compilation_options: Default::default(),
+        });
+        let read_field = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("read_field"),
+            layout: Some(&pipe_layout),
+            module: &module,
+            entry_point: "read_field",
+            compilation_options: Default::default(),
+        });
+
+        let rec_bytes = (max_recs as u64) * READREC_SIZE as u64;
+        let field_bytes = (FIELD_N as u64) * (FIELD_N as u64) * 4;
+        let mut worlds = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let recs_buf = d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback-recs"),
+                size: rec_bytes.max(4),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let count_buf = d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback-count"),
+                size: 4,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&count_buf, 0, &0u32.to_le_bytes());
+
+            let field_buf = d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback-field"),
+                size: field_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+
+            let staging_recs = d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback-staging-recs"),
+                size: rec_bytes.max(4),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let staging_count = d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback-staging-count"),
+                size: 4,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let staging_field = d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback-staging-field"),
+                size: field_bytes,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+
+            let bind_group = d.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("readback-bg"),
+                layout: &bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: recs_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: count_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: field_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            worlds.push(WorldReadback {
+                recs_buf,
+                count_buf,
+                bind_group,
+                staging_recs,
+                staging_count,
+                field_buf,
+                staging_field,
+            });
+        }
+
+        let snapshots = Arc::new(
+            (0..3)
+                .map(|_| {
+                    Mutex::new(CellSnapshot {
+                        tick: 0,
+                        recs: Vec::new(),
+                        field: Vec::new(),
+                        captured_at_ms: 0,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        );
+
+        let api_running = Arc::new(AtomicBool::new(false));
+
+        Readback {
+            bind_group_layout,
+            pipe_layout,
+            pipes: ReadbackPipes {
+                read_cells,
+                read_field,
+            },
+            worlds,
+            snapshots: snapshots.clone(),
+            api_running: api_running.clone(),
+        }
+    }
+
+    fn start_api(&mut self) {
+        let snapshots = self.readback.snapshots.clone();
+        let running = self.readback.api_running.clone();
+        running.store(true, Ordering::Relaxed);
+        std::thread::spawn(move || api_server(snapshots, running));
+    }
+
+    /// Run the read_cells + read_field passes for one world and read
+    /// back cell records and the downsampled energy field.
+    fn poll_cells(&self, wi: usize) {
+        let gpu = &self.gpu;
+        let w = &self.worlds[wi];
+        let rb = &self.readback.worlds[wi];
+        let cell_pipe = &self.readback.pipes.read_cells;
+        let field_pipe = &self.readback.pipes.read_field;
+
+        // Phase 1: read_cells accumulates the living-cell count into
+        // count_buf (starts at zero).
+        gpu.queue
+            .write_buffer(&rb.count_buf, 0, &0u32.to_le_bytes());
+
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut p = enc.begin_compute_pass(&Default::default());
+            p.set_pipeline(cell_pipe);
+            p.set_bind_group(0, &w.bind_group, &[]);
+            p.set_bind_group(1, &rb.bind_group, &[]);
+            p.dispatch_workgroups(gpu.max_cells.div_ceil(64), 1, 1);
+        }
+        // Snapshot the count before read_field repurposes count_buf.
+        // Submit + wait so the copy is guaranteed to observe the count
+        // read_cells produced before we overwrite count_buf.
+        enc.copy_buffer_to_buffer(&rb.count_buf, 0, &rb.staging_count, 0, 4);
+        gpu.queue.submit(Some(enc.finish()));
+
+        rb.staging_count
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |_| {});
+        gpu.device.poll(wgpu::Maintain::Wait);
+
+        // Phase 2: read_field needs grid/field dims packed into
+        // count_buf; overwrite it now that the count is safe.
+        let meta = gpu.grid | (FIELD_N << 16);
+        gpu.queue
+            .write_buffer(&rb.count_buf, 0, &meta.to_le_bytes());
+
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut p = enc.begin_compute_pass(&Default::default());
+            p.set_pipeline(field_pipe);
+            p.set_bind_group(0, &w.bind_group, &[]);
+            p.set_bind_group(1, &rb.bind_group, &[]);
+            p.dispatch_workgroups((FIELD_N * FIELD_N).div_ceil(64), 1, 1);
+        }
+        enc.copy_buffer_to_buffer(
+            &rb.recs_buf,
+            0,
+            &rb.staging_recs,
+            0,
+            gpu.founders as u64 * READREC_SIZE as u64,
+        );
+        enc.copy_buffer_to_buffer(
+            &rb.field_buf,
+            0,
+            &rb.staging_field,
+            0,
+            (FIELD_N as u64) * (FIELD_N as u64) * 4,
+        );
+        gpu.queue.submit(Some(enc.finish()));
+
+        rb.staging_recs
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |_| {});
+        rb.staging_field
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |_| {});
+        gpu.device.poll(wgpu::Maintain::Wait);
+
+        // The count was already read back synchronously in phase 1.
+        let count = {
+            let v = rb.staging_count.slice(..).get_mapped_range();
+            u32::from_le_bytes([v[0], v[1], v[2], v[3]])
+        };
+        rb.staging_count.unmap();
+
+        // Read back as many records as were written, but never more
+        // than the staging buffer holds (count can overflow the cap).
+        let n_slots = (gpu.founders as usize).min(count as usize);
+        let recs: Vec<ReadRec> = {
+            let v = rb.staging_recs.slice(..).get_mapped_range();
+            let bytes =
+                &v[..n_slots * std::mem::size_of::<ReadRec>()];
+            bytes
+                .chunks_exact(std::mem::size_of::<ReadRec>())
+                .map(|c| *bytemuck::from_bytes::<ReadRec>(c))
+                .filter(|r| r.x.is_finite() && r.y.is_finite())
+                .collect()
+        };
+        rb.staging_recs.unmap();
+
+        let field: Vec<f32> = {
+            let v = rb.staging_field.slice(..).get_mapped_range();
+            v.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        rb.staging_field.unmap();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        if let Ok(mut snap) = self.readback.snapshots[wi].lock() {
+            snap.tick = w.tick;
+            snap.recs = recs;
+            snap.field = field;
+            snap.captured_at_ms = now;
         }
     }
 
@@ -284,7 +673,7 @@ impl App {
         let cells_buf = mk(
             "cells",
             cap as u64 * CELL_SIZE,
-            storage | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            storage | wgpu::BufferUsages::COPY_DST,
         );
         let brains_buf = mk("brains", cap as u64 * BRAIN as u64 * 4, storage);
         let field_bufs = [
@@ -294,8 +683,9 @@ impl App {
         ];
         let field_c_buf = mk("field_c", (g as u64) * (g as u64) * 4, storage | wgpu::BufferUsages::COPY_DST);
         let demand_buf = mk("demand", (g as u64) * (g as u64) * 4, storage);
-        // Ledger: 10 counters (incl. live_count) = 40 bytes.
-        let ledger_buf = mk("ledger", 40, storage | wgpu::BufferUsages::COPY_SRC);
+        // Ledger: 16 counters (10 original incl. live_count at offset 36 +
+        // 6 spec-layer) = 64 bytes, 16-byte aligned as WGSL requires.
+        let ledger_buf = mk("ledger", 64, storage | wgpu::BufferUsages::COPY_SRC);
         let actions_buf = mk("actions", cap as u64 * ACTION_SIZE, storage);
 
         let bind_group = d.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -338,20 +728,21 @@ impl App {
         }
     }
 
-    async fn init_gpu(window: &std::sync::Arc<Window>) -> Gpu {
-        let size = window.inner_size();
+    async fn init_gpu() -> Gpu {
         let grid = grid_size();
+        GRID_N.store(grid, Ordering::Relaxed);
         let max_cells = max_cells(grid);
         let founders = initial_cells(grid);
         let seed = world_seed();
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
-        let surface = instance.create_surface(window.clone()).unwrap();
 
+        // Compute-only device: no surface, no render pipelines. The
+        // web frontend does all rendering from the API snapshots.
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
+                compatible_surface: None,
                 ..Default::default()
             })
             .await
@@ -390,25 +781,6 @@ impl App {
             )
             .await
             .expect("device request failed");
-
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| f.is_srgb())
-            .unwrap_or(caps.formats[0]);
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
-            alpha_mode: caps.alpha_modes[0],
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-        };
-        surface.configure(&device, &config);
 
         // ---- sim bind group layout: 9 bindings (0 uniform + 8 storage) ----
         let mut sim_entries = Vec::with_capacity(9);
@@ -480,140 +852,17 @@ impl App {
             uptake: compute_pipe("uptake"),
             credit: compute_pipe("credit"),
             births: compute_pipe("births"),
+            binds: compute_pipe("binds"),
+            bind_springs: compute_pipe("bind_springs"),
+            kills: compute_pipe("kills"),
             commit: compute_pipe("commit"),
             swap: compute_pipe("swap"),
             clear_accum: compute_pipe("clear_accum"),
         };
 
-        // ---- render pipelines ----
-        let render_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("render.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!("../shaders/render.wgsl").into(),
-            ),
-        });
-
-        let render_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("render-bgl"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let render_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("render-pl"),
-            bind_group_layouts: &[&render_bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-        let pipe_field = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("field-pipe"),
-            layout: Some(&render_pipe_layout),
-            vertex: wgpu::VertexState {
-                module: &render_module,
-                entry_point: "field_vs",
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &render_module,
-                entry_point: "field_fs",
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-        });
-
-        let pipe_cells = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("cells-pipe"),
-            layout: Some(&render_pipe_layout),
-            vertex: wgpu::VertexState {
-                module: &render_module,
-                entry_point: "cell_vs",
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &render_module,
-                entry_point: "cell_fs",
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::SrcAlpha,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-        });
-
-        let view_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("view-params"),
-            size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         Gpu {
-            surface,
             device,
             queue,
-            config,
             grid,
             max_cells,
             founders,
@@ -621,11 +870,6 @@ impl App {
             sim_bind_group_layout,
             sim_pipe_layout,
             pipes,
-            render_bind_group_layout,
-            render_pipe_layout,
-            pipe_field,
-            pipe_cells,
-            view_params_buf,
         }
     }
 
@@ -696,7 +940,7 @@ impl App {
         let wg_field = (gpu.grid * gpu.grid).div_ceil(64);
 
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        let passes: [(&wgpu::ComputePipeline, u32); 12] = [
+        let passes: [(&wgpu::ComputePipeline, u32); 15] = [
             (&gpu.pipes.field_transport, wg_field),
             (&gpu.pipes.density_fill, wg_cells),
             (&gpu.pipes.density_smooth, wg_field),
@@ -706,6 +950,9 @@ impl App {
             (&gpu.pipes.uptake, wg_field),
             (&gpu.pipes.credit, wg_cells),
             (&gpu.pipes.births, wg_cells),
+            (&gpu.pipes.binds, wg_cells),
+            (&gpu.pipes.bind_springs, wg_cells),
+            (&gpu.pipes.kills, wg_cells),
             (&gpu.pipes.commit, wg_cells),
             (&gpu.pipes.swap, (gpu.grid * gpu.grid * F_CH).div_ceil(64)),
             (&gpu.pipes.clear_accum, wg_field),
@@ -721,260 +968,329 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
-    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
-
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        _window_id: winit::window::WindowId,
-        event: WindowEvent,
-    ) {
-        match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => {
-                if size.width > 0 && size.height > 0 {
-                    let mut config = self.gpu.config.clone();
-                    config.width = size.width;
-                    config.height = size.height;
-                    self.gpu.surface.configure(&self.gpu.device, &config);
-                }
-            }
-            WindowEvent::KeyboardInput {
-                event:
-                    winit::event::KeyEvent {
-                        physical_key: PhysicalKey::Code(key),
-                        ..
-                    },
-                ..
-            } => match key {
-                KeyCode::Escape => event_loop.exit(),
-                KeyCode::Space => self.paused = !self.paused,
-                KeyCode::Digit1 => self.focus = 1,
-                KeyCode::Digit2 => self.focus = 2,
-                KeyCode::Digit3 => self.focus = 3,
-                KeyCode::Digit0 => self.focus = 0,
-                KeyCode::KeyR => {
-                    for w in self.worlds.iter_mut() {
-                        App::reseed_world(&self.gpu, w);
-                    }
-                }
-                KeyCode::KeyF => self.show_field = !self.show_field,
-                KeyCode::KeyG => self.show_density = !self.show_density,
-                KeyCode::KeyP => {
-                    // Schedule a +1 LSB energy perturbation in world B
-                    // at the next committed boundary, targeting the
-                    // founder with the smallest stable ID (deterministic,
-                    // documented; a future UI can select by click).
-                    let b = &mut self.worlds[1];
-                    b.iv_pending = Some((
-                        b.tick + 1,
-                        1, // founder id 1 (id_lo=1, id_hi=0)
-                        0,
-                        1, // op: energy delta
-                        FP_UNIT, // +1/256 energy unit
-                        0.0,
-                        0.0,
-                    ));
-                    b.iv_log.push(format!(
-                        "scheduled +1 LSB ({}) on id 1 at tick {}",
-                        FP_UNIT,
-                        b.tick + 1
-                    ));
-                }
-                KeyCode::Equal | KeyCode::NumpadAdd => {
-                    self.zoom = (self.zoom * 1.15).min(6.0);
-                }
-                KeyCode::Minus | KeyCode::NumpadSubtract => {
-                    self.zoom = (self.zoom / 1.15).max(0.4);
-                }
-                _ => {}
-            },
-            WindowEvent::MouseWheel { delta, .. } => {
-                let amount = match delta {
-                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
-                    winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 100.0,
-                };
-                let factor = if amount > 0.0 { 1.1 } else { 0.9 };
-                self.zoom = (self.zoom * factor).clamp(0.4, 6.0);
-            }
-            WindowEvent::RedrawRequested => {
-                let gpu = &self.gpu;
-
-                if !self.paused {
-                    // Step every world the same number of ticks
-                    // (matched-tick protocol).
-                    for w in self.worlds.iter_mut() {
-                        App::sim_step(gpu, w);
-                    }
-                }
-
-                // Poll live counts periodically (staging readback from
-                // the merged ledger buffer; live_count sits at byte
-                // offset 36 = 9 * 4).
-                if self.worlds[0].tick % 30 == 0 && !self.live_polling {
-                    self.live_polling = true;
-                    let mut enc = gpu.device.create_command_encoder(&Default::default());
-                    for (i, w) in self.worlds.iter().enumerate() {
-                        enc.copy_buffer_to_buffer(
-                            &w.ledger_buf,
-                            36,
-                            &self.live_staging[i],
-                            0,
-                            4,
-                        );
-                    }
-                    gpu.queue.submit(Some(enc.finish()));
-                    for buf in self.live_staging.iter() {
-                        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-                    }
-                    gpu.device.poll(wgpu::Maintain::Wait);
-                    for (i, w) in self.worlds.iter_mut().enumerate() {
-                        let view = self.live_staging[i].slice(..).get_mapped_range();
-                        w.live = u32::from_le_bytes([view[0], view[1], view[2], view[3]]);
-                        drop(view);
-                        self.live_staging[i].unmap();
-                    }
-                    self.live_polling = false;
-                }
-
-                // Render.
-                let view = match gpu.surface.get_current_texture() {
-                    Ok(v) => v,
-                    Err(wgpu::SurfaceError::Lost) => {
-                        let mut cfg = gpu.config.clone();
-                        cfg.width = cfg.width.max(1);
-                        cfg.height = cfg.height.max(1);
-                        gpu.surface.configure(&gpu.device, &cfg);
-                        return;
-                    }
-                    Err(e) => {
-                        eprintln!("surface error: {e:?}");
-                        return;
-                    }
-                };
-                let frame_view = view
-                    .texture
-                    .create_view(&wgpu::TextureViewDescriptor::default());
-
-                // Render the focused world (or A in triptych mode; a
-                // full triptych renderer is a P1 item — for now focus
-                // switches which world is displayed).
-                let wi = if self.focus == 0 { 0 } else { (self.focus - 1) as usize };
-                let w = &self.worlds[wi];
-
-                let vp = ViewParams {
-                    grid_size: gpu.grid,
-                    max_cells: gpu.max_cells,
-                    tick: w.tick,
-                    _pad0: 0,
-                    zoom: 2.0 * self.zoom,
-                    show_field: if self.show_field { 1.0 } else { 0.0 },
-                    show_density: if self.show_density { 1.0 } else { 0.0 },
-                    _pad1: 0.0,
-                };
-                gpu.queue
-                    .write_buffer(&gpu.view_params_buf, 0, bytemuck::bytes_of(&vp));
-
-                let render_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("render-bg"),
-                    layout: &gpu.render_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: gpu.view_params_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: w.cells_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: w.field_bufs[0].as_entire_binding(),
-                        },
-                    ],
-                });
-
-                let mut enc = gpu.device.create_command_encoder(&Default::default());
-                {
-                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("main"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &frame_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color {
-                                    r: 0.01,
-                                    g: 0.015,
-                                    b: 0.035,
-                                    a: 1.0,
-                                }),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
-                    pass.set_pipeline(&gpu.pipe_field);
-                    pass.set_bind_group(0, &render_bg, &[]);
-                    pass.draw(0..3, 0..1);
-
-                    pass.set_pipeline(&gpu.pipe_cells);
-                    pass.set_bind_group(0, &render_bg, &[]);
-                    pass.draw(0..4, 0..gpu.max_cells);
-                }
-                gpu.queue.submit(Some(enc.finish()));
-                view.present();
-
-                let a = &self.worlds[0];
-                let b = &self.worlds[1];
-                let c = &self.worlds[2];
-                self.window.set_title(&format!(
-                    "FLUTTER — view {} | tick {} | A/B/C cells {}/{}/{} | {} | P to perturb B",
-                    if self.focus == 0 {
-                        "A"
-                    } else {
-                        match self.focus {
-                            2 => "B",
-                            3 => "C",
-                            _ => "?",
-                        }
-                    },
-                    a.tick,
-                    a.live,
-                    b.live,
-                    c.live,
-                    if self.paused { "PAUSED" } else { "RUN" },
-                ));
-            }
-            _ => {}
+impl App {
+    /// Refresh the inspection API snapshot for every world every 5
+    /// ticks (the frontend triptych shows all three). The readback
+    /// passes are cheap; the old 30-tick cadence made the webpage feel
+    /// badly laggy.
+    fn refresh_api_snapshots(&mut self) {
+        if PAUSED.load(Ordering::Relaxed) || self.worlds[0].tick % 5 != 0 {
+            return;
+        }
+        for wi in 0..3 {
+            self.poll_cells(wi);
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        self.window.request_redraw();
+    /// Poll live counts periodically (staging readback from the merged
+    /// ledger buffer; live_count sits at byte offset 36 = counter 9,
+    /// unchanged by the spec-layer counters appended after it).
+    fn refresh_live_counts(&mut self) {
+        if self.worlds[0].tick % 30 != 0 || self.live_polling {
+            return;
+        }
+        let gpu = &self.gpu;
+        self.live_polling = true;
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        for (i, w) in self.worlds.iter().enumerate() {
+            enc.copy_buffer_to_buffer(&w.ledger_buf, 36, &self.live_staging[i], 0, 4);
+        }
+        gpu.queue.submit(Some(enc.finish()));
+        for buf in self.live_staging.iter() {
+            buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        }
+        gpu.device.poll(wgpu::Maintain::Wait);
+        for (i, w) in self.worlds.iter_mut().enumerate() {
+            let view = self.live_staging[i].slice(..).get_mapped_range();
+            w.live = u32::from_le_bytes([view[0], view[1], view[2], view[3]]);
+            drop(view);
+            self.live_staging[i].unmap();
+        }
+        self.live_polling = false;
     }
+
+    /// Read the full ledger of world A every 60 ticks and log the
+    /// spec-layer counters (kills, binds, spills, trait mutations).
+    /// Uses a "last logged tick" watermark instead of exact modulo so
+    /// multi-step loop iterations cannot skip the logging window.
+    fn log_spec_stats(&mut self) {
+        let tick = self.worlds[0].tick;
+        if tick - self.last_spec_log_tick < 60 || self.ledger_polling {
+            return;
+        }
+        self.last_spec_log_tick = tick;
+        let gpu = &self.gpu;
+        self.ledger_polling = true;
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&self.worlds[0].ledger_buf, 0, &self.ledger_staging, 0, 64);
+        gpu.queue.submit(Some(enc.finish()));
+        self.ledger_staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        gpu.device.poll(wgpu::Maintain::Wait);
+        let view = self.ledger_staging.slice(..).get_mapped_range();
+        let c = |off: usize| u32::from_le_bytes([view[off], view[off + 1], view[off + 2], view[off + 3]]);
+        eprintln!(
+            "[spec] tick {} live={} births={} deaths={} kills={} attempts={} binds={} spills_fp={} trait_muts={} upkeep_fp={}",
+            self.worlds[0].tick,
+            c(36), c(0), c(4), c(40), c(44), c(48), c(52), c(56), c(60)
+        );
+        drop(view);
+        self.ledger_staging.unmap();
+        self.ledger_polling = false;
+    }
+
 }
 
 fn main() {
-    let event_loop = winit::event_loop::EventLoop::new().unwrap();
-
-    let window = std::sync::Arc::new(
-        event_loop
-            .create_window(
-                winit::window::WindowAttributes::default()
-                    .with_title("FLUTTER — neural particle ecosystems (Rust/wgpu)")
-                    .with_inner_size(winit::dpi::LogicalSize::new(1024, 1024)),
-            )
-            .unwrap(),
-    );
-
-    let mut app = pollster::block_on(App::new(window.clone()));
+    let mut app = pollster::block_on(App::new());
     for w in app.worlds.iter_mut() {
         App::reseed_world(&app.gpu, w);
     }
-    window.request_redraw();
+    app.start_api();
+    eprintln!("headless compute + API mode; open http://127.0.0.1:8090/index.html");
 
-    event_loop.run_app(&mut app).unwrap();
+    // Windowless main loop: step the simulation on a fixed cadence.
+    // All rendering happens in the web frontend, which polls the
+    // inspection API; no native window is created.
+    let tick_period = std::time::Duration::from_micros(2_000); // ~500 ticks/s
+    let mut last = std::time::Instant::now();
+    let mut acc = std::time::Duration::ZERO;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let now = std::time::Instant::now();
+        acc += now.duration_since(last);
+        last = now;
+        if PAUSED.load(Ordering::Relaxed) {
+            // Frozen: drop any accumulated time so resuming does not
+            // burst-catch-up.
+            acc = std::time::Duration::ZERO;
+            continue;
+        }
+        let mut steps = 0;
+        while acc >= tick_period && steps < 8 {
+            {
+                let gpu = &app.gpu;
+                for w in app.worlds.iter_mut() {
+                    App::sim_step(gpu, w);
+                }
+            }
+            acc -= tick_period;
+            steps += 1;
+        }
+        if steps > 0 {
+            app.refresh_api_snapshots();
+            app.refresh_live_counts();
+            app.log_spec_stats();
+        }
+    }
+}
+
+// ============================================================
+// Inspection HTTP API (127.0.0.1:7878)
+//   GET /health            -> {ok, tick}
+//   GET /cells             -> all living cells of world A
+//   GET /cells?world=0|1|2 -> living cells of one world
+//   GET /cells?limit=N     -> cap returned records (default 512)
+// Each record: {id, x, y, vx, vy, speed, energy}
+// Positions are in texel units on [0,G); velocity in texels/tick.
+// ============================================================
+
+const API_PORT: u16 = 7878;
+
+fn api_server(snapshots: Arc<Vec<Mutex<CellSnapshot>>>, running: Arc<AtomicBool>) {
+    let listener = match std::net::TcpListener::bind(("127.0.0.1", API_PORT)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("inspection API: cannot bind 127.0.0.1:{API_PORT}: {e}");
+            running.store(false, Ordering::Relaxed);
+            return;
+        }
+    };
+    eprintln!("inspection API listening on http://127.0.0.1:{API_PORT}/cells");
+    listener
+        .set_nonblocking(false)
+        .expect("set_nonblocking");
+
+    while running.load(Ordering::Relaxed) {
+        let (stream, _) = match listener.accept() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        // Serve each connection on its own thread. The frontend polls
+        // several endpoints in parallel; a single-threaded accept loop
+        // made requests queue behind slow clients (multi-second lag).
+        let snapshots = snapshots.clone();
+        std::thread::spawn(move || {
+            // 50ms read timeout: enough for the request head to
+            // arrive locally, short enough that an idle connection
+            // cannot pin a thread or stall the loop.
+            let mut stream = stream;
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(50)));
+
+            // Read the request head (until a lone \n or a small cap).
+            let mut buf = [0u8; 2048];
+            let mut head_len = 0usize;
+            loop {
+                let n = match stream.read(&mut buf[head_len..]) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                head_len += n;
+                if buf[head_len - 1] == b'\n' {
+                    break;
+                }
+                if head_len >= buf.len() {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&buf[..head_len]);
+            let first_line = request.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("GET").to_string();
+            let path = parts.next().unwrap_or("/").to_string();
+
+            let (status, body) = route_request(&method, &path, &snapshots);
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        });
+    }
+}
+
+fn parse_query(path: &str) -> (Option<u32>, Option<usize>) {
+    let mut world = None;
+    let mut limit = None;
+    if let Some(q) = path.split_once('?') {
+        for pair in q.1.split('&') {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            match k {
+                "world" => world = v.parse().ok(),
+                "limit" => limit = v.parse().ok(),
+                _ => {}
+            }
+        }
+    }
+    (world, limit)
+}
+
+fn route_request(
+    method: &str,
+    path: &str,
+    snapshots: &Arc<Vec<Mutex<CellSnapshot>>>,
+) -> (&'static str, String) {
+    let clean = path.split('?').next().unwrap_or("/");
+    match clean {
+        "/health" => {
+            let ticks: Vec<u32> = snapshots
+                .iter()
+                .map(|m| m.lock().map(|s| s.tick).unwrap_or(0))
+                .collect();
+            (
+                "200 OK",
+                format!(
+                    "{{\"ok\":true,\"ticks\":{},\"field_n\":{},\"grid_n\":{},\"paused\":{}}}",
+                    json_u32_array(&ticks),
+                    FIELD_N,
+                    grid_n(),
+                    if PAUSED.load(Ordering::Relaxed) { "true" } else { "false" }
+                ),
+            )
+        }
+        "/pause" => {
+            // GET  -> report state; ?1 pauses, ?0 resumes (also via POST).
+            if let Some((_, v)) = path.split_once('?') {
+                let v = v.split('&').next().unwrap_or("");
+                match v {
+                    "1" | "true" => PAUSED.store(true, Ordering::Relaxed),
+                    "0" | "false" => PAUSED.store(false, Ordering::Relaxed),
+                    _ => {}
+                }
+            } else if method == "POST" {
+                // Bare POST toggles.
+                let cur = PAUSED.load(Ordering::Relaxed);
+                PAUSED.store(!cur, Ordering::Relaxed);
+            }
+            (
+                "200 OK",
+                format!(
+                    "{{\"ok\":true,\"paused\":{}}}",
+                    if PAUSED.load(Ordering::Relaxed) { "true" } else { "false" }
+                ),
+            )
+        }
+        "/cells" | "/cells/" => {
+            let (world, limit) = parse_query(path);
+            let wi = world.unwrap_or(0).clamp(0, 2) as usize;
+            // Default: return everything (frontend triptych needs all).
+            let limit = limit.unwrap_or(usize::MAX).clamp(1, 1 << 20);
+
+            let snap = match snapshots[wi].lock() {
+                Ok(s) => s,
+                Err(_) => return ("500 Internal Server Error", "{\"error\":\"lock\"}".into()),
+            };
+            let tick = snap.tick;
+            let captured_at_ms = snap.captured_at_ms;
+            let n = snap.recs.len().min(limit);
+
+            let mut out = String::with_capacity(n * 160 + 128);
+            out.push_str(&format!(
+                "{{\"world\":{},\"tick\":{},\"captured_at_ms\":{},\"count\":{},\"grid_units\":\"texels, toroidal [0,G)\",\"cells\":[",
+                wi, tick, captured_at_ms, n
+            ));
+            for (i, r) in snap.recs.iter().take(n).enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!(
+                    "{{\"id\":{},\"x\":{:.4},\"y\":{:.4},\"vx\":{:.5},\"vy\":{:.5},\"speed\":{:.5},\"energy\":{:.4},\"traits\":[{:.3},{:.3},{:.3},{:.3},{:.3}],\"binds\":{},\"attacking\":{}}}",
+                    ((r.id_hi as u64) << 32) | r.id_lo as u64,
+                    r.x, r.y, r.vx, r.vy, r.speed, r.energy,
+                    r.traits[0], r.traits[1], r.traits[2], r.traits[3], r.traits[4],
+                    r.n_bind, r.attacking
+                ));
+            }
+            out.push_str("]}");
+            drop(snap);
+            ("200 OK", out)
+        }
+        "/field" | "/field/" => {
+            let (world, _) = parse_query(path);
+            let wi = world.unwrap_or(0).clamp(0, 2) as usize;
+            let snap = match snapshots[wi].lock() {
+                Ok(s) => s,
+                Err(_) => return ("500 Internal Server Error", "{\"error\":\"lock\"}".into()),
+            };
+            let mut out = String::with_capacity(snap.field.len() * 12 + 128);
+            out.push_str(&format!(
+                "{{\"world\":{},\"tick\":{},\"n\":{},\"field\":[",
+                wi,
+                snap.tick,
+                snap.field.len()
+            ));
+            for (i, v) in snap.field.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!("{v:.4}"));
+            }
+            out.push_str("]}");
+            drop(snap);
+            ("200 OK", out)
+        }
+        "/" => (
+            "200 OK",
+            "{\"endpoints\":[\"/health\",\"/cells?world=0|1|2&limit=N\",\"/field?world=0|1|2\",\"/pause?1|0\"]}"
+                .into(),
+        ),
+        _ => ("404 Not Found", "{\"error\":\"unknown path\"}".into()),
+    }
+}
+
+fn json_u32_array(v: &[u32]) -> String {
+    let items: Vec<String> = v.iter().map(|x| x.to_string()).collect();
+    format!("[{}]", items.join(","))
 }

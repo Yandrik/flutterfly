@@ -34,8 +34,6 @@ struct CellGpu {
     alive: u32,
     dead_flag: u32,
     child_slot: u32,
-    _pad: u32,
-    _pad2: u32,
     h0: f32, h1: f32, h2: f32, h3: f32,
     h4: f32, h5: f32, h6: f32, h7: f32,
     h8: f32, h9: f32, h10: f32, h11: f32,
