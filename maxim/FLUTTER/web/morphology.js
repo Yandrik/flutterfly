@@ -1,0 +1,37 @@
+/* Pure observation utilities. No simulation state is modified. */
+(function(root){
+'use strict';
+function histogram(points,key){const h=new Map();for(const p of points)h.set(p[key],(h.get(p[key])||0)+1);return [...h].sort((a,b)=>b[1]-a[1]||a[0]-b[0]);}
+function lineageDistance(a,b){const x=new Map(a),y=new Map(b),nx=a.reduce((s,p)=>s+p[1],0),ny=b.reduce((s,p)=>s+p[1],0);if(!nx||!ny)return nx===ny?0:1;let d=0;for(const k of new Set([...x.keys(),...y.keys()]))d+=Math.abs((x.get(k)||0)/nx-(y.get(k)||0)/ny);return d/2;}
+function components(counts,m,threshold,minCells=12){const seen=new Uint8Array(m*m),groups=[];for(let i=0;i<counts.length;i++){if(seen[i]||counts[i]<threshold)continue;const bins=[i];seen[i]=1;let mass=0;for(let k=0;k<bins.length;k++){const j=bins[k],x=j%m,y=Math.floor(j/m);mass+=counts[j];for(const q of [y*m+(x+1)%m,y*m+(x+m-1)%m,((y+1)%m)*m+x,((y+m-1)%m)*m+x]){if(!seen[q]&&counts[q]>=threshold){seen[q]=1;bins.push(q);}}}if(bins.length>=2&&mass>=minCells)groups.push({bins,mass});}return groups.sort((a,b)=>b.mass-a.mass||a.bins[0]-b.bins[0]);}
+function randomCounts(n,m,seed){let x=(seed>>>0)||1;const c=new Uint32Array(m*m);for(let i=0;i<n;i++){x^=x<<13;x^=x>>>17;x^=x<<5;c[Math.floor((x>>>0)/4294967296*c.length)]++;}return c;}
+// Same deterministic random null for every world with identical n,m,threshold.
+// Bounded LRU: no change to the reference samples or returned metric.
+const nullCache=new Map();
+function uniformNull(n,m,threshold){const key=`${n}:${m}:${threshold}`;if(nullCache.has(key)){const v=nullCache.get(key);nullCache.delete(key);nullCache.set(key,v);return v;}let value=0;for(const seed of [101,202,303])value+=components(randomCounts(n,m,seed),m,threshold).reduce((s,g)=>s+g.mass,0)/Math.max(1,n)/3;nullCache.set(key,value);if(nullCache.size>128)nullCache.delete(nullCache.keys().next().value);return value;}
+function analyze(points,grid,prev=null,tick=0){
+ const m=Math.min(64,Math.max(4,Math.floor(grid/2))),n=points.length,mean=n/(m*m),threshold=Math.max(3,Math.ceil(mean+2*Math.sqrt(mean))),counts=new Uint32Array(m*m),pointBins=new Uint32Array(n);
+ for(let i=0;i<n;i++){const p=points[i],x=Math.min(m-1,Math.max(0,Math.floor(p.x/grid*m))),y=Math.min(m-1,Math.max(0,Math.floor(p.y/grid*m)));pointBins[i]=y*m+x;counts[pointBins[i]]++;}
+ const groups=components(counts,m,threshold),owners=new Int32Array(m*m).fill(-1);groups.forEach((g,j)=>{g.members=new Set();g.founders=new Map();g.sx=0;g.sy=0;g.speed=0;g.cx=0;g.cy=0;g.dx=0;g.dy=0;for(const b of g.bins)owners[b]=j;});
+ for(let i=0;i<n;i++){const j=owners[pointBins[i]];if(j<0)continue;const p=points[i],g=groups[j];g.members.add(p.slot+':'+p.born);g.founders.set(p.founder,(g.founders.get(p.founder)||0)+1);g.sx+=p.vx;g.sy+=p.vy;g.speed+=Math.hypot(p.vx,p.vy);const ax=2*Math.PI*p.x/grid,ay=2*Math.PI*p.y/grid;g.cx+=Math.cos(ax);g.dx+=Math.sin(ax);g.cy+=Math.cos(ay);g.dy+=Math.sin(ay);}
+ let next=prev?.next||1;const old=prev?.groups||[],oldOwner=new Map();old.forEach((g,i)=>{for(const k of g.members)oldOwner.set(k,i);});const matches=[];
+ groups.forEach((g,i)=>{const tally=new Map();for(const k of g.members){const j=oldOwner.get(k);if(j!==undefined)tally.set(j,(tally.get(j)||0)+1);}for(const [j,v] of tally){const score=v/(g.members.size+old[j].members.size-v);if(score>=.25)matches.push({i,j,score});}});
+ matches.sort((a,b)=>b.score-a.score||a.i-b.i||a.j-b.j);const used=new Set(),assigned=new Set();for(const {i,j,score} of matches){if(used.has(j)||assigned.has(i))continue;const g=groups[i],o=old[j];g.id=o.id;g.first=o.first;g.observations=o.observations+1;g.overlap=score;used.add(j);assigned.add(i);}
+ for(const g of groups){if(g.id===undefined){g.id=next++;g.first=tick;g.observations=1;g.overlap=0;}g.duration=tick-g.first;g.polarization=g.speed?Math.hypot(g.sx,g.sy)/g.speed:0;g.meanSpeed=g.speed/g.mass;g.dominance=Array.from(g.founders.values()).reduce((a,b)=>Math.max(a,b),0)/g.mass;g.x=((Math.atan2(g.dx,g.cx)/(2*Math.PI)+1)%1)*grid;g.y=((Math.atan2(g.dy,g.cy)/(2*Math.PI)+1)%1)*grid;}
+ const fraction=groups.reduce((s,g)=>s+g.mass,0)/Math.max(1,n);const nullFraction=uniformNull(n,m,threshold);
+ const vm=Math.max(1,Math.floor(grid/4)),occupied=new Set();for(const p of points)occupied.add(Math.floor(((p.y%grid+grid)%grid)*vm/grid)*vm+Math.floor(((p.x%grid+grid)%grid)*vm/grid));const voidFraction=1-occupied.size/(vm*vm),voidNull=n===0?1:(1-1/(vm*vm))**n;
+ return {m,threshold,groups,next,fraction,nullFraction,voidFraction,voidNull,founders:histogram(points,'founder'),generations:histogram(points,'generation'),tick,population:n};
+}
+function smoothDensity(arr,n){const out=new Float32Array(n*n);for(let y=0;y<n;y++)for(let x=0;x<n;x++){let s=0;for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++)s+=(dx===0?2:1)*(dy===0?2:1)*arr[((y+dy+n)%n)*n+(x+dx+n)%n];out[y*n+x]=s/16;}return out;}
+// Bounded nearest-neighbor sampling for the optional observational overlay. No physics.
+function nearPairs(points,grid,radius=1.4){const n=Math.max(2,Math.floor(grid/radius)),bins=new Map(),wrap=(x,m)=>((x%m)+m)%m,key=p=>`${p.slot}:${p.born}:${p.founder}`,delta=(x,y)=>wrap(y-x+grid/2,grid)-grid/2;
+ const bin=p=>[Math.min(n-1,Math.floor(wrap(p.x,grid)*n/grid)),Math.min(n-1,Math.floor(wrap(p.y,grid)*n/grid))];
+ for(const p of points){const [x,y]=bin(p),k=y*n+x;if(!bins.has(k))bins.set(k,[]);bins.get(k).push(p);}const pairs=new Map();
+ for(const p of points){const [x,y]=bin(p),a=key(p),candidates=[],seen=new Set();for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){const id=wrap(y+dy,n)*n+wrap(x+dx,n);if(seen.has(id))continue;seen.add(id);const cell=bins.get(id)||[],step=Math.max(1,Math.ceil(cell.length/32));for(let k=0;k<cell.length;k+=step){const q=cell[k],b=key(q);if(a===b)continue;const u=delta(p.x,q.x),v=delta(p.y,q.y),d=u*u+v*v;if(d<=radius*radius)candidates.push([d,b]);}}candidates.sort((a,b)=>a[0]-b[0]||a[1].localeCompare(b[1]));for(const [,b] of candidates.slice(0,4)){const edge=a<b?[a,b]:[b,a];pairs.set(edge.join('|'),edge);}}return pairs;}
+function cohesion(points,grid){const n=Math.max(1,Math.floor(grid/2)),count=new Uint32Array(n*n),sx=new Float32Array(n*n),sy=new Float32Array(n*n),speed=new Float32Array(n*n),out=new Map();const wrap=(x,m)=>((x%m)+m)%m,bin=p=>Math.min(n-1,Math.floor(wrap(p.x,grid)*n/grid))+Math.min(n-1,Math.floor(wrap(p.y,grid)*n/grid))*n;
+ for(const p of points){let j=bin(p);count[j]++;sx[j]+=p.vx;sy[j]+=p.vy;speed[j]+=Math.hypot(p.vx,p.vy);}
+ const cache=new Map();for(const p of points){const j=bin(p);let c=cache.get(j);if(!c){let a=0,b=0,v=0,k=0,seen=new Set();for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){let q=wrap(Math.floor(j/n)+dy,n)*n+wrap(j%n+dx,n);if(seen.has(q))continue;seen.add(q);a+=sx[q];b+=sy[q];v+=speed[q];k+=count[q];}const order=v>1e-6?Math.min(1,Math.hypot(a,b)/v):0,quality=k>=4?order*Math.min(1,(k-1)/12):0,t=Math.max(0,(quality-.6)/.4),s=Math.min(1,quality/.6);c=[.32+.16*s+.37*t,.39+.39*s+.05*t,.44+.27*s-.38*t];cache.set(j,c);}out.set(`${p.slot}:${p.born}:${p.founder}`,c);}return out;
+}
+const api={histogram,lineageDistance,components,analyze,smoothDensity,nearPairs,cohesion};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.FlutterMorphology=api;
+})(typeof globalThis!=='undefined'?globalThis:this);
+

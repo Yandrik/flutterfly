@@ -1,0 +1,427 @@
+"""Loopback-only FLUTTER manager. Python standard library only."""
+import argparse
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os, json, math, re, secrets, subprocess, sys, threading, time, webbrowser, io, zipfile, socket, struct
+from pathlib import Path
+from urllib.parse import urlsplit, parse_qs
+ROOT = Path(__file__).resolve().parent.parent
+SMOKE_TICKS = 96
+
+def parse_adapters(output):
+    found = {}
+    for line in output.splitlines():
+        match = re.match(r'^\s*(\d+):\s+AdapterInfo\s*\{(.*)\}\s*$', line)
+        if not match:
+            continue
+        index, info = match.groups()
+        kind = re.search(r'\bdevice_type:\s*(\w+)', info)
+        backend = re.search(r'\bbackend:\s*(\w+)', info)
+        if kind and backend:
+            found[int(index)] = (kind.group(1), backend.group(1), line.strip())
+    return found
+
+
+def choose_adapters(found, explicit=None):
+    if explicit:
+        if not re.fullmatch(r'\d+,\d+,\d+', explicit):
+            raise ValueError('Supply three indices, e.g. 0,0,0 or 0,1,2.')
+        ids = [int(v) for v in explicit.split(',')]
+        if any(i not in found for i in ids):
+            raise ValueError('Requested adapter not found; check the printed enumeration.')
+        if any(found[i][0] == 'Cpu' for i in ids):
+            raise ValueError('CPU/software adapter requested. Choose a hardware GPU.')
+        return ids
+    # Prefer a discrete GPU, then an integrated GPU. Prefer Vulkan within each class.
+    hardware = [(i, info) for i, info in found.items()
+                if info[0] in ('DiscreteGpu', 'IntegratedGpu', 'VirtualGpu')
+                and info[1] in ('Vulkan', 'Dx12', 'Metal')]
+    if not hardware:
+        raise ValueError('No supported hardware GPU detected. Install/update the vendor GPU driver. No software fallback is used.')
+    rank = {'DiscreteGpu': 0, 'IntegratedGpu': 1, 'VirtualGpu': 2}
+    i, _ = min(hardware, key=lambda pair: (rank[pair[1][0]], pair[1][1] != 'Vulkan', pair[0]))
+    return [i] * 3
+
+
+def read_frame(directory):
+    try:
+        return json.loads((directory / 'latest.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+
+
+def smoke_ok(frame, ticks):
+    return (isinstance(frame, dict) and frame.get('tick') == ticks
+            and frame.get('control_matches_twin') is True
+            and frame.get('genomes_match_at_final') is True
+            and isinstance(frame.get('worlds'), list) and len(frame['worlds']) == 3)
+
+
+def stop_process(proc):
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+
+# Type, bounds, default, human-readable label. Server is authoritative.
+from config import SCHEMA, DEFAULT, TEMPLATE, PRESETS, MORPHOLOGY, SPARSE_MORPHOLOGY, LEGACY_MORPHOLOGY, PEER_BASELINE, POLAR_BASELINE, STRUCTURAL_BASELINE
+
+def validate(raw, found):
+    if not isinstance(raw,dict) or set(raw)-set(DEFAULT): raise ValueError('Unknown configuration field')
+    c=DEFAULT|raw
+    for k,(typ,lo,hi,_,_) in SCHEMA.items():
+        v=c[k]
+        if type(v) not in (int,float) or not math.isfinite(v) or not lo<=v<=hi or (typ is int and int(v)!=v):
+            raise ValueError(f'{k}: expected {typ.__name__} between {lo} and {hi}')
+        c[k]=typ(v)
+    if type(c['record_snapshots']) is not bool:raise ValueError('record_snapshots must be boolean')
+    if c['resource_decay']==1 or (c['sensor_frame']==3 and not c['polar_signals']):raise ValueError('Gradient motor requires polar field; resource lifetime must be 0 or at least 2')
+    if c['native_fields'] and c['grid']%8: raise ValueError('Native multiresolution fields require world width divisible by 8')
+    if -1<c['mutation_budget']<0: raise ValueError('Mutation budget must be -1 (legacy rate) or nonnegative')
+    if c['initial']>c['capacity'] or c['slot']>=c['initial'] or c['delta']==0: raise ValueError('Require initial ≤ capacity, slot < initial, nonzero delta')
+    if c['ticks'] and c['intervention_tick']>c['ticks']:raise ValueError('Intervention tick cannot exceed run length')
+    h=c['hidden_size'];p=h*(51+h+1)+18*(h+1)
+    if h not in (8,16,32,64) or (c['weight_index']<8576 and c['weight_index']>=p):raise ValueError('Invalid recurrent size or parameter index for selected controller')
+    if c['perturb'] not in ('none','position','weight'): raise ValueError('Invalid perturbation')
+    if not isinstance(c['adapters'],str): raise ValueError('Invalid adapters')
+    ids=choose_adapters(found,None if c['adapters']=='auto' else c['adapters'])
+    return c,ids
+
+def engine_args(engine,c,ids,out):
+    args=[engine,'--adapters',','.join(map(str,ids)),'--out',str(out),'--verify-weights','--perturb',c['perturb']]
+    for k in SCHEMA: args.extend(['--'+k.replace('_','-'),str(c[k])])
+    return args
+
+class FrameStream:
+    """One authenticated loopback producer; bounded latest-only cache, no frame files."""
+    def __init__(self):
+        self.listener=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+        self.listener.bind(('127.0.0.1',0));self.listener.listen(1);self.listener.settimeout(.2)
+        self.port=self.listener.getsockname()[1];self.token=secrets.token_hex(32)
+        self.closed=threading.Event();self.lock=threading.Lock();self.frames={};self.counter=0;self.conn=None;self.error=None
+        self.thread=threading.Thread(target=self.receive,daemon=True);self.thread.start()
+    @staticmethod
+    def exact(conn,n):
+        data=bytearray(n);view=memoryview(data);at=0
+        while at<n:
+            got=conn.recv_into(view[at:]);
+            if not got:raise EOFError()
+            at+=got
+        return data
+    def receive(self):
+        try:
+            while not self.closed.is_set():
+                try:conn,_=self.listener.accept();break
+                except socket.timeout:continue
+            else:return
+            self.conn=conn
+            with conn:
+                conn.settimeout(10)
+                if self.exact(conn,64)!=self.token.encode():raise ValueError('Invalid frame producer token')
+                conn.settimeout(None)
+                while not self.closed.is_set():
+                    kind,n=struct.unpack('<BI',self.exact(conn,5))
+                    if kind not in (1,2) or not 0<n<=512*1024*1024:raise ValueError('Invalid frame header')
+                    data=self.exact(conn,n)
+                    with self.lock:self.counter+=1;self.frames[kind]=(str(self.counter),data)
+        except EOFError:pass
+        except (OSError,ValueError) as e:
+            if not self.closed.is_set():self.error=str(e)
+        finally:self.listener.close()
+    def get(self,kind):
+        with self.lock:return self.frames.get(kind,(None,None))
+    def close(self):
+        # Drain final frames on normal producer exit; interrupt only if needed.
+        self.thread.join(3 if self.conn else .5);self.closed.set()
+        if self.conn:
+            try:self.conn.shutdown(socket.SHUT_RDWR)
+            except OSError:pass
+        self.listener.close();self.thread.join(2)
+
+class Manager:
+    def __init__(self,engine,found,initial,root):
+        self.engine=engine;self.found=found;self.initial=initial;self.root=root
+        self.lock=threading.RLock();self.command=threading.Lock();self.thread=None;self.cancel=None
+        self.validated=set();self.token=secrets.token_urlsafe(32)
+        self.state={'phase':'idle','message':'Ready. Start the morphology template or edit settings.','run':None,'config':None,'selection':None}
+        self.out=None;self.log=None;self.stream=None
+        self.universe_thread=None;self.universe_cancel=None;self.universe_folder=None
+        self.universe={"phase":"idle","completed":0,"trials":0,"workers":0,"candidates":[],"message":"Ready"}
+    def update(self,**data):
+        with self.lock:self.state.update(data)
+    def status(self):
+        with self.lock:
+            d=self.state.copy(); out=self.out; log=self.log; stream=self.stream
+        d['frame_version']=stream.get(1)[0] if stream else None
+        if d['frame_version'] is None:
+            try:d['frame_version']=str((out/'latest.json').stat().st_mtime_ns) if out else None
+            except OSError:pass
+        d['has_frame']=d['frame_version'] is not None
+        if out and d['phase']=='running':
+            if (out/'pause.request').exists():
+                d['phase']='paused' if (out/'paused.ack').exists() else 'pausing';d['message']='Paused at committed tick' if d['phase']=='paused' else 'Waiting for tick boundary'
+            elif (out/'paused.ack').exists():d['phase']='resuming';d['message']='Resuming simulation'
+
+        if d['phase']=='failed' and log:
+            try:
+                with log.open('rb') as f:f.seek(max(0,log.stat().st_size-6000));d['error_log']=f.read().decode('utf-8','replace')
+            except OSError:pass
+        return d
+    def pause(self,enabled):
+        with self.command:
+            with self.lock:
+                if self.state['phase']!='running' or not self.out:raise ValueError('No active simulation')
+                flag=self.out/'pause.request'
+                if enabled:flag.touch()
+                else:flag.unlink(missing_ok=True)
+        return self.status()
+    def set_view(self,mode,run):
+        modes={'live':(20,0),'observe120':(20,120),'observe60':(20,60),'observe30':(20,30),'fast':(0,0)}
+        if not isinstance(mode,str) or mode not in modes:raise ValueError('Unknown view mode')
+        with self.command:
+            with self.lock:
+                if not self.out or run!=self.state['run']:raise ValueError('Run changed')
+                if self.state['phase'] not in ('starting','validating','running'):raise ValueError('No active run')
+                dest=self.out/'view.settings';tmp=dest.with_suffix('.tmp')
+                tmp.write_text('%d %d'%modes[mode],encoding='ascii')
+                for attempt in range(5):
+                    try:os.replace(tmp,dest);break
+                    except PermissionError:
+                        if attempt==4:raise
+                        time.sleep(.02)
+                self.state['view_mode']=mode
+        return self.status()
+    def universe_status(self):
+        with self.lock:return dict(self.universe)
+    def _stop_universe(self):
+        if self.universe_thread and self.universe_thread.is_alive():
+            self.universe_cancel.set();self.universe_thread.join(12)
+            if self.universe_thread.is_alive():raise RuntimeError('Discovery still stopping; try again.')
+    def stop_universe(self):
+        with self.command:self._stop_universe()
+        return self.universe_status()
+    def start_universe(self,raw):
+        if not isinstance(raw,dict):raise ValueError('Expected search configuration')
+        trials=raw.get('trials',12);ticks=raw.get('ticks',20000);search_seed=raw.get('search_seed',701);seed_policy=raw.get('seed_policy','vary');exploration=raw.get('exploration','wide')
+        if type(search_seed) is not int or not 0<=search_seed<=2147483647 or seed_policy not in ('vary','fixed') or exploration not in ('wide','focused'):raise ValueError('Invalid search seed or exploration mode')
+        if type(trials) is not int or not 1<=trials<=1000 or type(ticks) is not int or not 1000<=ticks<=1000000:raise ValueError('Search requires 1–1000 trials and 1,000–1,000,000 ticks per trial')
+        base,ids=validate(raw.get('config',{}),self.found)
+        base.update(ticks=ticks,every=max(100,ticks//80),perturb='none',intervention_tick=0,target_mode=0,slot=0,controller_mode=0)
+        # At most one search worker per selected adapter index. Physical adapter aliasing is possible.
+        ids=list(dict.fromkeys(ids))
+        with self.command:
+            self._stop();self._stop_universe()
+            folder=self.root/'universe'/datetime.now().strftime('%Y%m%d-%H%M%S-%f');folder.mkdir(parents=True)
+            self.universe_cancel=threading.Event()
+            with self.lock:
+                self.universe_folder=folder;self.universe=dict(phase='running',completed=0,trials=trials,workers=len(ids),candidates=[],recent=[],message='Searching independent worlds',run=folder.name)
+            self.universe_thread=threading.Thread(target=self.universe_worker,args=(base,ids,trials,folder,self.universe_cancel,search_seed,seed_policy,exploration),daemon=True);self.universe_thread.start()
+        return self.universe_status()
+    def universe_worker(self,base,ids,trials,folder,cancel,search_seed=701,seed_policy='vary',exploration='wide'):
+        import concurrent.futures,random,discover
+        rng=random.Random(search_seed);archive={};rows=[];seen=set()
+        def update(**data):
+            with self.lock:self.universe.update(data)
+        try:
+            (folder/'search.json').write_text(json.dumps(dict(base=base,adapters=ids,trials=trials,search_seed=search_seed,seed_policy=seed_policy,exploration=exploration,novelty_radius=discover.NOVELTY_RADIUS),indent=2),encoding='utf-8')
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(ids)) as pool:
+                for offset in range(0,trials,len(ids)):
+                    if cancel.is_set():break
+                    jobs=[]
+                    for j,adapter in enumerate(ids[:trials-offset]):
+                        i=offset+j;c,parent,label=discover.candidate(base,i,archive,rng,seen,seed_policy,exploration)
+                        jobs.append((label,pool.submit(discover.run_trial,self.engine,folder,i,adapter,c,parent['id'] if parent else None,7200,cancel)))
+                    for label,job in jobs:
+                        row=job.result();row['search_regime']=label;rows.append(row);discover.archive_update(archive,row);(folder/row['path']/'result.json').write_text(json.dumps(row,indent=2),encoding='utf-8')
+                    discover.write_archive(folder,rows,archive)
+                    champs=discover.representative_rows(archive)
+                    def compact(row):return {k:row[k] for k in ('id','config','score','population','generation','background_coverage','dense_fraction','void_fraction_4','neighbor_retention_all','max_rim_track_span','search_regime','valid','status','error','archive_decision','nearest_distance') if k in row}
+                    update(completed=len(rows),candidates=[compact(row) for row in champs],recent=[compact(row) for row in reversed(rows[-24:])],message=f'{len(rows)} / {trials} attempts · {len(archive)} niches · {sum(r["status"]=="failed" for r in rows)} failed')
+            update(phase='stopped' if cancel.is_set() else 'completed')
+        except Exception as e:update(phase='failed',message=str(e))
+    def universe_preview(self,run,idx):
+        with self.lock:
+            if self.universe.get('run')!=run or not any(c['id']==idx for c in self.universe['candidates']+self.universe.get('recent',[])):return None
+            folder=self.universe_folder
+        try:return (folder/f'trial-{idx:04d}'/'preview.png').read_bytes()
+        except OSError:return None
+    def stop(self):
+        with self.command:self._stop_universe();self._stop()
+    def _stop(self):
+        if self.thread and self.thread.is_alive():
+            self.cancel.set();self.thread.join(12)
+            if self.thread.is_alive():raise RuntimeError('Engine still stopping; try again in a moment.')
+    def start(self,raw):
+        c,ids=validate(raw,self.found)
+        with self.command:
+            self._stop_universe();self._stop()
+            run=datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+            folder=self.root/run;folder.mkdir(parents=True);out=folder/'out';out.mkdir()
+            (out/'view.settings').write_text('20 0',encoding='ascii')
+            (folder/'config.json').write_text(json.dumps(c|{'resolved_adapters':ids},indent=2),encoding='utf-8')
+            with self.lock:
+                self.out=out;self.log=None;self.stream=None;self.state={'phase':'starting','message':'Preparing experiment','run':run,'config':c,'selection':ids,'view_mode':'live'}
+            self.cancel=threading.Event()
+            self.thread=threading.Thread(target=self.worker,args=(c,ids,folder,out,self.cancel),daemon=True);self.thread.start()
+        return self.status()
+    def execute(self,args,log,cancel,on_frame=None,stream=None):
+        with self.lock:self.log=log
+        with log.open('wb') as output:
+            proc=subprocess.Popen(args,cwd=ROOT,stdout=output,stderr=subprocess.STDOUT,env=(os.environ|{"FLUTTER_STREAM_TOKEN":stream.token}) if stream else None)
+            try:
+                announced=False
+                while proc.poll() is None:
+                    if cancel.wait(.1):
+                        if on_frame:
+                            (on_frame/'stop.request').touch();(on_frame/'pause.request').unlink(missing_ok=True)
+                            try:proc.wait(timeout=5)
+                            except subprocess.TimeoutExpired:stop_process(proc)
+                        else:stop_process(proc)
+                        return None
+                    if on_frame and not announced and ((stream and stream.get(1)[0] is not None) or (on_frame/'latest.json').is_file()):
+                        self.update(phase='running',message='GPU simulation running');announced=True
+                return proc.returncode
+            finally:stop_process(proc)
+    def worker(self,c,ids,folder,out,cancel):
+        try:
+            key=tuple(ids)
+            # Validate actual ecological configuration as well as the adapter selection.
+            key=key+tuple(c[k] for k in list(SCHEMA)[8:] if k not in ('intervention_tick','weight_index','target_mode'))
+            if key not in self.validated:
+                self.update(phase='validating',message=f'Running {SMOKE_TICKS}-tick no-op GPU validation')
+                smoke=folder/'smoke';smoke.mkdir()
+                sc=c|dict(grid=24,initial=64,capacity=128,slot=0,ticks=SMOKE_TICKS,every=24,perturb='none',intervention_tick=0,target_mode=0)
+                code=self.execute(engine_args(self.engine,sc,ids,smoke),folder/'smoke.log',cancel)
+                if cancel.is_set():self.update(phase='stopped',message='Stopped');return
+                if code!=0 or not smoke_ok(read_frame(smoke),SMOKE_TICKS):raise RuntimeError('No-op GPU validation failed; experiment not started. See log below.')
+                self.validated.add(key)
+            self.update(phase='starting',message='Initializing neural cells')
+            stream=FrameStream()
+            with self.lock:self.stream=stream
+            args=engine_args(self.engine,c,ids,out)+['--stream-port',str(stream.port)]
+            if c['record_snapshots']:args+=['--record-snapshots']
+            else:args+=['--analysis-min-ms','750']
+            try:code=self.execute(args,folder/'simulation.log',cancel,out,stream)
+            finally:stream.close()
+            if cancel.is_set():self.update(phase='stopped',message='Stopped; last sample available for export')
+            elif code==0 and (stream.get(1)[0] is not None or (out/'latest.json').is_file()):self.update(phase='completed',message='Experiment complete; restart or choose another preset')
+            else:raise RuntimeError(f'Engine exited with code {code}. Last snapshot retained if available.')
+        except Exception as e:self.update(phase='failed',message=str(e))
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self,*args):pass
+    def local(self):
+        hosts=(f'127.0.0.1:{self.server.server_port}',f'localhost:{self.server.server_port}')
+        if self.server.server_port==80:hosts+=('127.0.0.1','localhost')
+        return self.headers.get('Host','') in hosts
+    def reply(self,data,status=200,kind='application/json; charset=utf-8',etag=None):
+        if isinstance(data,dict) or isinstance(data,list):data=json.dumps(data,allow_nan=False).encode()
+        self.send_response(status);self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Cross-Origin-Resource-Policy','same-origin');
+        if etag is not None:self.send_header('ETag',etag)
+        self.end_headers()
+        try:self.wfile.write(data)
+        except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):pass
+    def do_GET(self):
+        if not self.local():return self.reply({'error':'Invalid host'},403)
+        m=self.server.manager;u=urlsplit(self.path)
+        if u.path in ('/','/index.html'):return self.reply((ROOT/'web'/'index.html').read_bytes(),kind='text/html; charset=utf-8')
+        assets={'/app.js':('app.js','text/javascript; charset=utf-8'),'/optics.js':('optics.js','text/javascript; charset=utf-8'),'/morphology.js':('morphology.js','text/javascript; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8')}
+        if u.path in assets:
+            name,kind=assets[u.path];return self.reply((ROOT/'web'/name).read_bytes(),kind=kind)
+        if u.path=='/api/meta':return self.reply({'version':'0.16.0','schema':{k:[v[0].__name__,*v[1:]] for k,v in SCHEMA.items()},'presets':[{'name':n,'description':d,'config':DEFAULT|p} for n,d,p in PRESETS],'initial':m.initial,'defaults':DEFAULT,'adapters':{i:v[2] for i,v in m.found.items()},'token':m.token,'architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4}})
+        if u.path=='/api/universe':return self.reply(m.universe_status())
+        if u.path=='/api/universe/preview':
+            q=parse_qs(u.query)
+            try:data=m.universe_preview(q['run'][0],int(q['id'][0]))
+            except (KeyError,ValueError,IndexError):data=None
+            return self.reply(data,kind='image/png') if data is not None else self.reply({'error':'No preview'},404)
+        if u.path=='/api/status':return self.reply(m.status())
+        if u.path=='/api/report':
+            with m.lock:out=m.out;run=m.state['run'];stream=m.stream
+            if not out or parse_qs(u.query).get('run')!=[run]:return self.reply({'error':'No current run'},404)
+            buf=io.BytesIO()
+            with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as z:
+                for f in (out.parent/'config.json',out.parent/'simulation.log',out.parent/'smoke.log',out/'latest.json',out/'performance.json'):
+                    try:z.writestr(str(f.relative_to(out.parent)),f.read_bytes())
+                    except OSError:pass
+                if stream and not (out/'latest.json').exists():
+                    _,data=stream.get(1)
+                    if data is not None:z.writestr('out/latest.json',data)
+            return self.reply(buf.getvalue(),kind='application/zip')
+        if u.path=='/api/live':
+            with m.lock:out=m.out;run=m.state['run'];mode=m.state.get('view_mode','live');stream=m.stream
+            q=parse_qs(u.query)
+            if not out or q.get('run')!=[run]:return self.reply({'error':'No current run'},404)
+            if mode=='fast':return self.reply(b'',204)
+            if stream:
+                tag,data=stream.get(2)
+                if data is not None:return self.reply(b'',204,etag=tag) if q.get('after')==[tag] else self.reply(data,kind='application/octet-stream',etag=tag)
+            try:
+                wire=out/'live.bin'
+                binary=wire.exists()
+                if not binary:wire=out/'live.json'
+                with wire.open('rb') as f:
+                    tag=str(os.fstat(f.fileno()).st_mtime_ns)
+                    if q.get('after')==[tag]:return self.reply(b'',204,etag=tag)
+                    data=f.read()
+                return self.reply(data,kind='application/octet-stream' if binary else 'application/json; charset=utf-8',etag=tag)
+            except OSError:return self.reply(b'',204)
+        if u.path=='/api/frame':
+            with m.lock:out=m.out;run=m.state['run'];stream=m.stream
+            if not out or parse_qs(u.query).get('run')!=[run]:return self.reply({'error':'No current frame'},404)
+            if stream:
+                tag,data=stream.get(1)
+                if data is not None:return self.reply(data,etag=tag)
+            try:return self.reply((out/'latest.json').read_bytes())
+            except OSError:return self.reply({'error':'Awaiting committed snapshot'},404)
+        return self.reply({'error':'Not found'},404)
+    def do_POST(self):
+        m=self.server.manager
+        if not self.local() or self.headers.get('X-Flutter-Token')!=m.token or self.headers.get('Origin') not in (None,f'http://127.0.0.1:{self.server.server_port}',f'http://localhost:{self.server.server_port}'):
+            return self.reply({'error':'Unauthorized local request'},403)
+        try:
+            n=int(self.headers.get('Content-Length','0'))
+            if not 0<=n<=16384 or self.headers.get('Content-Type','').split(';')[0]!='application/json':raise ValueError('Expected JSON ≤16 KiB')
+            raw=json.loads(self.rfile.read(n))
+            if self.path=='/api/universe/start':return self.reply(m.start_universe(raw))
+            if self.path=='/api/universe/stop':return self.reply(m.stop_universe())
+            if self.path=='/api/view':return self.reply(m.set_view(raw.get('mode'),raw.get('run')))
+            if self.path=='/api/start':return self.reply(m.start(raw))
+            if self.path=='/api/pause':return self.reply(m.pause(True))
+            if self.path=='/api/resume':return self.reply(m.pause(False))
+            if self.path=='/api/stop':m.stop();return self.reply(m.status())
+            return self.reply({'error':'Not found'},404)
+        except (ValueError,TypeError,OverflowError) as e:return self.reply({'error':str(e)},400)
+        except Exception as e:return self.reply({'error':str(e)},500)
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--engine',type=Path,required=True);p.add_argument('--adapters',default='auto');p.add_argument('--perturb',default=None,choices=('weight','position','none'));p.add_argument('--port',type=int,default=8000);p.add_argument('--no-browser',action='store_true');p.add_argument('--auto-start',action='store_true');p.add_argument('--legacy-start',action='store_true');p.add_argument('--record-snapshots',action='store_true',default=None)
+    for k,(typ,_,_,d,_) in SCHEMA.items():p.add_argument('--'+k.replace('_','-'),type=typ,default=None)
+    a=p.parse_args();engine=str(a.engine.resolve(strict=True));root=ROOT/'runs';root.mkdir(exist_ok=True)
+    listing=subprocess.run([engine,'--list-adapters'],cwd=ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,encoding='utf-8',errors='replace')
+    print(listing.stdout,flush=True);(root/'adapters.txt').write_text(listing.stdout,encoding='utf-8')
+    if listing.returncode:raise RuntimeError('GPU enumeration failed')
+    found=parse_adapters(listing.stdout)
+    initial=(DEFAULT if a.legacy_start else TEMPLATE).copy()
+    initial.update({k:getattr(a,k) for k in DEFAULT if getattr(a,k) is not None})
+    if a.intervention_tick is None and (initial['perturb']=='none' or (initial['ticks'] and initial['ticks']<initial['intervention_tick'])):initial['intervention_tick']=0
+    validate(initial,found)
+    m=Manager(engine,found,initial,root)
+    try:server=ThreadingHTTPServer(('127.0.0.1',a.port),Handler)
+    except OSError:server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
+    server.manager=m;url=f'http://127.0.0.1:{server.server_port}/';print('FLUTTER manager:',url,'\nKeep terminal open; Ctrl+C shuts down all services.',flush=True)
+    if a.auto_start:m.start(initial)
+    if not a.no_browser:
+        try:webbrowser.open(url)
+        except Exception:pass
+    try:server.serve_forever()
+    except KeyboardInterrupt:print('\nStopping FLUTTER.',flush=True)
+    finally:m.stop();server.server_close()
+    return 0
+if __name__=='__main__':
+    sys.modules.setdefault('launch',sys.modules[__name__]);sys.exit(main())
