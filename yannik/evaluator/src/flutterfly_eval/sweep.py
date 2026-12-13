@@ -30,8 +30,6 @@ from .archive import (
     exclusive_sweep,
     media_url,
 )
-from .atlas import Atlas, record_world
-from .behavior import Behavior, measure_behavior, with_copies
 from .embedder import Embedder, TargetBank, build_butterfly_target_bank, compute_open_endedness
 from .flm import Tier0Verdict, check_tier0, load_flm, load_flm_sequence
 from .genome import WorldGenome, crossover_genomes, numpy_rng_from_python
@@ -65,10 +63,6 @@ class SweepConfig:
     #: Newest eval maps given to the tracker.
     track_window: int = 8
     max_rois: int = 4
-    #: Record every trial's structures in the Genome Atlas (`<archive_dir>/atlas`).
-    atlas: bool = True
-    #: Most structures per trial described for the atlas (the best `max_rois` are also scored).
-    atlas_structures: int = 32
     roi: RoiConfig = field(default_factory=RoiConfig)
     search_space: SearchSpace = field(default_factory=SearchSpace)
 
@@ -113,20 +107,9 @@ def _init_analysis_worker() -> None:
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 
 
-def _track_and_describe(maps, roi: RoiConfig, top_k: int, describe: bool, cell_diameter: float):
-    """Tracked structures, best first, and their behaviour descriptors (None if not wanted)."""
-    rois = track_rois(maps, roi, top_k=top_k)
-    if not describe:
-        return rois, [None] * len(rois)
-    return rois, with_copies([measure_behavior(maps, r, cell_diameter) for r in rois])
-
-
-def _track_files(
-    paths: list[Path], roi: RoiConfig, top_k: int, describe: bool, cell_diameter: float
-):
+def _track_files(paths: list[Path], roi: RoiConfig, top_k: int):
     # Read in the subprocess instead of sending megabytes of arrays through a pipe.
-    maps = [load_flm(path) for path in paths]
-    return _track_and_describe(maps, roi, top_k, describe, cell_diameter)
+    return track_rois([load_flm(path) for path in paths], roi, top_k=top_k)
 
 
 class Sweep:
@@ -135,7 +118,6 @@ class Sweep:
         self.sim = sim
         self.embedder = embedder
         self.archive = Archive(config.archive_dir, embedder.name, config.novelty_threshold)
-        self.atlas = Atlas.for_archive(config.archive_dir) if config.atlas else None
         self.bank: TargetBank | None = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -300,9 +282,6 @@ class Sweep:
             with self._lock:
                 self.archive.record_early_stop()
                 self.archive.save()
-                self._record_atlas(
-                    proposal, "early_stopped", maps[-1].tick if maps else 0, genome_out, [], []
-                )
             log.info(
                 "%s gpu%d stopped at tick %d: %s (%s) [%.0f s]",
                 proposal.exp_id,
@@ -316,22 +295,15 @@ class Sweep:
 
         checkpoints = {int(p.stem.split("_t")[1]): p for p in run_dir.glob("ckpt_t*.flf")}
         window = maps[-cfg.track_window :]
-        describe = self.atlas is not None
-        top_k = max(cfg.max_rois, cfg.atlas_structures) if describe else cfg.max_rois
-        cell_diameter = float(proposal.config.get("cell_diameter_texels", 1.0))
         if cpu is None:
-            rois, behaviors = _track_and_describe(window, cfg.roi, top_k, describe, cell_diameter)
+            rois = track_rois(window, cfg.roi, top_k=cfg.max_rois)
         else:
             paths = [run_dir / f"eval_t{m.tick:06}.flm" for m in window]
-            rois, behaviors = cpu.submit(
-                _track_files, paths, cfg.roi, top_k, describe, cell_diameter
-            ).result()
+            rois = cpu.submit(_track_files, paths, cfg.roi, cfg.max_rois).result()
         tracked = time.monotonic()
-        # Tracks come best first, so the scored ones are the same as without the atlas.
         scored = score_rois(
-            rois[: cfg.max_rois], checkpoints, self.sim, self.embedder, self.bank,
-            work / "crops", gpu, cpu=cpu,
-        )  # fmt: skip
+            rois, checkpoints, self.sim, self.embedder, self.bank, work / "crops", gpu, cpu=cpu
+        )
         macro_paths = sorted(run_dir.glob("macro_t*.png"))
         if not macro_paths or not checkpoints:
             raise SimError("the run finished without macro images or checkpoints")
@@ -346,13 +318,6 @@ class Sweep:
             self._archive_trial(
                 proposal, maps[-1], scored, trajectory, macro_paths[-1],
                 checkpoints[max(checkpoints)], genome_out, gpu, start,
-            )  # fmt: skip
-            meta = read_container_meta(checkpoints[max(checkpoints)])
-            self._record_atlas(
-                proposal, "evaluated", maps[-1].tick, genome_out,
-                list(zip(rois, behaviors, strict=True)), scored,
-                shader_hash=str(meta.get("compute_shader_hash", "")),
-                adapter_name=str(meta.get("adapter_name", "")),
             )  # fmt: skip
 
         log.info(
@@ -449,44 +414,6 @@ class Sweep:
             len(scored),
             time.monotonic() - start,
         )
-
-    def _record_atlas(
-        self, proposal: Proposal, status: str, ticks: int, genome_path: Path,
-        structures: list[tuple[object, Behavior | None]], scored: list[ScoredROI],
-        *, shader_hash: str = "", adapter_name: str = "",
-    ) -> None:  # fmt: skip
-        """Adds the trial and its described structures to the atlas. Never fails the trial."""
-        if self.atlas is None or not genome_path.exists():
-            return
-        try:
-            dna = WorldGenome.load(genome_path)
-            runs = self.config.archive_dir / "runs"
-            lineage = tuple(
-                WorldGenome.load(path).digest()
-                if exp_id and (path := runs / exp_id / "genome.json").exists()
-                else None
-                for exp_id in (proposal.parent_exp_id, proposal.parent_b_exp_id)
-            )
-            by_roi = {id(s.roi): s for s in scored}
-            observations = []
-            for roi, behavior in structures:
-                if behavior is None:
-                    continue
-                s = by_roi.get(id(roi))
-                track = roi.to_json()
-                if s is not None:
-                    track |= {"symmetry": round(s.symmetry, 4), "target_cal": round(s.target_cal, 4)}
-                observations.append((
-                    behavior, track, s.butterfly_score if s else None,
-                    s.organism_score if s else None,
-                ))  # fmt: skip
-            record_world(
-                self.atlas, proposal.exp_id, proposal.config, {1: dna}, observations,
-                status=status, ticks=ticks, shader_hash=shader_hash, adapter_name=adapter_name,
-                lineage={1: (*lineage, proposal.genome_op)},
-            )  # fmt: skip
-        except Exception:  # The atlas is a side record: the sweep goes on.
-            log.exception("%s: could not record the trial in the atlas", proposal.exp_id)
 
     def _update_elites(self, entry: ArchiveEntry, checkpoint: Path) -> None:
         """Keeps full checkpoints for the best active entries and publishes the leader's DNA."""

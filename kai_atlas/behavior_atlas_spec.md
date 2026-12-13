@@ -1,7 +1,7 @@
 # Behaviour Classification & Genome Atlas — Feature Specification
 
 > **Status:** Draft v0.2 (2026-12-13). Implemented so far: the descriptor without fission/fusion and the burst (§5), rule taxonomy v1 (§6.1), atlas storage and the sweep hook (§7), `atlas` CLI (§9.1). See §12.
-> **Scope:** `yannik/` (`sim-core`, `sim-server`, `evaluator/`, `dashboard/`)
+> **Scope:** `kai_atlas/` (a copy of `yannik/` with the atlas added) (`sim-core`, `sim-server`, `evaluator/`, `dashboard/`)
 > **Builds on:** [spec.md](spec.md) §7 (evaluation & discovery), [README.md](README.md) (several genomes, tissue identity)
 
 ## 1. Summary

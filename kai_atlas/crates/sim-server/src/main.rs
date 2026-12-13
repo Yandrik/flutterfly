@@ -1,0 +1,950 @@
+mod protocol;
+mod synthetic;
+mod video;
+mod worker;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use clap::{Parser, Subcommand, ValueEnum};
+use futures_util::{SinkExt, StreamExt};
+use sim_core::GpuContext;
+use sim_core::config::RenderMode;
+use tokio::sync::oneshot;
+use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
+use tracing::{info, warn};
+
+use crate::protocol::{
+    ClientMessage, NetworkArgs, ServerMessage, builtin_presets, list_checkpoints, pack_binary_frame,
+    resolve_preset,
+};
+use crate::synthetic::{generate_synthetic_suite, render_crops_batch};
+use crate::video::{
+    BreedHeroArgs, HeadlessRunArgs, RenderVideoArgs, breed_hero_cli, export_specimen_cli,
+    export_video, run_headless_trial,
+};
+use crate::worker::{GpuWorkerHandle, WorkerCommand};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "sim-server",
+    about = "Flutterfly multi-GPU WebGPU server, headless runner, and supersampled video exporter"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliRenderMode {
+    StainedGlass,
+    VoronoiDome,
+    Brightfield,
+}
+
+impl From<CliRenderMode> for RenderMode {
+    fn from(m: CliRenderMode) -> Self {
+        match m {
+            CliRenderMode::StainedGlass => RenderMode::StainedGlass,
+            CliRenderMode::VoronoiDome => RenderMode::VoronoiDome,
+            CliRenderMode::Brightfield => RenderMode::Brightfield,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// List detected hardware WebGPU/Vulkan adapters.
+    ListGpus,
+
+    /// Run multi-GPU live simulation + ACK-gated WebSocket streaming server.
+    Serve {
+        /// Comma-separated GPU indices (e.g. `0,1,2`) or `auto` for all discrete GPUs.
+        #[arg(long, default_value = "auto")]
+        gpus: String,
+
+        /// HTTP/WebSocket bind address (use 0.0.0.0:8080 for LAN/Tailscale).
+        #[arg(long, default_value = "0.0.0.0:8080")]
+        bind: SocketAddr,
+
+        /// Initial preset (`dev_bilateral`, `dev_polar`, `dev_cartesian`, `hero_1m`, `dense_2m`, or JSON path).
+        #[arg(long, default_value = "dev_bilateral")]
+        preset: String,
+
+        #[command(flatten)]
+        network: NetworkArgs,
+
+        /// Base random seed (each GPU worker adds its gpu_id if multiple GPUs are started).
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+
+        /// Default target simulation steps/sec per worker.
+        #[arg(long, default_value_t = 64.0)]
+        target_sps: f32,
+
+        /// Directory for saving & listing `.flf` checkpoints.
+        #[arg(long, default_value = "./checkpoints")]
+        checkpoints_dir: PathBuf,
+
+        /// Discovery archive directory containing `archive.json` + thumbnails/crops for the 2D scatter atlas.
+        #[arg(long, default_value = "./archive")]
+        archive_dir: PathBuf,
+
+        /// Static web dashboard build directory (`dashboard/dist`).
+        #[arg(long)]
+        dashboard_dir: Option<PathBuf>,
+    },
+
+    /// Export a 2x supersampled H.264 BT.709 MP4 video via ffmpeg.
+    Render {
+        /// Preset name, JSON config path, or `.flf` checkpoint path.
+        #[arg(long, default_value = "clonal")]
+        input: String,
+
+        /// Optional seed override (ignored when loading a `.flf` checkpoint).
+        #[arg(long)]
+        seed: Option<u64>,
+
+        /// Output `.mp4` path.
+        #[arg(long)]
+        output: PathBuf,
+
+        /// Hardware GPU index.
+        #[arg(long, default_value_t = 0)]
+        gpu: usize,
+
+        /// Warmup ticks before frame 0.
+        #[arg(long, default_value_t = 1000)]
+        warmup_ticks: u32,
+
+        /// Number of output video frames.
+        #[arg(long, default_value_t = 180)]
+        frames: u32,
+
+        /// Simulation ticks advanced between consecutive video frames.
+        #[arg(long, default_value_t = 4)]
+        ticks_per_frame: u32,
+
+        /// Output video framerate.
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
+
+        /// Output video width.
+        #[arg(long, default_value_t = 1080)]
+        width: u32,
+
+        /// Output video height.
+        #[arg(long, default_value_t = 1080)]
+        height: u32,
+
+        /// Disable 2x supersampling (default: enabled).
+        #[arg(long, default_value_t = false)]
+        no_supersample: bool,
+
+        /// Optional initial camera center X in world coordinates (defaults to grid_size / 2).
+        #[arg(long)]
+        cx: Option<f32>,
+
+        /// Optional initial camera center Y in world coordinates (defaults to grid_size / 2).
+        #[arg(long)]
+        cy: Option<f32>,
+
+        /// Starting zoom factor (ignored when `--storyboard` is provided).
+        #[arg(long, default_value_t = 1.0)]
+        zoom_start: f32,
+
+        /// Ending zoom factor (ignored when `--storyboard` is provided).
+        #[arg(long, default_value_t = 12.0)]
+        zoom_end: f32,
+
+        /// Shading mode (ignored when `--storyboard` is provided).
+        #[arg(long, value_enum, default_value_t = CliRenderMode::StainedGlass)]
+        mode: CliRenderMode,
+
+        /// Disable log-field contours (ignored when `--storyboard` is provided).
+        #[arg(long, default_value_t = false)]
+        no_contours: bool,
+
+        /// Smoothly track the local foreground organism centroid near `(cx, cy)` across frames.
+        #[arg(long, default_value_t = false)]
+        follow_roi: bool,
+
+        /// Optional multi-keyframe camera & shader choreography JSON (`storyboard.json`).
+        #[arg(long)]
+        storyboard: Option<PathBuf>,
+
+        /// libx264 CRF quality (lower = higher quality).
+        #[arg(long, default_value_t = 16)]
+        crf: u32,
+
+        /// libx264 encoder speed preset (`fast`, `medium`, `slow`).
+        #[arg(long, default_value = "medium")]
+        x264_preset: String,
+    },
+
+    /// Extract a single organism specimen around `(cx, cy, radius)` from a `.flf` checkpoint into `.flsp`.
+    ExportSpecimen {
+        /// Source `.flf` checkpoint path.
+        #[arg(long)]
+        checkpoint: PathBuf,
+
+        /// Organism center X in world coordinates.
+        #[arg(long)]
+        cx: f32,
+
+        /// Organism center Y in world coordinates.
+        #[arg(long)]
+        cy: f32,
+
+        /// Bounding radius in world texels.
+        #[arg(long)]
+        radius: f32,
+
+        /// Output `.flsp` specimen path.
+        #[arg(long)]
+        output: PathBuf,
+
+        /// Hardware GPU index.
+        #[arg(long, default_value_t = 0)]
+        gpu: usize,
+    },
+
+    /// Transplant a winning `.flsp` specimen into a scaled `1024²` Hero (`1M–3M`) world and save `.flf`.
+    BreedHero {
+        /// Source `.flsp` specimen file.
+        #[arg(long)]
+        specimen: PathBuf,
+
+        /// Base preset name, JSON config path, or source `.flf` checkpoint to scale physics from.
+        #[arg(long, default_value = "clonal")]
+        config: String,
+
+        /// Output Hero `.flf` checkpoint path.
+        #[arg(long)]
+        output: PathBuf,
+
+        /// Optional preview PNG path rendered at 6x zoom centered on the primary bred organism.
+        #[arg(long)]
+        preview_png: Option<PathBuf>,
+
+        /// Hardware GPU index.
+        #[arg(long, default_value_t = 0)]
+        gpu: usize,
+
+        /// Hero world grid resolution (default 1024).
+        #[arg(long, default_value_t = 1024)]
+        grid_size: u32,
+
+        /// Hero target population (1000000 for Hero 1M, up to 3000000 for Dense Hero 3M).
+        #[arg(long, default_value_t = 1_000_000)]
+        target_pop: u32,
+
+        /// Number of clonal specimen copies transplanted into the hero world.
+        #[arg(long, default_value_t = 4)]
+        copies: u32,
+
+        /// Optional seed override for the hero world.
+        #[arg(long)]
+        seed: Option<u64>,
+
+        /// Warmup ticks run after transplanting so organisms settle and build morphogen halos.
+        #[arg(long, default_value_t = 120)]
+        warmup_ticks: u32,
+
+        /// Optional shared `WorldGenome` JSON path for the hero world.
+        #[arg(long)]
+        genome: Option<PathBuf>,
+    },
+
+    /// Run a headless seeded trial and dump 256x256 `.flm` eval maps + `metrics.jsonl`.
+    Run {
+        /// Preset name or JSON config path.
+        #[arg(long, default_value = "search")]
+        preset: String,
+
+        #[command(flatten)]
+        network: NetworkArgs,
+
+        /// Optional seed override.
+        #[arg(long)]
+        seed: Option<u64>,
+
+        /// Hardware GPU index.
+        #[arg(long, default_value_t = 0)]
+        gpu: usize,
+
+        /// Total ticks to simulate.
+        #[arg(long, default_value_t = 2000)]
+        ticks: u32,
+
+        /// Dump a 256x256 `.flm` eval map every N ticks.
+        #[arg(long, default_value_t = 200)]
+        eval_interval: u32,
+
+        /// Dump a 384x384 1x macro PNG every N ticks for Open-Endedness trajectory embeddings (0 = off).
+        #[arg(long, default_value_t = 0)]
+        macro_interval: u32,
+
+        /// Output directory (e.g. `/dev/shm/run_001`).
+        #[arg(long)]
+        out_dir: PathBuf,
+
+        /// Also save final `.flf` checkpoint.
+        #[arg(long, default_value_t = false)]
+        save_checkpoint: bool,
+
+        /// Keep rolling `.flf` checkpoints from the last N eval intervals (for 4-frame organism motion strips).
+        #[arg(long, default_value_t = 0)]
+        keep_last_checkpoints: usize,
+
+        /// Only capture the final N planned evals, compressing in parallel with simulation.
+        /// Interrupted trials may have fewer or no checkpoints.
+        #[arg(long)]
+        tail_checkpoints: bool,
+
+        /// Also save final 1x macro PNG preview.
+        #[arg(long, default_value_t = false)]
+        save_preview_png: bool,
+
+        /// Optional shared `WorldGenome` JSON path to load into this run.
+        #[arg(long)]
+        genome: Option<PathBuf>,
+
+        /// Optional path to export the run's shared `WorldGenome` JSON at end of run.
+        #[arg(long)]
+        export_genome: Option<PathBuf>,
+
+        /// Early-stop fraction of target_pop after tick 500 (0 = disabled).
+        #[arg(long, default_value_t = 0.05)]
+        early_stop_pop_frac: f32,
+    },
+
+    /// Render a batch of zoomed organism crops from one or more `.flf` checkpoints.
+    RenderCrops {
+        /// Optional default `.flf` checkpoint path when crop entries omit `checkpoint`.
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+
+        /// JSON file containing a list of crop specs `{ cx, cy, zoom, width, height, contours, mode, out }`.
+        #[arg(long)]
+        crops: PathBuf,
+
+        /// Hardware GPU index.
+        #[arg(long, default_value_t = 0)]
+        gpu: usize,
+    },
+
+    /// Generate synthetic Voronoi butterfly targets, negative distractors, and a 4-snapshot moving
+    /// FLM1 + checkpoint sequence rendered through our own `voronoi_splat` + `voronoi_shade` shaders.
+    RenderSynthetic {
+        /// Output directory.
+        #[arg(long)]
+        out_dir: PathBuf,
+
+        /// Hardware GPU index.
+        #[arg(long, default_value_t = 0)]
+        gpu: usize,
+
+        /// Number of randomized synthetic butterfly target images to render.
+        #[arg(long, default_value_t = 16)]
+        count: usize,
+
+        /// Crop width & height in pixels.
+        #[arg(long, default_value_t = 384)]
+        size: u32,
+    },
+}
+
+struct AppState {
+    workers: HashMap<usize, Arc<GpuWorkerHandle>>,
+    gpu_order: Vec<usize>,
+    checkpoints_dir: PathBuf,
+    archive_dir: PathBuf,
+}
+
+fn parse_gpu_indices(spec: &str) -> Result<Vec<usize>> {
+    let adapters = GpuContext::list_adapters();
+    anyhow::ensure!(!adapters.is_empty(), "No WebGPU/Vulkan adapters found");
+
+    if spec.eq_ignore_ascii_case("auto") {
+        let discrete: Vec<usize> = adapters
+            .iter()
+            .filter(|a| a.device_type == "DiscreteGpu")
+            .map(|a| a.index)
+            .collect();
+        if !discrete.is_empty() {
+            return Ok(discrete);
+        }
+        return Ok(vec![0]);
+    }
+
+    let mut out = Vec::new();
+    for tok in spec.split(',') {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idx: usize = trimmed
+            .parse()
+            .with_context(|| format!("Invalid GPU index '{trimmed}'"))?;
+        anyhow::ensure!(
+            idx < adapters.len(),
+            "Requested GPU {idx}, but only {} adapter(s) detected: {:?}",
+            adapters.len(),
+            adapters
+                .iter()
+                .map(|a| format!("[{}] {}", a.index, a.name))
+                .collect::<Vec<_>>()
+        );
+        if !out.contains(&idx) {
+            out.push(idx);
+        }
+    }
+    anyhow::ensure!(!out.is_empty(), "At least one GPU index must be specified");
+    Ok(out)
+}
+
+fn detect_dashboard_dir(explicit: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p);
+    }
+    let candidates = [
+        PathBuf::from("dashboard/dist"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dashboard/dist"),
+    ];
+    candidates.into_iter().find(|p| p.join("index.html").is_file())
+}
+
+async fn api_gpus(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let list: Vec<_> = state
+        .gpu_order
+        .iter()
+        .filter_map(|id| state.workers.get(id).map(|w| w.summary()))
+        .collect();
+    axum::Json(list)
+}
+
+async fn api_presets() -> impl IntoResponse {
+    axum::Json(builtin_presets())
+}
+
+async fn api_checkpoints(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let dir = state.checkpoints_dir.clone();
+    let list = tokio::task::spawn_blocking(move || list_checkpoints(&dir))
+        .await
+        .unwrap_or_default();
+    axum::Json(list)
+}
+
+async fn api_archive(State(state): State<Arc<AppState>>) -> Response {
+    let path = state.archive_dir.join("archive.json");
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            r#"{"entries":[],"updated_unix_ms":0,"target_name":"synthetic_voronoi_butterfly","total_evaluated":0}"#,
+        )
+            .into_response(),
+    }
+}
+
+async fn api_archive_media(
+    Path(rel_path): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    // Reject path traversal cleanly
+    let rel = std::path::Path::new(&rel_path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+    {
+        return (StatusCode::BAD_REQUEST, "Invalid media path").into_response();
+    }
+    let full = state.archive_dir.join(rel);
+    match tokio::fs::read(&full).await {
+        Ok(bytes) => {
+            let mime = match full.extension().and_then(|e| e.to_str()) {
+                Some("png") => "image/png",
+                Some("jpg") | Some("jpeg") => "image/jpeg",
+                Some("webp") => "image/webp",
+                Some("json") => "application/json",
+                _ => "application/octet-stream",
+            };
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, HeaderValue::from_static(mime))],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "Archive media not found").into_response(),
+    }
+}
+
+async fn api_eval_map(
+    Path(gpu_id): Path<usize>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let Some(worker) = state.workers.get(&gpu_id) else {
+        return (StatusCode::NOT_FOUND, format!("Unknown GPU worker {gpu_id}")).into_response();
+    };
+    let (tx, rx) = oneshot::channel();
+    if worker
+        .cmd_tx
+        .send(WorkerCommand::ExtractEvalMap { reply_tx: tx })
+        .is_err()
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, "GPU worker offline").into_response();
+    }
+    match rx.await {
+        Ok(Ok(bytes)) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            )],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Eval map channel closed").into_response(),
+    }
+}
+
+async fn ws_gpu(
+    Path(gpu_id): Path<usize>,
+    State(state): State<Arc<AppState>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let Some(worker) = state.workers.get(&gpu_id).cloned() else {
+        return (StatusCode::NOT_FOUND, format!("Unknown GPU worker {gpu_id}")).into_response();
+    };
+    ws.on_upgrade(move |socket| handle_ws_session(socket, worker))
+}
+
+/// Manages one browser client's bidirectional WebSocket session with strict ACK backpressure
+/// (max 2 frames in flight per spec.md Section 6).
+async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let mut frame_rx = worker.frame_tx.subscribe();
+    let mut telemetry_rx = worker.telemetry_tx.subscribe();
+
+    worker.active_viewers.fetch_add(1, Ordering::Relaxed);
+    worker.ready_viewers.fetch_add(1, Ordering::Relaxed);
+    let _ = worker.cmd_tx.send(WorkerCommand::ForceFrame);
+    let mut is_ready_counted = true;
+
+    // Immediately send latest telemetry snapshot on connect so UI populates without delay.
+    if let Some(msg) = worker.latest_telemetry() {
+        if let Ok(text) = serde_json::to_string(&msg) {
+            let _ = ws_tx.send(Message::Text(text.into())).await;
+        }
+    }
+
+    let mut next_seq: u32 = 1;
+    let mut last_sent_seq: u32 = 0;
+    let mut last_acked_seq: u32 = 0;
+    let mut last_send_time = Instant::now();
+    let mut stall_check = tokio::time::interval(Duration::from_millis(500));
+
+    loop {
+        tokio::select! {
+            // 1. Incoming JSON commands & frame ACKs from browser
+            incoming = ws_rx.next() => {
+                let Some(Ok(msg)) = incoming else {
+                    break;
+                };
+                match msg {
+                    Message::Text(text) => {
+                        match serde_json::from_str::<ClientMessage>(&text) {
+                            Ok(ClientMessage::FrameAck { seq }) => {
+                                if seq > last_acked_seq {
+                                    last_acked_seq = seq;
+                                }
+                                let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
+                                if in_flight < 2 && !is_ready_counted {
+                                    worker.ready_viewers.fetch_add(1, Ordering::Relaxed);
+                                    is_ready_counted = true;
+                                }
+                            }
+                            Ok(cmd) => {
+                                let needs_reply = matches!(
+                                    cmd,
+                                    ClientMessage::LoadJob { .. }
+                                        | ClientMessage::ExportGenome { .. }
+                                        | ClientMessage::ImportGenome { .. }
+                                        | ClientMessage::InjectGenome { .. }
+                                        | ClientMessage::BreedSpecimen { .. }
+                                        | ClientMessage::SaveCheckpoint { .. }
+                                        | ClientMessage::InspectPixel { .. }
+                                );
+                                if needs_reply {
+                                    let (reply_tx, reply_rx) = oneshot::channel();
+                                    let _ = worker.cmd_tx.send(WorkerCommand::Client {
+                                        msg: cmd,
+                                        reply_tx: Some(reply_tx),
+                                    });
+                                    if let Ok(resp) = reply_rx.await {
+                                        if let Ok(json) = serde_json::to_string(&resp) {
+                                            if ws_tx.send(Message::Text(json.into())).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let _ = worker.cmd_tx.send(WorkerCommand::Client {
+                                        msg: cmd,
+                                        reply_tx: None,
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                let err_msg = ServerMessage::Status {
+                                    ok: false,
+                                    message: format!("Invalid command JSON: {e}"),
+                                };
+                                if let Ok(json) = serde_json::to_string(&err_msg) {
+                                    let _ = ws_tx.send(Message::Text(json.into())).await;
+                                }
+                            }
+                        }
+                    }
+                    Message::Close(_) => break,
+                    Message::Ping(payload) => {
+                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // 2. Outgoing Channel 2 binary JPEG frames (strict max 2 in flight!)
+            frame_res = frame_rx.recv() => {
+                match frame_res {
+                    Ok(frame) => {
+                        let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
+                        if in_flight >= 2 {
+                            continue;
+                        }
+                        let seq = next_seq;
+                        next_seq = next_seq.wrapping_add(1).max(1);
+                        let payload = pack_binary_frame(
+                            frame.tick,
+                            seq,
+                            frame.width,
+                            frame.height,
+                            &frame.jpeg,
+                        );
+                        if ws_tx.send(Message::Binary(Bytes::from(payload))).await.is_err() {
+                            break;
+                        }
+                        last_sent_seq = seq;
+                        last_send_time = Instant::now();
+                        if last_sent_seq.saturating_sub(last_acked_seq) >= 2 && is_ready_counted {
+                            worker.ready_viewers.fetch_sub(1, Ordering::Relaxed);
+                            is_ready_counted = false;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+
+            // 3. Outgoing Channel 1 JSON telemetry
+            tele_res = telemetry_rx.recv() => {
+                match tele_res {
+                    Ok(msg) => {
+                        if let Ok(json) = serde_json::to_string(&msg) {
+                            if ws_tx.send(Message::Text(json.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+
+            // 4. Safety recovery if a browser tab throttled background JS timers and dropped an ACK.
+            _ = stall_check.tick() => {
+                let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
+                if in_flight >= 2 && last_send_time.elapsed() > Duration::from_secs(3) {
+                    last_acked_seq = last_sent_seq.saturating_sub(1);
+                    if !is_ready_counted {
+                        worker.ready_viewers.fetch_add(1, Ordering::Relaxed);
+                        is_ready_counted = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if is_ready_counted {
+        worker.ready_viewers.fetch_sub(1, Ordering::Relaxed);
+    }
+    worker.active_viewers.fetch_sub(1, Ordering::Relaxed);
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,naga=warn,wgpu_core=warn,wgpu_hal=warn")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::ListGpus => {
+            for info in GpuContext::list_adapters() {
+                println!(
+                    "[{}] {} ({}, {}, driver {}) max_storage={} MiB",
+                    info.index,
+                    info.name,
+                    info.backend,
+                    info.device_type,
+                    info.driver_info,
+                    info.max_storage_buffer_binding_size / (1024 * 1024),
+                );
+            }
+            Ok(())
+        }
+        Commands::Render {
+            input,
+            seed,
+            output,
+            gpu,
+            warmup_ticks,
+            frames,
+            ticks_per_frame,
+            fps,
+            width,
+            height,
+            no_supersample,
+            cx,
+            cy,
+            zoom_start,
+            zoom_end,
+            mode,
+            no_contours,
+            follow_roi,
+            storyboard,
+            crf,
+            x264_preset,
+        } => export_video(RenderVideoArgs {
+            input,
+            seed,
+            output,
+            gpu,
+            warmup_ticks,
+            frames,
+            ticks_per_frame,
+            fps,
+            width,
+            height,
+            supersample: !no_supersample,
+            cx,
+            cy,
+            zoom_start,
+            zoom_end,
+            mode: mode.into(),
+            contours: !no_contours,
+            follow_roi,
+            storyboard,
+            crf,
+            x264_preset,
+        }),
+        Commands::ExportSpecimen {
+            checkpoint,
+            cx,
+            cy,
+            radius,
+            output,
+            gpu,
+        } => {
+            export_specimen_cli(&checkpoint, cx, cy, radius, &output, gpu)?;
+            Ok(())
+        }
+        Commands::BreedHero {
+            specimen,
+            config,
+            output,
+            preview_png,
+            gpu,
+            grid_size,
+            target_pop,
+            copies,
+            seed,
+            warmup_ticks,
+            genome,
+        } => {
+            breed_hero_cli(BreedHeroArgs {
+                specimen,
+                base_config: config,
+                output_checkpoint: output,
+                preview_png,
+                gpu,
+                grid_size,
+                target_pop,
+                copies,
+                seed,
+                warmup_ticks,
+                genome,
+            })?;
+            Ok(())
+        }
+        Commands::Run {
+            preset,
+            network,
+            seed,
+            gpu,
+            ticks,
+            eval_interval,
+            macro_interval,
+            out_dir,
+            save_checkpoint,
+            keep_last_checkpoints,
+            tail_checkpoints,
+            save_preview_png,
+            genome,
+            export_genome,
+            early_stop_pop_frac,
+        } => run_headless_trial(HeadlessRunArgs {
+            preset,
+            network,
+            seed,
+            gpu,
+            ticks,
+            eval_interval,
+            macro_interval,
+            out_dir,
+            save_checkpoint,
+            keep_last_checkpoints,
+            tail_checkpoints,
+            save_preview_png,
+            genome,
+            export_genome,
+            early_stop_pop_frac,
+        }),
+        Commands::RenderCrops {
+            checkpoint,
+            crops,
+            gpu,
+        } => {
+            render_crops_batch(checkpoint.as_deref(), &crops, gpu)?;
+            Ok(())
+        }
+        Commands::RenderSynthetic {
+            out_dir,
+            gpu,
+            count,
+            size,
+        } => generate_synthetic_suite(&out_dir, gpu, count, size),
+        Commands::Serve {
+            gpus,
+            bind,
+            preset,
+            network,
+            seed,
+            target_sps,
+            checkpoints_dir,
+            archive_dir,
+            dashboard_dir,
+        } => {
+            std::fs::create_dir_all(&checkpoints_dir)?;
+            let gpu_indices = parse_gpu_indices(&gpus)?;
+            let mut workers = HashMap::new();
+            for &gpu_id in &gpu_indices {
+                let cfg = network.apply(resolve_preset(
+                    &preset,
+                    Some(seed.wrapping_add(gpu_id as u64)),
+                )?)?;
+                let handle = Arc::new(GpuWorkerHandle::spawn(
+                    gpu_id,
+                    cfg,
+                    checkpoints_dir.clone(),
+                    archive_dir.clone(),
+                    target_sps,
+                )?);
+                workers.insert(gpu_id, handle);
+            }
+
+            let state = Arc::new(AppState {
+                workers,
+                gpu_order: gpu_indices.clone(),
+                checkpoints_dir,
+                archive_dir,
+            });
+
+            let mut app = Router::new()
+                .route("/api/gpus", get(api_gpus))
+                .route("/api/presets", get(api_presets))
+                .route("/api/checkpoints", get(api_checkpoints))
+                .route("/api/archive", get(api_archive))
+                .route("/api/archive/media/{*path}", get(api_archive_media))
+                .route("/api/gpu/{id}/eval-map", get(api_eval_map))
+                .route("/ws/gpu/{id}", get(ws_gpu))
+                .layer(CorsLayer::permissive())
+                .with_state(state.clone());
+
+            if let Some(dist_dir) = detect_dashboard_dir(dashboard_dir) {
+                info!(dir = ?dist_dir, "Serving static dashboard UI");
+                let index_html = dist_dir.join("index.html");
+                let serve_dir = ServeDir::new(&dist_dir).fallback(ServeFile::new(index_html));
+                app = app.fallback_service(serve_dir);
+            } else {
+                warn!("No dashboard/dist directory found — serving API/WebSocket endpoints only");
+            }
+
+            let listener = tokio::net::TcpListener::bind(bind)
+                .await
+                .with_context(|| format!("Failed to bind HTTP/WS server on {bind}"))?;
+            info!(
+                addr = %bind,
+                gpus = ?gpu_indices,
+                "Flutterfly sim-server listening"
+            );
+
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = tokio::signal::ctrl_c().await;
+                    info!("Received Ctrl-C, shutting down GPU workers");
+                    for worker in state.workers.values() {
+                        let _ = worker.cmd_tx.send(WorkerCommand::Shutdown);
+                    }
+                })
+                .await?;
+
+            Ok(())
+        }
+    }
+}

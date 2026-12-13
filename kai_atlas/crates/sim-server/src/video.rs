@@ -1,0 +1,764 @@
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use sim_core::config::{CameraState, RenderConfig, RenderMode, SimConfig};
+use sim_core::{
+    EVAL_MAP_SIZE, EvalMapExtractor, GpuContext, SimEngine, SimRenderer, WorldGenome,
+    export_specimen, load_checkpoint, read_checkpoint_meta, save_checkpoint, transplant_specimen,
+};
+use tracing::{info, warn};
+
+use crate::protocol::{NetworkArgs, resolve_preset};
+
+/// Single keyframe in a choreographed hero video `storyboard.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoryboardKeyframe {
+    /// Normalized timeline position in `[0.0, 1.0]`.
+    pub t: f32,
+    pub cx: f32,
+    pub cy: f32,
+    pub zoom: f32,
+    #[serde(default = "default_render_mode")]
+    pub mode: RenderMode,
+    #[serde(default = "default_true")]
+    pub contours: bool,
+    #[serde(default = "default_contour_opacity")]
+    pub contour_opacity: f32,
+    #[serde(default = "default_bloom")]
+    pub bloom: f32,
+    #[serde(default = "default_exposure")]
+    pub exposure: f32,
+}
+
+fn default_render_mode() -> RenderMode {
+    RenderMode::StainedGlass
+}
+fn default_true() -> bool {
+    true
+}
+fn default_contour_opacity() -> f32 {
+    0.38
+}
+fn default_bloom() -> f32 {
+    0.32
+}
+fn default_exposure() -> f32 {
+    1.15
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Storyboard {
+    pub keyframes: Vec<StoryboardKeyframe>,
+}
+
+impl Storyboard {
+    fn sample(&self, t: f32, grid_size: f32) -> (CameraState, RenderConfig) {
+        let mut rcfg = RenderConfig::default();
+        if self.keyframes.is_empty() {
+            return (CameraState::centered(grid_size as u32), rcfg);
+        }
+        let t = t.clamp(0.0, 1.0);
+        let mut idx = 0usize;
+        while idx + 1 < self.keyframes.len() && self.keyframes[idx + 1].t <= t {
+            idx += 1;
+        }
+        let a = &self.keyframes[idx];
+        let b = if idx + 1 < self.keyframes.len() {
+            &self.keyframes[idx + 1]
+        } else {
+            a
+        };
+        let span = (b.t - a.t).max(1e-6);
+        let u = ((t - a.t) / span).clamp(0.0, 1.0);
+        // Smoothstep cubic ease-in-out
+        let s = u * u * (3.0 - 2.0 * u);
+
+        // Shortest toroidal pan between keyframe centers
+        let mut dx = b.cx - a.cx;
+        dx -= grid_size * (dx / grid_size).round();
+        let mut dy = b.cy - a.cy;
+        dy -= grid_size * (dy / grid_size).round();
+
+        let mut cam = CameraState {
+            cx: a.cx + dx * s,
+            cy: a.cy + dy * s,
+            zoom: (a.zoom.max(0.5).ln() + (b.zoom.max(0.5).ln() - a.zoom.max(0.5).ln()) * s)
+                .exp(),
+        };
+        cam.wrap(grid_size as u32);
+
+        // Step shader mode at midpoint (clean microscope filter switch)
+        let active = if u < 0.5 { a } else { b };
+        rcfg.mode = active.mode;
+        rcfg.contours_enabled = active.contours;
+        rcfg.contour_opacity = a.contour_opacity + (b.contour_opacity - a.contour_opacity) * s;
+        rcfg.bloom_strength = if rcfg.mode == RenderMode::Brightfield {
+            0.0
+        } else {
+            a.bloom + (b.bloom - a.bloom) * s
+        };
+        rcfg.exposure = a.exposure + (b.exposure - a.exposure) * s;
+        (cam, rcfg)
+    }
+}
+
+pub struct RenderVideoArgs {
+    pub input: String,
+    pub seed: Option<u64>,
+    pub output: PathBuf,
+    pub gpu: usize,
+    pub warmup_ticks: u32,
+    pub frames: u32,
+    pub ticks_per_frame: u32,
+    pub fps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub supersample: bool,
+    pub cx: Option<f32>,
+    pub cy: Option<f32>,
+    pub zoom_start: f32,
+    pub zoom_end: f32,
+    pub mode: RenderMode,
+    pub contours: bool,
+    pub follow_roi: bool,
+    pub storyboard: Option<PathBuf>,
+    pub crf: u32,
+    pub x264_preset: String,
+}
+
+/// Smoothly refine tracked `(cx, cy)` toward the local density center-of-mass within `search_radius`
+/// world texels (toroidally wrapped) using the 256x256 GPU eval map.
+fn track_local_centroid(
+    eval_extractor: &mut EvalMapExtractor,
+    engine: &SimEngine,
+    cx: f32,
+    cy: f32,
+    search_radius: f32,
+) -> Result<(f32, f32)> {
+    let em = eval_extractor.extract(engine)?;
+    let g = engine.config().grid_size as f32;
+    let bin_world = g / (EVAL_MAP_SIZE as f32);
+    let r_bins = (search_radius / bin_world).ceil() as i32;
+    let cbx = ((cx / bin_world).floor() as i32).rem_euclid(EVAL_MAP_SIZE as i32);
+    let cby = ((cy / bin_world).floor() as i32).rem_euclid(EVAL_MAP_SIZE as i32);
+    let r2 = search_radius * search_radius;
+
+    let mut w_sum = 0.0f64;
+    let mut dx_sum = 0.0f64;
+    let mut dy_sum = 0.0f64;
+    for oy in -r_bins..=r_bins {
+        let by = (cby + oy).rem_euclid(EVAL_MAP_SIZE as i32) as usize;
+        for ox in -r_bins..=r_bins {
+            let bx = (cbx + ox).rem_euclid(EVAL_MAP_SIZE as i32) as usize;
+            let d = em.density[by * (EVAL_MAP_SIZE as usize) + bx];
+            if d <= 0.5 {
+                continue;
+            }
+            let wx = (bx as f32 + 0.5) * bin_world;
+            let wy = (by as f32 + 0.5) * bin_world;
+            let mut dx = wx - cx;
+            dx -= g * (dx / g).round();
+            let mut dy = wy - cy;
+            dy -= g * (dy / g).round();
+            if dx * dx + dy * dy <= r2 {
+                // Weight higher-density core bins slightly more strongly to lock onto organisms
+                let w = (d as f64) * (d as f64);
+                w_sum += w;
+                dx_sum += w * dx as f64;
+                dy_sum += w * dy as f64;
+            }
+        }
+    }
+
+    if w_sum > 1e-3 {
+        let nx = (cx + (dx_sum / w_sum) as f32).rem_euclid(g);
+        let ny = (cy + (dy_sum / w_sum) as f32).rem_euclid(g);
+        Ok((nx, ny))
+    } else {
+        Ok((cx, cy))
+    }
+}
+
+/// Export an H.264 BT.709 MP4 video via `ffmpeg` using optional 2x supersampling,
+/// multi-keyframe storyboard choreography, and optional ROI centroid tracking.
+pub fn export_video(args: RenderVideoArgs) -> Result<()> {
+    let gpu = GpuContext::new_headless(args.gpu)?;
+
+    let (mut engine, grid_size) = if args.input.ends_with(".flf") {
+        let meta = read_checkpoint_meta(Path::new(&args.input))?;
+        let mut engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), meta.config.clone())?;
+        load_checkpoint(&mut engine, Path::new(&args.input))?;
+        let g = engine.config().grid_size;
+        (engine, g)
+    } else {
+        let cfg = resolve_preset(&args.input, args.seed)?;
+        let g = cfg.grid_size;
+        let engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), cfg)?;
+        (engine, g)
+    };
+
+    let storyboard: Option<Storyboard> = match &args.storyboard {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("Failed to read storyboard JSON at {:?}", path))?;
+            let mut sb: Storyboard = serde_json::from_str(&text)
+                .with_context(|| format!("Failed to parse storyboard JSON at {:?}", path))?;
+            sb.keyframes.sort_by(|a, b| a.t.total_cmp(&b.t));
+            Some(sb)
+        }
+        None => None,
+    };
+
+    if args.warmup_ticks > 0 {
+        info!(ticks = args.warmup_ticks, "Running warmup ticks before video capture");
+        let mut rem = args.warmup_ticks;
+        while rem > 0 {
+            let chunk = rem.min(64);
+            engine.step(chunk);
+            rem -= chunk;
+        }
+        gpu.device.poll(wgpu::Maintain::Wait);
+    }
+
+    let mut renderer = SimRenderer::new(
+        gpu.device.clone(),
+        gpu.queue.clone(),
+        wgpu::TextureFormat::Rgba8Unorm,
+        args.width,
+        args.height,
+    )?;
+    let mut eval_extractor = if args.follow_roi {
+        Some(EvalMapExtractor::new(gpu.device.clone(), gpu.queue.clone())?)
+    } else {
+        None
+    };
+
+    if let Some(parent) = args.output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let size_arg = format!("{}x{}", args.width, args.height);
+    let fps_arg = args.fps.to_string();
+    let crf_arg = args.crf.to_string();
+
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            &size_arg,
+            "-r",
+            &fps_arg,
+            "-i",
+            "-",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-crf",
+            &crf_arg,
+            "-preset",
+            &args.x264_preset,
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&args.output)
+        .stdin(Stdio::piped())
+        .spawn()
+        .context("Failed to spawn ffmpeg (is ffmpeg installed on PATH?)")?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("Failed to open ffmpeg stdin pipe")?;
+
+    let g_f32 = grid_size as f32;
+    let mut tracked_cx = args.cx.unwrap_or(g_f32 * 0.5).rem_euclid(g_f32);
+    let mut tracked_cy = args.cy.unwrap_or(g_f32 * 0.5).rem_euclid(g_f32);
+    let t0 = Instant::now();
+
+    for frame_idx in 0..args.frames {
+        let frac = if args.frames <= 1 {
+            0.0
+        } else {
+            frame_idx as f32 / (args.frames - 1) as f32
+        };
+
+        if frame_idx > 0 && args.ticks_per_frame > 0 {
+            engine.step(args.ticks_per_frame);
+            gpu.device.poll(wgpu::Maintain::Wait);
+        }
+
+        let (mut camera, render_cfg) = if let Some(sb) = &storyboard {
+            sb.sample(frac, g_f32)
+        } else {
+            let mut rcfg = RenderConfig::default();
+            rcfg.mode = args.mode;
+            rcfg.contours_enabled = args.contours;
+            if rcfg.mode == RenderMode::Brightfield {
+                rcfg.bloom_strength = 0.0;
+            }
+            let log_z0 = args.zoom_start.max(0.5).ln();
+            let log_z1 = args.zoom_end.max(0.5).ln();
+            let mut cam = CameraState {
+                cx: tracked_cx,
+                cy: tracked_cy,
+                zoom: (log_z0 + (log_z1 - log_z0) * frac).exp(),
+            };
+            cam.wrap(grid_size);
+            (cam, rcfg)
+        };
+
+        if let Some(ext) = eval_extractor.as_mut() {
+            let search_r = (g_f32 / camera.zoom.max(2.0) * 0.45).clamp(18.0, 96.0);
+            if let Ok((nx, ny)) = track_local_centroid(ext, &engine, tracked_cx, tracked_cy, search_r)
+            {
+                let mut dx = nx - tracked_cx;
+                dx -= g_f32 * (dx / g_f32).round();
+                let mut dy = ny - tracked_cy;
+                dy -= g_f32 * (dy / g_f32).round();
+                tracked_cx = (tracked_cx + 0.25 * dx).rem_euclid(g_f32);
+                tracked_cy = (tracked_cy + 0.25 * dy).rem_euclid(g_f32);
+            }
+            camera.cx = tracked_cx;
+            camera.cy = tracked_cy;
+        }
+
+        let res = engine.resources();
+        let rgba = if args.supersample {
+            renderer.render_to_rgba8_supersampled(&res, &camera, &render_cfg, args.width, args.height)?
+        } else {
+            renderer.render_to_rgba8(&res, &camera, &render_cfg, args.width, args.height)?
+        };
+        stdin
+            .write_all(&rgba)
+            .context("Failed writing RGBA frame to ffmpeg stdin")?;
+    }
+
+    drop(stdin);
+    let status = child.wait().context("Failed waiting on ffmpeg process")?;
+    anyhow::ensure!(status.success(), "ffmpeg exited with status {status}");
+
+    info!(
+        output = ?args.output,
+        frames = args.frames,
+        elapsed_s = t0.elapsed().as_secs_f32(),
+        supersample = args.supersample,
+        follow_roi = args.follow_roi,
+        "Exported MP4 video"
+    );
+    Ok(())
+}
+
+/// Extract a single organism specimen (positions + states + weights) around `(cx, cy, radius)`
+/// from a `.flf` checkpoint into a `.flsp` file.
+pub fn export_specimen_cli(
+    checkpoint: &Path,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    output: &Path,
+    gpu_index: usize,
+) -> Result<usize> {
+    let meta = read_checkpoint_meta(checkpoint)?;
+    let gpu = GpuContext::new_headless(gpu_index)?;
+    let mut engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), meta.config.clone())?;
+    load_checkpoint(&mut engine, checkpoint)?;
+
+    let g = engine.config().grid_size as f32;
+    let r = radius.clamp(4.0, g * 0.45);
+    let bbox_min = [(cx - r).rem_euclid(g), (cy - r).rem_euclid(g)];
+    let bbox_max = [(cx + r).rem_euclid(g), (cy + r).rem_euclid(g)];
+    let count = export_specimen(&engine, bbox_min, bbox_max, output)?;
+    info!(
+        checkpoint = ?checkpoint,
+        output = ?output,
+        cells = count,
+        cx,
+        cy,
+        radius = r,
+        "Exported organism specimen"
+    );
+    Ok(count)
+}
+
+pub struct BreedHeroArgs {
+    pub specimen: PathBuf,
+    pub base_config: String,
+    pub output_checkpoint: PathBuf,
+    pub preview_png: Option<PathBuf>,
+    pub gpu: usize,
+    pub grid_size: u32,
+    pub target_pop: u32,
+    pub copies: u32,
+    pub seed: Option<u64>,
+    pub warmup_ticks: u32,
+    pub genome: Option<PathBuf>,
+}
+
+/// Build a scale-invariant Hero SimConfig scaled from `base` onto `grid_size` & `target_pop`.
+pub fn scale_config_to_hero(mut base: SimConfig, grid_size: u32, target_pop: u32) -> SimConfig {
+    let old_density = (base.target_pop as f32) / ((base.grid_size as f32) * (base.grid_size as f32));
+    let new_density = (target_pop as f32) / ((grid_size as f32) * (grid_size as f32));
+    let density_ratio = (new_density / old_density.max(1e-4)).clamp(0.25, 4.0);
+    // Preserve `cell_diameter_texels` across 512² -> 1024² (1M) so morphogen ranges in cell units
+    // and advection/diffusion ratios remain invariant; only shrink for 2M-3M mega-density worlds.
+    if new_density > 1.35 && density_ratio > 1.35 {
+        base.cell_diameter_texels = (base.cell_diameter_texels / (new_density / 1.15).sqrt()).clamp(0.52, 1.2);
+    }
+    base.preset_name = format!("{}_hero_{}", base.preset_name, grid_size);
+    base.grid_size = grid_size;
+    base.target_pop = target_pop;
+    base.max_cells = ((target_pop as f64) * 1.12).ceil() as u32;
+    base.max_cells = base.max_cells.clamp(target_pop + 8192, 4_194_304);
+    base.initial_pop = if base.turnover_rate > 0.0 {
+        ((target_pop as f64) * 0.90).round() as u32
+    } else {
+        (target_pop / 6).clamp(8_000, base.max_cells / 2)
+    };
+    if base.num_oases > 0 {
+        let scale_g = (grid_size as f32) / 512.0;
+        base.oasis_radius = (base.oasis_radius * scale_g).clamp(16.0, 140.0);
+        base.num_oases = (base.num_oases + 2).min(8);
+    }
+    base
+}
+
+/// Arrange `copies` transplant centers cleanly around `(grid/2, grid/2)` with primary copy dead-center.
+pub fn specimen_ring_centers(grid_size: u32, copies: u32) -> Vec<[f32; 2]> {
+    let g = grid_size as f32;
+    let half = g * 0.5;
+    let n = copies.clamp(1, 16) as usize;
+    let mut centers = Vec::with_capacity(n);
+    centers.push([half, half]);
+    if n > 1 {
+        let ring = n - 1;
+        let radius = g * 0.22;
+        for i in 0..ring {
+            let angle = (i as f32) * std::f32::consts::TAU / (ring as f32);
+            centers.push([
+                (half + radius * angle.cos()).rem_euclid(g),
+                (half + radius * angle.sin()).rem_euclid(g),
+            ]);
+        }
+    }
+    centers
+}
+
+/// Transplant a winning `.flsp` organism specimen into a fresh `1024²` Hero (`1M–3M`) world,
+/// optionally warm it up, and save a ready-to-render `.flf` checkpoint + preview PNG.
+pub fn breed_hero_cli(args: BreedHeroArgs) -> Result<usize> {
+    let base_cfg = if args.base_config.ends_with(".flf") {
+        read_checkpoint_meta(Path::new(&args.base_config))?.config
+    } else {
+        resolve_preset(&args.base_config, args.seed)?
+    };
+    let mut hero_cfg = scale_config_to_hero(base_cfg, args.grid_size, args.target_pop);
+    if let Some(s) = args.seed {
+        hero_cfg.seed = s;
+    }
+    hero_cfg.validate()?;
+
+    let gpu = GpuContext::new_headless(args.gpu)?;
+    let mut engine = if let Some(genome_path) = &args.genome {
+        let genome = WorldGenome::load_json(genome_path)?;
+        info!(genome = ?genome_path, hash = %genome.hash(), "Loaded shared world genome for hero");
+        SimEngine::new_with_genome(gpu.device.clone(), gpu.queue.clone(), hero_cfg.clone(), genome)?
+    } else {
+        SimEngine::new(gpu.device.clone(), gpu.queue.clone(), hero_cfg.clone())?
+    };
+
+    let centers = specimen_ring_centers(hero_cfg.grid_size, args.copies);
+    let mut total_transplanted = 0usize;
+    for center in &centers {
+        total_transplanted += transplant_specimen(&mut engine, &args.specimen, *center)?;
+    }
+
+    if args.warmup_ticks > 0 {
+        let mut rem = args.warmup_ticks;
+        while rem > 0 {
+            let batch = rem.min(64);
+            engine.step(batch);
+            rem -= batch;
+        }
+        gpu.device.poll(wgpu::Maintain::Wait);
+    }
+
+    let mut render_hash = String::new();
+    if let Some(png_path) = &args.preview_png {
+        let mut renderer = SimRenderer::new(
+            gpu.device.clone(),
+            gpu.queue.clone(),
+            wgpu::TextureFormat::Rgba8Unorm,
+            1024,
+            1024,
+        )?;
+        render_hash = renderer.shader_hash();
+        let res = engine.resources();
+        let cam = CameraState {
+            cx: hero_cfg.grid_size as f32 * 0.5,
+            cy: hero_cfg.grid_size as f32 * 0.5,
+            zoom: 6.0,
+        };
+        let rcfg = RenderConfig::default();
+        renderer.save_png(&res, &cam, &rcfg, 1024, 1024, png_path)?;
+    }
+
+    save_checkpoint(&engine, &gpu.info.name, &render_hash, &args.output_checkpoint)?;
+    info!(
+        specimen = ?args.specimen,
+        output = ?args.output_checkpoint,
+        copies = centers.len(),
+        transplanted_cells = total_transplanted,
+        grid_size = hero_cfg.grid_size,
+        target_pop = hero_cfg.target_pop,
+        warmup_ticks = args.warmup_ticks,
+        "Bred specimen into Hero world checkpoint"
+    );
+    Ok(total_transplanted)
+}
+
+pub struct HeadlessRunArgs {
+    pub preset: String,
+    pub network: NetworkArgs,
+    pub seed: Option<u64>,
+    pub gpu: usize,
+    pub ticks: u32,
+    pub eval_interval: u32,
+    pub macro_interval: u32,
+    pub out_dir: PathBuf,
+    pub save_checkpoint: bool,
+    pub keep_last_checkpoints: usize,
+    pub tail_checkpoints: bool,
+    pub save_preview_png: bool,
+    pub genome: Option<PathBuf>,
+    pub export_genome: Option<PathBuf>,
+    pub early_stop_pop_frac: f32,
+}
+
+// A partial last interval also produces a snapshot at the requested final tick.
+fn in_checkpoint_tail(tick: u32, end: u32, interval: u32, keep: usize) -> bool {
+    ((end - tick).div_ceil(interval) as usize) < keep
+}
+
+#[test]
+fn checkpoint_tail_counts_final_partial_interval() {
+    let selected = |end, keep| {
+        [160, 320, 480, end]
+            .into_iter()
+            .filter(|&t| in_checkpoint_tail(t, end, 160, keep))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(selected(640, 2), [480, 640]);
+    assert_eq!(selected(481, 2), [480, 481]);
+    assert_eq!(selected(481, 4), [160, 320, 480, 481]);
+    assert!(selected(640, 0).is_empty());
+}
+
+fn finish_snapshot(writer: &mut Option<std::thread::JoinHandle<Result<()>>>) -> Result<()> {
+    if let Some(handle) = writer.take() {
+        handle.join().map_err(|_| anyhow::anyhow!("checkpoint writer panicked"))??;
+    }
+    Ok(())
+}
+
+/// Run a deterministic headless trial, dumping 256x256 `.flm` eval maps + `metrics.jsonl`
+/// + periodic macro PNGs + rolling checkpoints + optional shared `WorldGenome` I/O.
+pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
+    std::fs::create_dir_all(&args.out_dir)?;
+    let cfg = args.network.apply(resolve_preset(&args.preset, args.seed)?)?;
+    let gpu = GpuContext::new_headless(args.gpu)?;
+    let mut engine = if let Some(genome_path) = &args.genome {
+        let genome = WorldGenome::load_json(genome_path)?;
+        info!(genome = ?genome_path, hash = %genome.hash(), "Loaded shared world genome");
+        SimEngine::new_with_genome(gpu.device.clone(), gpu.queue.clone(), cfg.clone(), genome)?
+    } else {
+        SimEngine::new(gpu.device.clone(), gpu.queue.clone(), cfg.clone())?
+    };
+
+    let mut eval_extractor = EvalMapExtractor::new(gpu.device.clone(), gpu.queue.clone())?;
+    let need_renderer = args.save_preview_png || args.macro_interval > 0;
+    let mut renderer = if need_renderer {
+        Some(SimRenderer::new(
+            gpu.device.clone(),
+            gpu.queue.clone(),
+            wgpu::TextureFormat::Rgba8Unorm,
+            384,
+            384,
+        )?)
+    } else {
+        None
+    };
+    let render_hash = renderer
+        .as_ref()
+        .map(SimRenderer::shader_hash)
+        .unwrap_or_default();
+
+    let metrics_path = args.out_dir.join("metrics.jsonl");
+    let mut metrics_file = BufWriter::new(File::create(&metrics_path)?);
+    std::fs::write(
+        args.out_dir.join("config.json"),
+        serde_json::to_string_pretty(&cfg)?,
+    )?;
+
+    let t0 = Instant::now();
+    let eval_iv = args.eval_interval.max(1);
+    let macro_iv = args.macro_interval;
+    let mut next_eval = eval_iv;
+    let mut next_macro = if macro_iv > 0 { macro_iv } else { u32::MAX };
+    let mut writer = None;
+    let mut rolling_ckpts: VecDeque<PathBuf> = VecDeque::new();
+    let mut early_stopped_reason: Option<String> = None;
+
+    let macro_cam = CameraState::centered(cfg.grid_size);
+    let mut macro_rcfg = RenderConfig::default();
+    // Disable field contours on headless macro snapshots so open-endedness embeddings measure
+    // pure organism morphology rather than contour ring artifacts.
+    macro_rcfg.contours_enabled = false;
+    macro_rcfg.contour_opacity = 0.0;
+
+    while engine.tick() < args.ticks {
+        let cur = engine.tick();
+        let next_stop = args.ticks.min(next_eval).min(next_macro);
+        let mut step_rem = next_stop.saturating_sub(cur);
+        while step_rem > 0 {
+            let batch = step_rem.min(64);
+            engine.step(batch);
+            step_rem -= batch;
+        }
+        gpu.device.poll(wgpu::Maintain::Wait);
+        let tick = engine.tick();
+
+        if tick >= next_eval || tick == args.ticks {
+            let eval_map = eval_extractor.extract(&engine)?;
+            let flm_path = args.out_dir.join(format!("eval_t{tick:06}.flm"));
+            eval_map.save_binary(&flm_path)?;
+            serde_json::to_writer(&mut metrics_file, &eval_map.metrics)?;
+            writeln!(metrics_file)?;
+            metrics_file.flush()?;
+
+            // Fast Tier-0 early-stop check right inside runner (kills broken/extinct runs in < 1s)
+            if eval_map.metrics.non_finite_count > 0 {
+                early_stopped_reason = Some(format!(
+                    "non_finite_count={} at tick={tick}",
+                    eval_map.metrics.non_finite_count
+                ));
+                break;
+            }
+            let min_pop = ((cfg.target_pop as f32) * args.early_stop_pop_frac).round() as u32;
+            if tick >= 500 && args.early_stop_pop_frac > 0.0 && eval_map.metrics.live_count < min_pop {
+                early_stopped_reason = Some(format!(
+                    "extinction live={} < min_pop={} at tick={tick}",
+                    eval_map.metrics.live_count, min_pop
+                ));
+                break;
+            }
+
+            if args.tail_checkpoints {
+                if in_checkpoint_tail(tick, args.ticks, eval_iv, args.keep_last_checkpoints) {
+                    // Bound host memory to one downloaded state per worker, even on slow disks.
+                    finish_snapshot(&mut writer)?;
+                    let path = args.out_dir.join(format!("ckpt_t{tick:06}.flf"));
+                    let write = sim_core::checkpoint::capture_checkpoint(
+                        &engine, &gpu.info.name, &render_hash,
+                    );
+                    writer = Some(std::thread::spawn(move || write(&path).map(|_| ())));
+                }
+            } else if args.keep_last_checkpoints > 0 {
+                let ckpt_path = args.out_dir.join(format!("ckpt_t{tick:06}.flf"));
+                save_checkpoint(&engine, &gpu.info.name, &render_hash, &ckpt_path)?;
+                rolling_ckpts.push_back(ckpt_path);
+                while rolling_ckpts.len() > args.keep_last_checkpoints {
+                    if let Some(old) = rolling_ckpts.pop_front() {
+                        let _ = std::fs::remove_file(old);
+                    }
+                }
+            }
+            next_eval = tick.saturating_add(eval_iv);
+        }
+
+        if macro_iv > 0 && (tick >= next_macro || tick == args.ticks) {
+            if let Some(ren) = renderer.as_mut() {
+                let res = engine.resources();
+                ren.save_png(
+                    &res,
+                    &macro_cam,
+                    &macro_rcfg,
+                    384,
+                    384,
+                    &args.out_dir.join(format!("macro_t{tick:06}.png")),
+                )?;
+            }
+            next_macro = tick.saturating_add(macro_iv);
+        }
+    }
+    finish_snapshot(&mut writer)?;
+    metrics_file.flush()?;
+
+    if let Some(reason) = &early_stopped_reason {
+        warn!(reason = %reason, "Early-stopped headless trial");
+        std::fs::write(
+            args.out_dir.join("early_stopped.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "tick": engine.tick(),
+                "reason": reason,
+            }))?,
+        )?;
+    }
+
+    if args.save_preview_png {
+        if let Some(ren) = renderer.as_mut() {
+            let final_macro = args.out_dir.join(format!("macro_t{:06}.png", engine.tick()));
+            if !final_macro.exists() {
+                let res = engine.resources();
+                ren.save_png(&res, &macro_cam, &macro_rcfg, 768, 768, &final_macro)?;
+            }
+        }
+    }
+
+    if args.save_checkpoint && early_stopped_reason.is_none() {
+        let ckpt_path = args
+            .out_dir
+            .join(format!("{}_s{}_t{:06}.flf", cfg.preset_name, cfg.seed, engine.tick()));
+        save_checkpoint(&engine, &gpu.info.name, &render_hash, &ckpt_path)?;
+    }
+
+    if let Some(genome_out) = &args.export_genome {
+        if early_stopped_reason.is_none() {
+            engine.genome().save_json(genome_out)?;
+            info!(path = ?genome_out, hash = %engine.genome().hash(), "Exported shared world genome");
+        }
+    }
+
+    let elapsed = t0.elapsed().as_secs_f64();
+    let ran_ticks = engine.tick();
+    let sps = ran_ticks as f64 / elapsed.max(1e-6);
+    info!(
+        out_dir = ?args.out_dir,
+        ticks = ran_ticks,
+        elapsed_s = elapsed,
+        steps_per_sec = sps,
+        early_stopped = early_stopped_reason.is_some(),
+        "Headless trial complete"
+    );
+    Ok(())
+}
