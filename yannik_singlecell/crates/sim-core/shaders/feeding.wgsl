@@ -19,7 +19,8 @@ struct SimUniforms {
     emit_strength: f32, mutations_per_genome: f32, mutation_step_i8: f32, trait_mutation_sigma: f32,
     epigenetic_asym_sigma: f32, lineage_drift_prob: f32, num_scan_blocks: u32, num_super_blocks: u32,
     quorum_km: f32, food_spawn_rate: f32, predation_ratio: f32, predation_efficiency: f32,
-    food_energy_tenths: u32, pad_food0: u32, pad_food1: u32, pad_food2: u32,
+    food_energy_tenths: u32, replace_energy: u32, food_oasis_count: u32, pad_food: u32,
+    food_oases: array<vec4<f32>, 8>,
 }
 
 // 64-byte cell slot, mirrors `Cell` in layout.rs.
@@ -226,7 +227,9 @@ fn graze(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Debit exactly the difference, including rounding, for a fixed 128-tick lifetime.
     let left = life - min(life, 4u);
     let leak = energy - pellet_energy(left, nutrition);
-    atomicAdd(&fine[7u * u.grid_size * u.grid_size + i], i32(leak));
+    if (u.replace_energy == 0u) {
+        atomicAdd(&fine[7u * u.grid_size * u.grid_size + i], i32(leak));
+    }
     if (left == 0u) { return; }
     motion[i].remaining = (nutrition << 10u) | left;
     let bin = vec2<i32>(gid.xy);
@@ -240,6 +243,20 @@ fn pack_pellet(remaining: u32, offset: vec2<f32>) -> u32 {
     return remaining | pack4x8snorm(vec4<f32>(0.0, 0.0, offset * (256.0 / 127.0)));
 }
 
+fn spawn_probability(pos: vec2<f32>) -> f32 {
+    if (u.food_oasis_count == 0u) { return u.food_spawn_rate; }
+    var probability = 0.0;
+    let g = f32(u.grid_size);
+    for (var k = 0u; k < u.food_oasis_count; k++) {
+        let spot = u.food_oases[k];
+        let raw = pos - spot.xy;
+        let d = raw - g * round(raw / g);
+        let weight = max(0.0, 1.0 - dot(d, d) * spot.z);
+        probability += weight * weight * spot.w;
+    }
+    return min(probability, 1.0);
+}
+
 @compute @workgroup_size(8, 8)
 fn move_food(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (any(gid.xy >= vec2<u32>(u.grid_size))) { return; }
@@ -249,7 +266,7 @@ fn move_food(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (remaining == 0u) {
         let r = unorm4(pcg4d(vec4<u32>(u.seed_lo, u.seed_hi, i, u.tick)));
         food[i] = select(0u, pack_pellet(512u | (u.food_energy_tenths << 10u), r.yz - 0.5),
-                         r.x < u.food_spawn_rate);
+                         r.x < spawn_probability(vec2<f32>(gid.xy) + r.yz));
         return;
     }
     let offset = unpack2x16snorm(motion[i].offset);

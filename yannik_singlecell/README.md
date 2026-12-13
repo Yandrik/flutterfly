@@ -128,10 +128,19 @@ History uses up to 4 GiB of RAM per live world, allocated as needed. The default
 
 #### Feeding experiments
 
-Open **Feeding** in the dashboard or native viewer. Both switches start off and take effect live. Try the clonal preset with particles alone, then enable predation. Lower **Physics → Ambient energy** separately if you want to make grazing more important. The population thermostat still scales ambient energy and oases, while the particle spawn rate stays fixed.
+Open **Feeding** in the dashboard or native viewer. For a pellet-only world, turn on **Food particles** and **Replace field energy**, then choose a **Pellet distribution**. Changes apply live.
 
-- **Food particles** spawn at random positions within empty food texels (default probability 0.002 per tick). The small gray pellets repel each other gently and exchange a weaker push with nearby cells. They can drift across the world seam.
-- **Energy per pellet** sets the nutrition of new pellets from 0.1 to 5.0 in steps of 0.1 (default 1.5). Each pellet leaks its energy into the nutrient field over 128 ticks. Contact gives one cell the remainder, bypassing quorum metabolism. Setting the spawn rate to zero lets existing pellets decay or get eaten. Switching particles off clears them immediately.
+**Replace field energy** clears dissolved nutrients before cells feed on the next tick. It stops ambient replenishment, nutrient oases, pellet leakage and energy recovery from dead cells. The food heatmap and nutrient gradient are then zero. Cells keep their stored energy, pay normal costs and can still eat pellets or prey. The switch is independent of particle spawning, so turning both food sources off can starve the world. Switching replacement off lets the field refill with its previous supply settings.
+
+- **Uniform** (default) rolls the spawn chance independently for each empty food texel.
+- **Fixed oases** keep producing pellets in the same regions indefinitely.
+- **Moving oases** travel at the selected speed in texels per tick and wrap around the world.
+- **Fade and relocate** keeps each oasis in place for two thirds of its lifetime, then gradually reduces spawning to zero and picks a new location. Relocations are staggered. Pellets already on the ground stay behind.
+
+Choose 1–8 oases and a radius measured as a percentage of the world width. The default is four oases with a 12% radius. Spawning is strongest at the centre and stops at the edge. The simulator concentrates the uniform spawn budget into those regions, so shrinking them increases local abundance. Crowding, probability saturation and fading can reduce the actual number of spawns. The seed and tick determine locations, including after rewind and checkpoint reload.
+
+- **Food particles** spawn at random positions within empty food texels (base probability 0.002 per tick). The small gray pellets repel each other gently and exchange a weaker push with nearby cells. They can drift across the world seam.
+- **Energy per pellet** sets the nutrition of new pellets from 0.1 to 5.0 in steps of 0.1 (default 1.5). Each pellet decays over 128 ticks. Its lost energy enters the nutrient field only when that field is enabled. Contact gives one cell the remainder, bypassing quorum metabolism. Setting the spawn rate to zero lets existing pellets decay or get eaten. Switching particles off clears them immediately.
 - **Predation** lets a cell eat a touching cell with a different lineage ID if it has at least 1.5 times the prey’s energy. The winner keeps 70% by default, subject to the cell energy cap. Both values are adjustable. Identical lineage IDs are protected, but a daughter whose lineage ID has drifted can become prey.
 - The highest-energy eligible cell wins each meal, with stable cell IDs breaking ties. A cell targeted by a hunter cannot feed that tick. Contact is evaluated before movement. The counters show pellets eaten and kills on the last sampled tick. Kills also count as deaths.
 

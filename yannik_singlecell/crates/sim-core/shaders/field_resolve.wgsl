@@ -24,7 +24,8 @@ struct SimUniforms {
     emit_strength: f32, mutations_per_genome: f32, mutation_step_i8: f32, trait_mutation_sigma: f32,
     epigenetic_asym_sigma: f32, lineage_drift_prob: f32, num_scan_blocks: u32, num_super_blocks: u32,
     quorum_km: f32, food_spawn_rate: f32, predation_ratio: f32, predation_efficiency: f32,
-    food_energy_tenths: u32, pad_food0: u32, pad_food1: u32, pad_food2: u32,
+    food_energy_tenths: u32, replace_energy: u32, food_oasis_count: u32, pad_food: u32,
+    food_oases: array<vec4<f32>, 8>,
 }
 
 // 64-byte cell slot, mirrors `Cell` in layout.rs.
@@ -175,7 +176,7 @@ fn resolve_fine(@builtin(global_invocation_id) gid: vec3<u32>) {
     let a = textureLoad(fine_a_in, c, 0);
     let debit = min(a.x, fine(0u, i));
     textureStore(fine_a_out, c, vec4<f32>(
-        max(a.x - debit, 0.0) + max(fine(7u, i), 0.0),
+        select(max(a.x - debit, 0.0) + max(fine(7u, i), 0.0), 0.0, u.replace_energy != 0u),
         max(a.y, 0.0),
         a.z + fine(2u, i),
         a.w + fine(3u, i),

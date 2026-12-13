@@ -25,7 +25,8 @@ struct SimUniforms {
     emit_strength: f32, mutations_per_genome: f32, mutation_step_i8: f32, trait_mutation_sigma: f32,
     epigenetic_asym_sigma: f32, lineage_drift_prob: f32, num_scan_blocks: u32, num_super_blocks: u32,
     quorum_km: f32, food_spawn_rate: f32, predation_ratio: f32, predation_efficiency: f32,
-    food_energy_tenths: u32, pad_food0: u32, pad_food1: u32, pad_food2: u32,
+    food_energy_tenths: u32, replace_energy: u32, food_oasis_count: u32, pad_food: u32,
+    food_oases: array<vec4<f32>, 8>,
 }
 
 // 64-byte cell slot, mirrors `Cell` in layout.rs.
@@ -179,7 +180,12 @@ fn step_fine(@builtin(global_invocation_id) gid: vec3<u32>) {
     var a = diffuse_y5(fine_a_in, c, n, u.diff_fine)
         * decay(vec4<f32>(u.decay_energy, u.decay_density, u.decay_momentum, u.decay_momentum));
     let p = vec2<f32>(gid.xy) + 0.5;
-    a.x = max(a.x + u.dt * (stats.ambient_energy_eff + stats.oasis_power_eff * oases(p)), 0.0);
+    if (u.replace_energy != 0u) {
+        // Clear stored nutrients before demand, including on the first live toggle.
+        a.x = 0.0;
+    } else {
+        a.x = max(a.x + u.dt * (stats.ambient_energy_eff + stats.oasis_power_eff * oases(p)), 0.0);
+    }
     textureStore(fine_a_out, c, a);
 
     // (M0, M1, M2, D_corpse)

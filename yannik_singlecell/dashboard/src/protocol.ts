@@ -1,6 +1,7 @@
 // Wire protocol shared with `sim-server` (spec.md section 6).
 
 export type RenderMode = "stained_glass" | "voronoi_dome" | "brightfield";
+export type FoodSpawn = "uniform" | "fixed" | "moving" | "relocating";
 export type SensorFrame = "polarity" | "cartesian";
 /** World field shown as a heatmap: food, morphogens M0..M7, cell density or corpses. */
 export type FieldView =
@@ -50,6 +51,12 @@ export interface Physics {
   food_particles: boolean;
   food_spawn_rate: number;
   food_energy: number;
+  replace_energy: boolean;
+  food_spawn: FoodSpawn;
+  food_oasis_count: number;
+  food_oasis_radius: number;
+  food_oasis_speed: number;
+  food_oasis_lifetime: number;
   predation: boolean;
   predation_ratio: number;
   predation_efficiency: number;

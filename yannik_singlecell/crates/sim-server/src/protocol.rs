@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sim_core::config::{CameraState, FieldView, RenderConfig, RenderMode, SensorFrame, SimConfig};
+use sim_core::config::{CameraState, FieldView, FoodSpawn, RenderConfig, RenderMode, SensorFrame, SimConfig};
 use sim_core::{CellInspectInfo, CheckpointMeta, read_checkpoint_meta};
 
 /// 4-byte little-endian magic `"FLFR"` (`0x52464C46`).
@@ -217,6 +217,12 @@ pub struct PhysicsSnapshot {
     pub food_particles: bool,
     pub food_spawn_rate: f32,
     pub food_energy: f32,
+    pub replace_energy: bool,
+    pub food_spawn: FoodSpawn,
+    pub food_oasis_count: u32,
+    pub food_oasis_radius: f32,
+    pub food_oasis_speed: f32,
+    pub food_oasis_lifetime: u32,
     pub predation: bool,
     pub predation_ratio: f32,
     pub predation_efficiency: f32,
@@ -235,6 +241,12 @@ impl From<&SimConfig> for PhysicsSnapshot {
             food_particles: c.food_particles,
             food_spawn_rate: c.food_spawn_rate,
             food_energy: c.food_energy,
+            replace_energy: c.replace_energy,
+            food_spawn: c.food_spawn,
+            food_oasis_count: c.food_oasis_count,
+            food_oasis_radius: c.food_oasis_radius,
+            food_oasis_speed: c.food_oasis_speed,
+            food_oasis_lifetime: c.food_oasis_lifetime,
             predation: c.predation,
             predation_ratio: c.predation_ratio,
             predation_efficiency: c.predation_efficiency,
@@ -365,6 +377,12 @@ pub enum ClientMessage {
         food_particles: Option<bool>,
         food_spawn_rate: Option<f32>,
         food_energy: Option<f32>,
+        replace_energy: Option<bool>,
+        food_spawn: Option<FoodSpawn>,
+        food_oasis_count: Option<u32>,
+        food_oasis_radius: Option<f32>,
+        food_oasis_speed: Option<f32>,
+        food_oasis_lifetime: Option<u32>,
         predation: Option<bool>,
         predation_ratio: Option<f32>,
         predation_efficiency: Option<f32>,

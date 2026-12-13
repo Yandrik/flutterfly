@@ -24,6 +24,16 @@ impl InitMode {
     }
 }
 
+/// Spatial distribution of new pellets, independent of dissolved nutrient oases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoodSpawn {
+    Uniform,
+    Fixed,
+    Moving,
+    Relocating,
+}
+
 /// Spatial gradient frame presented to each cell's RNN.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -127,6 +137,16 @@ pub struct SimConfig {
     pub food_spawn_rate: f32,
     /// Energy of a newly spawned pellet, quantized to tenths.
     pub food_energy: f32,
+    /// Disable the dissolved nutrient field, including recycled nutrients.
+    pub replace_energy: bool,
+    pub food_spawn: FoodSpawn,
+    pub food_oasis_count: u32,
+    /// Radius as a percentage of the world width.
+    pub food_oasis_radius: f32,
+    /// World texels per tick.
+    pub food_oasis_speed: f32,
+    /// Ticks between relocations of each oasis.
+    pub food_oasis_lifetime: u32,
     pub predation: bool,
     pub predation_ratio: f32,
     pub predation_efficiency: f32,
@@ -254,6 +274,12 @@ impl SimConfig {
             food_particles: false,
             food_spawn_rate: 0.002,
             food_energy: 1.5,
+            replace_energy: false,
+            food_spawn: FoodSpawn::Uniform,
+            food_oasis_count: 4,
+            food_oasis_radius: 12.0,
+            food_oasis_speed: 0.1,
+            food_oasis_lifetime: 1200,
             predation: false,
             predation_ratio: 1.5,
             predation_efficiency: 0.7,
@@ -402,6 +428,10 @@ impl SimConfig {
         anyhow::ensure!(
             (0.0..=1.0).contains(&self.food_spawn_rate)
                 && (0.1..=5.0).contains(&self.food_energy)
+                && (1..=8).contains(&self.food_oasis_count)
+                && (2.0..=50.0).contains(&self.food_oasis_radius)
+                && (0.0..=2.0).contains(&self.food_oasis_speed)
+                && (1..=100_000).contains(&self.food_oasis_lifetime)
                 && (1.01..=10.0).contains(&self.predation_ratio)
                 && (0.0..=1.0).contains(&self.predation_efficiency),
             "invalid feeding parameters"

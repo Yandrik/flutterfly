@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use sim_core::config::{
-    CameraState, FieldView, InitMode, RenderConfig, RenderMode, SensorFrame, SimConfig,
+    CameraState, FieldView, FoodSpawn, InitMode, RenderConfig, RenderMode, SensorFrame, SimConfig,
 };
 use sim_core::{
     CellInspectInfo, CheckpointMeta, FieldAutoRange, GpuContext, SimEngine, SimRenderer, SimStats,
@@ -1214,6 +1214,45 @@ impl ViewerState {
 
                         egui::CollapsingHeader::new("Feeding").show(ui, |ui| {
                             config_dirty |= ui.checkbox(&mut self.config.food_particles, "Food particles").changed();
+                            config_dirty |= ui.checkbox(&mut self.config.replace_energy, "Replace field energy").changed();
+                            if self.config.replace_energy {
+                                ui.label("Field uptake is off. Cells need pellets or prey to replenish energy.");
+                            }
+                            let modes = [
+                                (FoodSpawn::Uniform, "Uniform"),
+                                (FoodSpawn::Fixed, "Fixed oases"),
+                                (FoodSpawn::Moving, "Moving oases"),
+                                (FoodSpawn::Relocating, "Fade and relocate"),
+                            ];
+                            let current = modes.iter().find(|(m, _)| *m == self.config.food_spawn).unwrap().1;
+                            egui::ComboBox::from_label("Pellet distribution")
+                                .selected_text(current)
+                                .show_ui(ui, |ui| {
+                                    for (mode, label) in modes {
+                                        config_dirty |= ui.selectable_value(&mut self.config.food_spawn, mode, label).changed();
+                                    }
+                                });
+                            if self.config.food_spawn != FoodSpawn::Uniform {
+                                config_dirty |= ui.add(
+                                    egui::Slider::new(&mut self.config.food_oasis_count, 1..=8).text("Oases")
+                                ).changed();
+                                config_dirty |= ui.add(
+                                    egui::Slider::new(&mut self.config.food_oasis_radius, 2.0..=50.0)
+                                        .text("Radius (% of width)")
+                                ).changed();
+                            }
+                            if self.config.food_spawn == FoodSpawn::Moving {
+                                config_dirty |= ui.add(
+                                    egui::Slider::new(&mut self.config.food_oasis_speed, 0.0..=2.0)
+                                        .text("Speed (texels/tick)")
+                                ).changed();
+                            }
+                            if self.config.food_spawn == FoodSpawn::Relocating {
+                                config_dirty |= ui.add(
+                                    egui::Slider::new(&mut self.config.food_oasis_lifetime, 50..=10000)
+                                        .step_by(50.0).text("Lifetime (ticks)")
+                                ).changed();
+                            }
                             config_dirty |= ui.add(
                                 egui::Slider::new(&mut self.config.food_spawn_rate, 0.0..=0.01)
                                     .fixed_decimals(4).text("Spawn chance / tick")
@@ -1259,19 +1298,22 @@ impl ViewerState {
                                     )
                                     .changed();
                                 config_dirty |= ui
-                                    .add(
+                                    .add_enabled(
+                                        !self.config.replace_energy,
                                         egui::Slider::new(&mut self.config.oasis_power, 0.0..=1.0)
                                             .text("Oasis power"),
                                     )
                                     .changed();
                                 config_dirty |= ui
-                                    .add(
+                                    .add_enabled(
+                                        !self.config.replace_energy,
                                         egui::Slider::new(&mut self.config.oasis_radius, 8.0..=140.0)
                                             .text("Oasis radius"),
                                     )
                                     .changed();
                                 config_dirty |= ui
-                                    .add(
+                                    .add_enabled(
+                                        !self.config.replace_energy,
                                         egui::Slider::new(&mut self.config.ambient_energy, 0.0..=0.03)
                                             .text("Ambient E"),
                                     )

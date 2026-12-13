@@ -694,6 +694,12 @@ fn handle_client_command(
             food_particles,
             food_spawn_rate,
             food_energy,
+            replace_energy,
+            food_spawn,
+            food_oasis_count,
+            food_oasis_radius,
+            food_oasis_speed,
+            food_oasis_lifetime,
             predation,
             predation_ratio,
             predation_efficiency,
@@ -723,6 +729,24 @@ fn handle_client_command(
             }
             if let Some(v) = food_energy {
                 config.food_energy = v.clamp(0.1, 5.0);
+            }
+            if let Some(v) = replace_energy {
+                config.replace_energy = v;
+            }
+            if let Some(v) = food_spawn {
+                config.food_spawn = v;
+            }
+            if let Some(v) = food_oasis_count {
+                config.food_oasis_count = v.clamp(1, 8);
+            }
+            if let Some(v) = food_oasis_radius {
+                config.food_oasis_radius = v.clamp(2.0, 50.0);
+            }
+            if let Some(v) = food_oasis_speed {
+                config.food_oasis_speed = v.clamp(0.0, 2.0);
+            }
+            if let Some(v) = food_oasis_lifetime {
+                config.food_oasis_lifetime = v.clamp(1, 100_000);
             }
             if let Some(v) = predation {
                 config.predation = v;

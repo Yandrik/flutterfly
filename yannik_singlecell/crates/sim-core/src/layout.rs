@@ -1,6 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 
-use crate::config::{CameraState, RenderConfig, SimConfig};
+use crate::config::{CameraState, FoodSpawn, RenderConfig, SimConfig};
 
 // ============================================================================
 // Core Architectural Constants (must match WGSL shaders bit-for-bit)
@@ -248,10 +248,54 @@ pub struct SimUniforms {
     pub predation_efficiency: f32,
 
     pub food_energy_tenths: u32,
-    pub _feeding_pad: [u32; 3],
+    pub replace_energy: u32,
+    pub food_oasis_count: u32,
+    pub _feeding_pad: u32,
+    /// Centre xy, inverse radius squared, and peak probability per empty texel.
+    pub food_oases: [[f32; 4]; 8],
 }
 
-const _: () = assert!(std::mem::size_of::<SimUniforms>() == 19 * 16);
+const _: () = assert!(std::mem::size_of::<SimUniforms>() == 27 * 16);
+
+// Compute once per tick, independent of submission batches, rewind and GPU scheduling.
+// The compact quadratic profile integrates to pi*r²/3. Normalize to the uniform budget
+// before clipping, occupancy and fading, so changing radius also changes concentration.
+fn food_oases(cfg: &SimConfig, tick: u32) -> (u32, [[f32; 4]; 8]) {
+    let mut spots = [[0.0; 4]; 8];
+    if !cfg.food_particles || cfg.food_spawn == FoodSpawn::Uniform {
+        return (0, spots);
+    }
+    let count = cfg.food_oasis_count;
+    let width = f64::from(cfg.grid_size);
+    let radius = cfg.food_oasis_radius * 0.01;
+    let peak = 3.0 * cfg.food_spawn_rate / (std::f32::consts::PI * radius * radius * count as f32);
+    let inv_r2 = (radius * width as f32).powi(2).recip();
+    for i in 0..count {
+        let mut epoch = 0;
+        let mut strength = 1.0;
+        if cfg.food_spawn == FoodSpawn::Relocating {
+            // Stagger the clocks so other patches remain active while one fades.
+            let period = u64::from(cfg.food_oasis_lifetime);
+            let age = u64::from(tick) + period * u64::from(i) / u64::from(count);
+            epoch = (age / period) as u32;
+            let phase = (age % period) as f32 / period as f32;
+            let t = (3.0 * (1.0 - phase)).min(1.0);
+            strength = t * t * (3.0 - 2.0 * t);
+        }
+        let random = pcg4d([cfg.seed as u32, (cfg.seed >> 32) as u32, 0xF00D0000 | i, epoch])
+            .map(|v| f64::from(v) / 4294967296.0);
+        let mut x = random[0] * width;
+        let mut y = random[1] * width;
+        if cfg.food_spawn == FoodSpawn::Moving {
+            let (dy, dx) = (std::f64::consts::TAU * random[2]).sin_cos();
+            let distance = f64::from(tick) * f64::from(cfg.food_oasis_speed);
+            x = (x + dx * distance).rem_euclid(width);
+            y = (y + dy * distance).rem_euclid(width);
+        }
+        spots[i as usize] = [x as f32, y as f32, inv_r2, peak * strength];
+    }
+    (count, spots)
+}
 
 impl SimUniforms {
     pub fn from_config(cfg: &SimConfig, tick: u32) -> Self {
@@ -260,6 +304,7 @@ impl SimUniforms {
         let rot = pcg4d([seed_lo, seed_hi, tick, 0x9E37_79B9])[0] % cfg.max_cells.max(1);
         let num_scan_blocks = cfg.max_cells.div_ceil(SCAN_BLOCK_SIZE);
         let num_super_blocks = num_scan_blocks.div_ceil(SCAN_BLOCK_SIZE);
+        let (food_oasis_count, food_oases) = food_oases(cfg, tick);
 
         Self {
             grid_size: cfg.grid_size,
@@ -298,11 +343,11 @@ impl SimUniforms {
             decay_m6: cfg.decay_morphogens[6],
 
             decay_m7: cfg.decay_morphogens[7],
-            oasis_power: cfg.oasis_power,
+            oasis_power: if cfg.replace_energy { 0.0 } else { cfg.oasis_power },
             oasis_radius: cfg.oasis_radius,
             oasis_drift_speed: cfg.oasis_drift_speed,
 
-            ambient_energy: cfg.ambient_energy,
+            ambient_energy: if cfg.replace_energy { 0.0 } else { cfg.ambient_energy },
             thermostat_gamma: cfg.thermostat_gamma,
             thermostat_ema_alpha: cfg.thermostat_ema_alpha,
             uptake_max: cfg.uptake_max,
@@ -352,7 +397,10 @@ impl SimUniforms {
             predation_ratio: if cfg.predation { cfg.predation_ratio } else { 0.0 },
             predation_efficiency: cfg.predation_efficiency,
             food_energy_tenths: (cfg.food_energy * 10.0).round() as u32,
-            _feeding_pad: [0; 3],
+            replace_energy: u32::from(cfg.replace_energy),
+            food_oasis_count,
+            _feeding_pad: 0,
+            food_oases,
         }
     }
 }

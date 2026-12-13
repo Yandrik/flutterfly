@@ -706,8 +706,8 @@ pub fn seed_engine_from_genome_bank(
         live_count: config.initial_pop,
         free_count: config.max_cells - config.initial_pop,
         pop_ema: config.initial_pop as f32,
-        oasis_power_eff: config.oasis_power,
-        ambient_energy_eff: config.ambient_energy,
+        oasis_power_eff: state.stats.oasis_power_eff,
+        ambient_energy_eff: state.stats.ambient_energy_eff,
         ..SimStats::zeroed()
     };
     engine.upload_state(&state)?;
@@ -1006,7 +1006,14 @@ mod tests {
     fn feeding_checkpoint_replays_particles_and_predation() {
         let dir = TempDir::new("feeding");
         for gpu in gpus() {
-            let cfg = SimConfig { food_particles: true, predation: true, ..small() };
+            let cfg = SimConfig {
+                food_particles: true,
+                predation: true,
+                replace_energy: true,
+                food_spawn: crate::config::FoodSpawn::Relocating,
+                food_oasis_lifetime: 20,
+                ..small()
+            };
             let mut sim = engine(&gpu, cfg);
             sim.step(12);
             assert!(sim.download_state().food.iter().any(|&e| e > 0));

@@ -909,6 +909,7 @@ impl SimEngine {
     /// population slowly drifts, and once it hits `max_cells` births compete world-wide for slots
     /// (`SimStats::births_refused`), which couples distant regions as well.
     pub fn freeze_supply(&mut self) {
+        if self.config.replace_energy { return; }
         let stats = self.read_stats();
         self.config.oasis_power = stats.oasis_power_eff;
         self.config.ambient_energy = stats.ambient_energy_eff;
@@ -1497,8 +1498,8 @@ impl SimEngine {
             live_count: cfg.initial_pop,
             free_count: cfg.max_cells - cfg.initial_pop,
             pop_ema: cfg.initial_pop as f32,
-            oasis_power_eff: cfg.oasis_power,
-            ambient_energy_eff: cfg.ambient_energy,
+            oasis_power_eff: if cfg.replace_energy { 0.0 } else { cfg.oasis_power },
+            ambient_energy_eff: if cfg.replace_energy { 0.0 } else { cfg.ambient_energy },
             ..SimStats::zeroed()
         };
         self.queue
@@ -1695,6 +1696,9 @@ fn initial_weight_rows(
 /// `(E, D_fine, P_x, P_y)`: a gently rolling nutrient landscape, everything else empty.
 fn initial_fine_a(cfg: &SimConfig) -> Vec<[f32; 4]> {
     let n = cfg.grid_size;
+    if cfg.replace_energy {
+        return vec![[0.0; 4]; texels(n) as usize];
+    }
     let phase = init_unit(cfg, 0, STREAM_NUTRIENT);
     let wave =
         |i: u32, cycles: f32, phase: f32| (TAU * (cycles * i as f32 / n as f32 + phase)).sin();
@@ -2300,6 +2304,124 @@ mod tests {
                 "lone cells in void should starve under strict quorum, got {}",
                 vs.live_count
             );
+        }
+    }
+
+    #[test]
+    fn feeding_oasis_schedule_is_seeded_and_staggered() {
+        use crate::config::FoodSpawn;
+        let mut cfg = SimConfig {
+            food_particles: true,
+            food_spawn: FoodSpawn::Fixed,
+            food_oasis_count: 2,
+            food_oasis_lifetime: 100,
+            food_oasis_speed: 0.25,
+            ..small()
+        };
+        let spots = |cfg: &SimConfig, tick| SimUniforms::from_config(cfg, tick).food_oases;
+        let start = spots(&cfg, 0);
+        assert_eq!(start, spots(&cfg, 1000));
+        cfg.food_spawn = FoodSpawn::Moving;
+        assert_eq!(start, spots(&cfg, 0));
+        let moved = spots(&cfg, 20);
+        for i in 0..2 {
+            let delta = |j: usize| {
+                let d = (moved[i][j] - start[i][j]).abs();
+                d.min(cfg.grid_size as f32 - d)
+            };
+            assert!((delta(0).hypot(delta(1)) - 5.0).abs() < 0.001);
+        }
+        cfg.food_spawn = FoodSpawn::Relocating;
+        let fading = spots(&cfg, 49);
+        assert_eq!(fading[0], start[0]);
+        assert!(fading[1][3] < start[1][3] * 0.01);
+        let fresh = spots(&cfg, 50);
+        assert_eq!(fresh[0], start[0]);
+        assert_ne!(&fresh[1][..2], &start[1][..2]);
+        assert_eq!(fresh[1][3], start[1][3]);
+        assert_eq!(fresh, spots(&cfg, 50));
+    }
+
+    #[test]
+    fn feeding_oases_spawn_only_inside_wrapped_discs() {
+        use crate::config::FoodSpawn;
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                initial_pop: 0,
+                food_particles: true,
+                food_spawn: FoodSpawn::Fixed,
+                food_oasis_count: 1,
+                food_oasis_radius: 15.0,
+                food_spawn_rate: 0.01,
+                ..small()
+            };
+            let g = cfg.grid_size as f32;
+            let mut sim = engine(&gpu, &cfg);
+            for mode in [FoodSpawn::Fixed, FoodSpawn::Moving, FoodSpawn::Relocating] {
+                let config = SimConfig { food_spawn: mode, ..cfg.clone() };
+                sim.reset(config.clone()).unwrap();
+                sim.set_tick(1200);
+                let [x, y, inv_r2, _] = SimUniforms::from_config(&config, 1200).food_oases[0];
+                sim.step(1);
+                let mut count = 0;
+                for (i, &word) in sim.download_state().food.iter().enumerate() {
+                    if word == 0 { continue; }
+                    count += 1;
+                    let delta = |bin: usize, offset: i8, centre: f32| {
+                        let d = bin as f32 + 0.5 + offset as f32 / 256.0 - centre;
+                        d - g * (d / g).round()
+                    };
+                    let dx = delta(i % g as usize, (word >> 16) as i8, x);
+                    let dy = delta(i / g as usize, (word >> 24) as i8, y);
+                    assert!(dx.hypot(dy) <= inv_r2.sqrt().recip() + 0.01);
+                }
+                assert!(count > 50, "{mode:?} produced only {count} pellets");
+            }
+        }
+    }
+
+    #[test]
+    fn feeding_replaces_existing_nutrients_and_recycling() {
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                food_particles: true,
+                food_spawn_rate: 0.0,
+                num_oases: 4,
+                initial_pop: 2,
+                cost_basal: 0.01,
+                cost_move: 0.0,
+                cost_emit: 0.0,
+                affinity_bias: -1.0,
+                divide_threshold: 10.0,
+                ..small()
+            };
+            let mut sim = engine(&gpu, &cfg);
+            let mut state = sim.download_state();
+            state.food[0] = 512;
+            state.food[30] = 512;
+            state.cells[0].pos = [0.5, 0.5];
+            state.cells[0].energy = 1.0;
+            state.cells[0].age = 0.0; // exactly 0.01 basal cost
+            state.cells[1].energy = 0.001; // lysis on the first tick
+            assert!(state.fine_a.iter().all(|v| v[0] > 0.0));
+            sim.upload_state(&state).unwrap();
+            let replace = SimConfig { replace_energy: true, ..cfg.clone() };
+            sim.update_config(replace.clone());
+            sim.step(1);
+            let after = sim.download_state();
+            assert!(after.fine_a.iter().all(|v| v[0] == 0.0));
+            assert_eq!(after.stats.pellets_eaten, 1);
+            assert_eq!(after.stats.deaths_this_tick, 1);
+            assert_eq!(after.stats.ambient_energy_eff, 0.0);
+            assert_eq!(after.stats.oasis_power_eff, 0.0);
+            assert!((after.cells[0].energy - 1.49).abs() < 1e-5);
+            sim.step(3);
+            assert!(sim.download_state().fine_a.iter().all(|v| v[0] == 0.0));
+            sim.update_config(cfg);
+            sim.step(2);
+            assert!(sim.download_state().fine_a.iter().all(|v| v[0] > 0.0));
+            sim.reset(replace).unwrap();
+            assert!(sim.download_state().fine_a.iter().all(|v| v[0] == 0.0));
         }
     }
 

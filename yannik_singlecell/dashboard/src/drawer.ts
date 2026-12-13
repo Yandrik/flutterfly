@@ -81,6 +81,12 @@ const DEFAULT_PHYSICS: Physics = {
   food_particles: false,
   food_spawn_rate: 0.002,
   food_energy: 1.5,
+  replace_energy: false,
+  food_spawn: "uniform",
+  food_oasis_count: 4,
+  food_oasis_radius: 12,
+  food_oasis_speed: 0.1,
+  food_oasis_lifetime: 1200,
   predation: false,
   predation_ratio: 1.5,
   predation_efficiency: 0.7,
@@ -127,6 +133,23 @@ export class Drawer {
   private readonly styleSliders = new Map<NumericKey<RenderStyle>, Slider>();
   private readonly particles = new Toggle("Food particles", false, (food_particles) =>
     this.setPhysics({ food_particles }));
+  private readonly replaceEnergy = new Toggle("Replace field energy", false, (replace_energy) => {
+    this.paintFeeding();
+    this.setPhysics({ replace_energy });
+  });
+  private readonly foodSpawn = new Select<Physics["food_spawn"]>(
+    "Pellet distribution",
+    [["uniform", "Uniform"], ["fixed", "Fixed oases"], ["moving", "Moving oases"],
+      ["relocating", "Fade and relocate"]],
+    "uniform",
+    (food_spawn) => {
+      this.paintFeeding();
+      this.setPhysics({ food_spawn });
+    },
+  );
+  private readonly energyNote = h("p", { class: "note" },
+    "Field uptake is off. Cells need pellets or prey to replenish energy.");
+
   private readonly predation = new Toggle("Predation", false, (predation) =>
     this.setPhysics({ predation }));
   private readonly physicsSliders = new Map<NumericKey<Physics>, Slider>();
@@ -281,6 +304,13 @@ export class Drawer {
         "Feeding",
         true,
         this.particles.el,
+        this.replaceEnergy.el,
+        this.energyNote,
+        this.foodSpawn.el,
+        this.physicsSlider(["food_oasis_count", "Oases", 1, 8, 1, 0]),
+        this.physicsSlider(["food_oasis_radius", "Radius (% of width)", 2, 50, 1, 0]),
+        this.physicsSlider(["food_oasis_speed", "Speed (texels/tick)", 0, 2, 0.01, 2]),
+        this.physicsSlider(["food_oasis_lifetime", "Lifetime (ticks)", 50, 10000, 50, 0]),
         this.physicsSlider(["food_spawn_rate", "Spawn chance / tick", 0, 0.01, 0.0001, 4]),
         this.physicsSlider(["food_energy", "Energy per pellet", 0.1, 5, 0.1, 1]),
         this.predation.el,
@@ -293,6 +323,7 @@ export class Drawer {
       cinema,
       shortcuts(),
     );
+    this.paintFeeding();
     this.setLink("idle");
   }
 
@@ -372,6 +403,9 @@ export class Drawer {
     this.fieldRange.sync(t.render_style.field_range);
     this.paintField();
     this.particles.sync(t.physics.food_particles);
+    this.replaceEnergy.sync(t.physics.replace_energy);
+    this.foodSpawn.sync(t.physics.food_spawn);
+    this.paintFeeding();
     this.predation.sync(t.physics.predation);
     this.sensor.sync(t.physics.sensor_frame);
     for (const [key, slider] of this.physicsSliders) slider.sync(t.physics[key]);
@@ -584,6 +618,17 @@ export class Drawer {
   }
 
   // --- Painting and sending ---------------------------------------------------------------------
+
+  private paintFeeding(): void {
+    const mode = this.foodSpawn.current;
+    this.physicsSliders.get("food_oasis_count")!.el.hidden = mode === "uniform";
+    this.physicsSliders.get("food_oasis_radius")!.el.hidden = mode === "uniform";
+    this.physicsSliders.get("food_oasis_speed")!.el.hidden = mode !== "moving";
+    this.physicsSliders.get("food_oasis_lifetime")!.el.hidden = mode !== "relocating";
+    this.energyNote.hidden = !this.replaceEnergy.current;
+    this.physicsSliders.get("ambient_energy")!.disabled = this.replaceEnergy.current;
+    this.physicsSliders.get("oasis_power")!.disabled = this.replaceEnergy.current;
+  }
 
   private paintField(): void {
     const field = this.field.current;
