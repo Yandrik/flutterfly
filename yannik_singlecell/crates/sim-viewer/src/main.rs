@@ -1218,6 +1218,10 @@ impl ViewerState {
                                 egui::Slider::new(&mut self.config.food_spawn_rate, 0.0..=0.01)
                                     .fixed_decimals(4).text("Spawn chance / tick")
                             ).changed();
+                            config_dirty |= ui.add(
+                                egui::Slider::new(&mut self.config.food_energy, 0.1..=5.0)
+                                    .step_by(0.1).fixed_decimals(1).text("Energy per pellet")
+                            ).changed();
                             config_dirty |= ui.checkbox(&mut self.config.predation, "Predation across lineages").changed();
                             config_dirty |= ui.add(
                                 egui::Slider::new(&mut self.config.predation_ratio, 1.01..=4.0)

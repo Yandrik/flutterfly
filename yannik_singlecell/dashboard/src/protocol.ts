@@ -49,6 +49,7 @@ export interface Physics {
   oasis_power: number;
   food_particles: boolean;
   food_spawn_rate: number;
+  food_energy: number;
   predation: boolean;
   predation_ratio: number;
   predation_efficiency: number;

@@ -36,6 +36,8 @@ const SPECIMEN_MAGIC: [u8; 4] = *b"FLSP";
 const FORMAT_VERSION: u32 = 3;
 // Particle worlds add a stats word and a food plane after the nine v3 sections.
 const FOOD_VERSION: u32 = 4;
+// Older readers would interpret the packed position bits as additional energy.
+const MOVING_FOOD_VERSION: u32 = 5;
 const ZSTD_LEVEL: i32 = 3;
 /// Upper bound on the JSON header, so a corrupt length cannot trigger a huge allocation.
 const MAX_META_LEN: u32 = 16 * 1024 * 1024;
@@ -224,7 +226,7 @@ fn read_header<M: DeserializeOwned>(reader: &mut impl Read, magic: [u8; 4]) -> R
     reader.read_exact(&mut json).context("truncated metadata")?;
     let Version { format_version } =
         serde_json::from_slice(&json).context("corrupt metadata JSON")?;
-    let latest = if magic == CHECKPOINT_MAGIC { FOOD_VERSION } else { FORMAT_VERSION };
+    let latest = if magic == CHECKPOINT_MAGIC { MOVING_FOOD_VERSION } else { FORMAT_VERSION };
     ensure!(
         (1..=latest).contains(&format_version),
         "unsupported format version {format_version} (expected 1..={latest})"
@@ -296,7 +298,7 @@ pub fn capture_checkpoint(
     let render_shader_hash = render_shader_hash.to_owned();
     let created = SystemTime::now();
     move |path| {
-        let format_version = if config.food_particles { FOOD_VERSION } else { FORMAT_VERSION };
+        let format_version = if config.food_particles { MOVING_FOOD_VERSION } else { FORMAT_VERSION };
         let meta = CheckpointMeta {
             format_version,
             preset_name: config.preset_name.clone(),
@@ -329,7 +331,7 @@ pub fn capture_checkpoint(
 
         write_container(path, CHECKPOINT_MAGIC, &json, |body| {
             body.write_all(&state.tick.to_le_bytes())?;
-            body.write_all(state.stats.checkpoint_bytes(format_version == FOOD_VERSION))?;
+            body.write_all(state.stats.checkpoint_bytes(format_version >= FOOD_VERSION))?;
             let sections = state_sections(&state);
             for (len, _) in sections {
                 body.write_all(&(len as u32).to_le_bytes())?;
@@ -337,7 +339,7 @@ pub fn capture_checkpoint(
             for (_, bytes) in sections {
                 body.write_all(bytes)?;
             }
-            if format_version == FOOD_VERSION {
+            if format_version >= FOOD_VERSION {
                 body.write_all(bytemuck::cast_slice(&state.food))?;
             }
             Ok(())
@@ -401,7 +403,7 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
         meta.tick
     );
     let mut stats = SimStats::zeroed();
-    let len = stats.checkpoint_bytes(meta.format_version == FOOD_VERSION).len();
+    let len = stats.checkpoint_bytes(meta.format_version >= FOOD_VERSION).len();
     body.read_exact(&mut bytemuck::bytes_of_mut(&mut stats)[..len])?;
 
     // Check every length before allocating anything.
@@ -441,7 +443,7 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
         "section lengths {lengths:?} do not match the config (expected {expected:?})"
     );
     let [cells, weights_lo, weights_hi, hidden_ext, fine_a, fine_b, med, coarse, cell_ids] = lengths;
-    ensure!(config.food_particles == (meta.format_version == FOOD_VERSION), "inconsistent food plane");
+    ensure!(config.food_particles == (meta.format_version >= FOOD_VERSION), "inconsistent food plane");
     Ok(EngineState {
         shape,
         tick,
@@ -486,13 +488,13 @@ fn state_sections(state: &EngineState) -> [(usize, &[u8]); 9] {
 fn state_hash(state: &EngineState, format_version: u32) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&state.tick.to_le_bytes());
-    hasher.update(state.stats.checkpoint_bytes(format_version == FOOD_VERSION));
+    hasher.update(state.stats.checkpoint_bytes(format_version >= FOOD_VERSION));
     let sections = state_sections(state);
     let stored = if format_version < 3 { &sections[..8] } else { &sections[..] };
     for (_, bytes) in stored {
         hasher.update(bytes);
     }
-    if format_version == FOOD_VERSION {
+    if format_version >= FOOD_VERSION {
         hasher.update(bytemuck::cast_slice(&state.food));
     }
     hasher.finalize().to_hex().to_string()
@@ -1010,7 +1012,7 @@ mod tests {
             assert!(sim.download_state().food.iter().any(|&e| e > 0));
             let path = dir.file("feeding.flf");
             let meta = save_checkpoint(&sim, "", "", &path).unwrap();
-            assert_eq!(meta.format_version, FOOD_VERSION);
+            assert_eq!(meta.format_version, MOVING_FOOD_VERSION);
             assert_eq!(meta.state_hash, hex(sim.compute_state_hash()));
             sim.step(16);
             let mut loaded = engine(&gpu, small());

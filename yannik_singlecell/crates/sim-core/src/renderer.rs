@@ -1324,16 +1324,24 @@ mod tests {
     }
 
     #[test]
-    fn feeding_pellets_render_at_texel_centres() {
+    fn feeding_pellets_are_dim_grey_and_cross_texel_edges() {
         let Some(mut world) = World::new() else { return };
         world.config.food_particles = true;
-        world.gpu.queue.write_buffer(&world.food, 4 * (10 * 64 + 10), &512u32.to_le_bytes());
+        // Position the pellet just left of x=11. It must remain visible on both sides.
+        let word = 512u32 | (15 << 10) | (127 << 16);
+        world.gpu.queue.write_buffer(&world.food, 4 * (10 * 64 + 10), &word.to_le_bytes());
         let mut renderer = world.renderer(wgpu::TextureFormat::Rgba8Unorm, 640, 640);
         let image = renderer.render_to_rgba8(
             &world.resources(), &CameraState::centered(G), &RenderConfig::default(), 640, 640,
         ).unwrap();
-        let p = (105 * 640 + 105) * 4;
-        assert!(image[p + 1] > 240 && image[p + 2] < 160);
+        for x in [109, 110] {
+            let p = (105 * 640 + x) * 4;
+            let rgb = &image[p..p + 3];
+            assert!(rgb.iter().all(|v| (55..=100).contains(v)), "{rgb:?}");
+            assert!(rgb.iter().max().unwrap() - rgb.iter().min().unwrap() < 8, "{rgb:?}");
+        }
+        let old_centre = (105 * 640 + 105) * 4;
+        assert!(image[old_centre] < 40);
     }
 
     #[test]

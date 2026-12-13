@@ -246,9 +246,12 @@ pub struct SimUniforms {
     pub food_spawn_rate: f32,
     pub predation_ratio: f32,
     pub predation_efficiency: f32,
+
+    pub food_energy_tenths: u32,
+    pub _feeding_pad: [u32; 3],
 }
 
-const _: () = assert!(std::mem::size_of::<SimUniforms>() == 18 * 16);
+const _: () = assert!(std::mem::size_of::<SimUniforms>() == 19 * 16);
 
 impl SimUniforms {
     pub fn from_config(cfg: &SimConfig, tick: u32) -> Self {
@@ -348,6 +351,8 @@ impl SimUniforms {
             food_spawn_rate: if cfg.food_particles { cfg.food_spawn_rate } else { -1.0 },
             predation_ratio: if cfg.predation { cfg.predation_ratio } else { 0.0 },
             predation_efficiency: cfg.predation_efficiency,
+            food_energy_tenths: (cfg.food_energy * 10.0).round() as u32,
+            _feeding_pad: [0; 3],
         }
     }
 }

@@ -307,7 +307,8 @@ def _cells_at(points: list[tuple[float, float, float]], max_cells: int = 64) -> 
     return cells
 
 
-def test_particle_checkpoint_cell_offsets(tmp_path):
+@pytest.mark.parametrize("version", [4, 5])
+def test_particle_checkpoint_cell_offsets(tmp_path, version):
     from flutterfly_eval.dna_lab import CHECKPOINT_MAGIC, _read_container, _write_container
 
     shape = RnnShape(8, 8)
@@ -317,7 +318,7 @@ def test_particle_checkpoint_cell_offsets(tmp_path):
         tmp_path / "particles.flf", cells=cells, weights_by_slot=weights, shape=shape, grid_size=64
     )
     meta, body = _read_container(path, CHECKPOINT_MAGIC)
-    meta["format_version"] = 4
+    meta["format_version"] = version
     meta["config"]["food_particles"] = True
     # Extra counter after tick and v3 stats, then a trailing food plane.
     body = body[:52] + (7).to_bytes(4, "little") + body[52:] + bytes(64 * 64 * 4)

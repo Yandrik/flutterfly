@@ -693,6 +693,7 @@ fn handle_client_command(
             oasis_power,
             food_particles,
             food_spawn_rate,
+            food_energy,
             predation,
             predation_ratio,
             predation_efficiency,
@@ -719,6 +720,9 @@ fn handle_client_command(
             }
             if let Some(v) = food_spawn_rate {
                 config.food_spawn_rate = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = food_energy {
+                config.food_energy = v.clamp(0.1, 5.0);
             }
             if let Some(v) = predation {
                 config.predation = v;

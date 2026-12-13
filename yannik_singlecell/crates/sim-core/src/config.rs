@@ -125,6 +125,8 @@ pub struct SimConfig {
     pub food_particles: bool,
     /// Spawn probability per empty texel per tick.
     pub food_spawn_rate: f32,
+    /// Energy of a newly spawned pellet, quantized to tenths.
+    pub food_energy: f32,
     pub predation: bool,
     pub predation_ratio: f32,
     pub predation_efficiency: f32,
@@ -251,6 +253,7 @@ impl SimConfig {
             ambient_energy: 0.006,
             food_particles: false,
             food_spawn_rate: 0.002,
+            food_energy: 1.5,
             predation: false,
             predation_ratio: 1.5,
             predation_efficiency: 0.7,
@@ -398,6 +401,7 @@ impl SimConfig {
         );
         anyhow::ensure!(
             (0.0..=1.0).contains(&self.food_spawn_rate)
+                && (0.1..=5.0).contains(&self.food_energy)
                 && (1.01..=10.0).contains(&self.predation_ratio)
                 && (0.0..=1.0).contains(&self.predation_efficiency),
             "invalid feeding parameters"

@@ -109,7 +109,7 @@ pub struct EngineState {
     pub coarse: Vec<[f32; 4]>,
     /// Stable random identity per slot, see [`fresh_cell_id`].
     pub cell_ids: Vec<u32>,
-    /// Remaining pellet energy in units of 1/1024, one per fine texel.
+    /// Packed pellet lifetime, nutrition and sub-texel position (see feeding.wgsl).
     pub food: Vec<u32>,
 }
 
@@ -196,7 +196,7 @@ impl Layouts {
                 "field_step",
                 &[Uniform, Tex, Tex, Tex, Tex, Out, Out, Out, Out, Ro],
             ),
-            feeding: make("feeding", &[Uniform, Rw, Ro, Rw, Rw, Rw, Rw, Rw]),
+            feeding: make("feeding", &[Uniform, Rw, Ro, Rw, Rw, Rw, Rw, Rw, Rw]),
             demand: make("cell_uptake_demand", &[Uniform, Ro, Tex, Rw, Rw, Rw]),
             sense: make(
                 "cell_sense_rnn",
@@ -254,7 +254,7 @@ struct Pipelines {
     step_med_x: wgpu::ComputePipeline,
     step_med: wgpu::ComputePipeline,
     step_coarse: wgpu::ComputePipeline,
-    feeding: [wgpu::ComputePipeline; 5],
+    feeding: [wgpu::ComputePipeline; 6],
     demand: wgpu::ComputePipeline,
     prepare_fine: wgpu::ComputePipeline,
     prepare_med: wgpu::ComputePipeline,
@@ -307,7 +307,7 @@ impl Pipelines {
                 step_med_x: make(&layouts.field, field, "step_med_x"),
                 step_med: make(&layouts.field, field, "step_med"),
                 step_coarse: make(&layouts.field, field, "step_coarse"),
-                feeding: ["index_cells", "hunt", "graze", "settle", "apply_meals"]
+                feeding: ["index_cells", "hunt", "graze", "move_food", "settle", "apply_meals"]
                     .map(|entry| make(&layouts.feeding, feeding, entry)),
                 demand: make(&layouts.demand, demand, "main"),
                 prepare_fine: make(&layouts.resolve, resolve, "prepare_fine"),
@@ -461,6 +461,7 @@ struct GpuState {
     cell_ids: wgpu::Buffer,
     food: wgpu::Buffer,
     heads: wgpu::Buffer,
+    food_motion: wgpu::Buffer,
     stats: wgpu::Buffer,
     indirect: wgpu::Buffer,
     accum: [wgpu::Buffer; 3],
@@ -543,8 +544,9 @@ impl GpuState {
         let hidden_ext_size = (slots * u64::from(shape.hidden_ext_words()) * 4).max(4);
         let hidden_ext = buffer("hidden_ext", hidden_ext_size, state);
         let food = buffer("food", texels(g) * 4, state);
+        let food_motion = buffer("pellet moves and claims", texels(g) * 12, scratch);
         let heads = buffer("contact grid", texels(g) * 4, scratch);
-        let meals = buffer("contact links and meals", slots * 12, scratch);
+        let meals = buffer("contact links and meals", slots * 20, scratch);
         let cell_ids = buffer("cell_ids", slots * 4, state);
         let stats = buffer("stats", STATS_SIZE, state);
         let indirect = buffer(
@@ -636,6 +638,7 @@ impl GpuState {
                     buf(&food),
                     accum_fine.clone(),
                     buf(&stats),
+                    buf(&food_motion),
                 ],
             ),
             demand: bind(
@@ -722,6 +725,7 @@ impl GpuState {
             cell_ids,
             food,
             heads,
+            food_motion,
             stats,
             indirect,
             accum,
@@ -1029,6 +1033,9 @@ impl SimEngine {
         if feeding {
             encoder.clear_buffer(&self.gpu.heads, 0, None);
         }
+        if u.food_spawn_rate >= 0.0 {
+            encoder.clear_buffer(&self.gpu.food_motion, 0, None);
+        }
         encoder.clear_buffer(stats, std::mem::offset_of!(SimStats, kills_this_tick) as u64, Some(8));
         let deaths = std::mem::offset_of!(SimStats, deaths_this_tick) as u64;
         let sums = std::mem::offset_of!(SimStats, speed_sum_fixed) as u64;
@@ -1063,7 +1070,7 @@ impl SimEngine {
 
         // Resolve contacts against one snapshot before dead cells can request nutrients.
         if feeding {
-            let [index, hunt, graze, settle, apply] = &pipes.feeding;
+            let [index, hunt, graze, move_food, settle, apply] = &pipes.feeding;
             let slots = u.max_cells.div_ceil(DEMAND_WORKGROUP);
             pass.set_bind_group(0, &groups.feeding, &[]);
             pass.set_pipeline(index);
@@ -1075,6 +1082,8 @@ impl SimEngine {
             if u.food_spawn_rate >= 0.0 {
                 pass.set_pipeline(graze);
                 let side = u.grid_size.div_ceil(8);
+                pass.dispatch_workgroups(side, side, 1);
+                pass.set_pipeline(move_food);
                 pass.dispatch_workgroups(side, side, 1);
             }
             if u.predation_ratio > 0.0 {
@@ -2291,6 +2300,82 @@ mod tests {
                 "lone cells in void should starve under strict quorum, got {}",
                 vs.live_count
             );
+        }
+    }
+
+    #[test]
+    fn feeding_motion_wraps_and_resolves_competing_moves() {
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                initial_pop: 0,
+                grid_size: 64,
+                max_cells: 1024,
+                target_pop: 1,
+                food_particles: true,
+                food_spawn_rate: 0.0,
+                ..SimConfig::search_default()
+            };
+            let mut sim = engine(&gpu, &cfg);
+            let mut state = sim.download_state();
+            // The adjacent pellets straddle the world seam and should drift apart.
+            state.food[0] = 512;
+            state.food[63] = 512;
+            // Pairs push their inner pellets towards the same empty slot (11).
+            let pellet = |x: i8| 512u32 | ((x as u8 as u32) << 16);
+            state.food[9] = pellet(127);
+            state.food[10] = pellet(127);
+            state.food[12] = pellet(-127);
+            state.food[13] = pellet(-127);
+            sim.upload_state(&state).unwrap();
+            sim.step(1);
+            let after = sim.download_state();
+            let dx = |i: usize| (after.food[i] >> 16) as i8;
+            assert!(dx(0) > 0 && dx(63) < 0);
+            assert_ne!(after.food[11], 0);
+            assert_eq!(after.food.iter().filter(|&&w| w != 0).count(), 6);
+            assert_eq!(after.food.iter().map(|w| w & 1023).sum::<u32>(), 6 * 508);
+            sim.step(127);
+            assert!(sim.download_state().food.iter().all(|&w| w == 0));
+        }
+    }
+
+    #[test]
+    fn feeding_energy_is_fixed_at_spawn_and_debited_on_decay() {
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                grid_size: 64,
+                max_cells: 1024,
+                initial_pop: 1,
+                target_pop: 1,
+                food_particles: true,
+                food_spawn_rate: 1.0,
+                food_energy: 2.0,
+                uptake_max: 0.0,
+                cost_basal: 0.0,
+                cost_move: 0.0,
+                cost_emit: 0.0,
+                divide_threshold: 10.0,
+                ..SimConfig::search_default()
+            };
+            let mut sim = engine(&gpu, &cfg);
+            sim.step(1);
+            let mut state = sim.download_state();
+            let spawned = state.food[0];
+            assert_eq!((spawned >> 10) & 63, 20);
+            state.food.fill(0);
+            state.food[0] = spawned;
+            state.cells[0].pos = [32.0, 32.0];
+            sim.update_config(SimConfig { food_spawn_rate: 0.0, food_energy: 0.1, ..cfg });
+            sim.upload_state(&state).unwrap();
+            sim.step(64);
+            let mut half = sim.download_state();
+            half.cells[0].pos = [0.5, 0.5];
+            half.cells[0].energy = 1.0;
+            sim.upload_state(&half).unwrap();
+            sim.step(1);
+            let after = sim.download_state();
+            assert_eq!(after.stats.pellets_eaten, 1);
+            assert_eq!(after.cells[0].energy, 2.0);
         }
     }
 

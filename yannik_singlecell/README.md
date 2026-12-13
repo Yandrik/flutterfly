@@ -130,11 +130,12 @@ History uses up to 4 GiB of RAM per live world, allocated as needed. The default
 
 Open **Feeding** in the dashboard or native viewer. Both switches start off and take effect live. Try the clonal preset with particles alone, then enable predation. Lower **Physics → Ambient energy** separately if you want to make grazing more important. The population thermostat still scales ambient energy and oases, while the particle spawn rate stays fixed.
 
-- **Food particles** spawn at the centres of empty food texels (default probability 0.002 per tick). A green pellet starts with 0.5 energy and leaks 1/256 per tick into the nutrient field that cells already sense. Contact gives one cell the remainder, bypassing quorum metabolism. Setting the rate to zero lets existing pellets decay over 128 ticks or get eaten. Switching particles off clears them immediately.
+- **Food particles** spawn at random positions within empty food texels (default probability 0.002 per tick). The small gray pellets repel each other gently and exchange a weaker push with nearby cells. They can drift across the world seam.
+- **Energy per pellet** sets the nutrition of new pellets from 0.1 to 5.0 in steps of 0.1 (default 1.5). Each pellet leaks its energy into the nutrient field over 128 ticks. Contact gives one cell the remainder, bypassing quorum metabolism. Setting the spawn rate to zero lets existing pellets decay or get eaten. Switching particles off clears them immediately.
 - **Predation** lets a cell eat a touching cell with a different lineage ID if it has at least 1.5 times the prey’s energy. The winner keeps 70% by default, subject to the cell energy cap. Both values are adjustable. Identical lineage IDs are protected, but a daughter whose lineage ID has drifted can become prey.
 - The highest-energy eligible cell wins each meal, with stable cell IDs breaking ties. A cell targeted by a hunter cannot feed that tick. Contact is evaluated before movement. The counters show pellets eaten and kills on the last sampled tick. Kills also count as deaths.
 
-Rewind and checkpoints preserve feeding settings and pellets. Particle worlds use version 4 checkpoints, which require an updated reader. With particles off, checkpoints keep version 3. To benchmark all four combinations, run `cargo test --release -p sim-core --lib feeding_throughput -- --ignored --nocapture`.
+Rewind and checkpoints preserve feeding settings and pellets. Particle worlds use version 5 checkpoints. Version 4 pellets load at their old centres with their remaining energy intact. With particles off, checkpoints keep version 3. To benchmark all four combinations, run `cargo test --release -p sim-core --lib feeding_throughput -- --ignored --nocapture`.
 
 #### Field heatmap
 
