@@ -135,6 +135,8 @@ pub struct SimConfig {
     pub food_particles: bool,
     /// Spawn probability per empty texel per tick.
     pub food_spawn_rate: f32,
+    /// Additional probability per empty texel per tick in oasis modes only.
+    pub food_background_rate: f32,
     /// Energy of a newly spawned pellet, quantized to tenths.
     pub food_energy: f32,
     /// Disable the dissolved nutrient field, including recycled nutrients.
@@ -273,6 +275,7 @@ impl SimConfig {
             ambient_energy: 0.006,
             food_particles: false,
             food_spawn_rate: 0.002,
+            food_background_rate: 0.00002,
             food_energy: 1.5,
             replace_energy: false,
             food_spawn: FoodSpawn::Uniform,
@@ -427,6 +430,7 @@ impl SimConfig {
         );
         anyhow::ensure!(
             (0.0..=1.0).contains(&self.food_spawn_rate)
+                && (0.0..=1.0).contains(&self.food_background_rate)
                 && (0.1..=5.0).contains(&self.food_energy)
                 && (1..=8).contains(&self.food_oasis_count)
                 && (2.0..=50.0).contains(&self.food_oasis_radius)
