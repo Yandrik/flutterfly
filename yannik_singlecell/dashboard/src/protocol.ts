@@ -383,6 +383,8 @@ export interface LoadJob {
   initial_state_hash?: string;
   /** Neurons per cell of a `preset` world. */
   rnn_hidden?: number;
+  /** Physics of a `preset` world; the preset's own values when left out. */
+  physics?: Physics;
 }
 
 /** Cuts an organism out of a checkpoint and transplants copies of it into a new, larger world. */

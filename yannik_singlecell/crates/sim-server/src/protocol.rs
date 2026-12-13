@@ -231,6 +231,32 @@ pub struct PhysicsSnapshot {
     pub mutations_per_genome: f32,
 }
 
+impl PhysicsSnapshot {
+    /// Carries these live settings over to a freshly built config.
+    pub fn apply_to(&self, c: &mut SimConfig) {
+        c.sensor_frame = self.sensor_frame;
+        c.motor_strength = self.motor_strength;
+        c.chirality_scale = self.chirality_scale;
+        c.lenia_strength = self.lenia_strength;
+        c.oasis_power = self.oasis_power;
+        c.food_particles = self.food_particles;
+        c.food_spawn_rate = self.food_spawn_rate;
+        c.food_background_rate = self.food_background_rate;
+        c.food_energy = self.food_energy;
+        c.replace_energy = self.replace_energy;
+        c.food_spawn = self.food_spawn;
+        c.food_oasis_count = self.food_oasis_count;
+        c.food_oasis_radius = self.food_oasis_radius;
+        c.food_oasis_speed = self.food_oasis_speed;
+        c.food_oasis_lifetime = self.food_oasis_lifetime;
+        c.predation = self.predation;
+        c.predation_ratio = self.predation_ratio;
+        c.predation_efficiency = self.predation_efficiency;
+        c.ambient_energy = self.ambient_energy;
+        c.mutations_per_genome = self.mutations_per_genome;
+    }
+}
+
 impl From<&SimConfig> for PhysicsSnapshot {
     fn from(c: &SimConfig) -> Self {
         Self {
@@ -401,6 +427,8 @@ pub enum ClientMessage {
         initial_state_hash: Option<String>,
         /// Neurons per cell of a `preset` world; defaults to the size the server was started with.
         rnn_hidden: Option<u32>,
+        /// Physics of a `preset` world, so live tweaks survive a relaunch; preset values otherwise.
+        physics: Option<PhysicsSnapshot>,
     },
     BreedSpecimen {
         checkpoint_id: String,

@@ -192,6 +192,8 @@ export class Drawer {
 
   private stylePatch: Partial<RenderStyle> = {};
   private physicsPatch: Partial<Physics> = {};
+  /** Physics the server last reported, carried over when a new seed is launched. */
+  private livePhysics: Physics | null = null;
   private readonly pushStyle = throttle(() => {
     this.actions.send({ type: "render_style", ...this.stylePatch });
     this.stylePatch = {};
@@ -319,6 +321,7 @@ export class Drawer {
         this.physicsSlider(["predation_ratio", "Required energy ratio", 1.01, 4, 0.01, 2]),
         this.physicsSlider(["predation_efficiency", "Energy retained", 0, 1, 0.01, 2]),
         h("p", { class: "note" }, "Energy applies to new pellets. Cells can eat other lineages on contact."),
+        this.resetButton(),
       ),
       this.world(),
       this.checkpointSection(),
@@ -404,6 +407,7 @@ export class Drawer {
     this.fieldAuto.sync(t.render_style.field_auto_range);
     this.fieldRange.sync(t.render_style.field_range);
     this.paintField();
+    this.livePhysics = t.physics;
     this.particles.sync(t.physics.food_particles);
     this.replaceEnergy.sync(t.physics.replace_energy);
     this.foodSpawn.sync(t.physics.food_spawn);
@@ -559,6 +563,8 @@ export class Drawer {
         preset: this.preset.value || undefined,
         seed,
         rnn_hidden: this.neurons.current,
+        // Keep the current physics, including tweaks not yet echoed back by telemetry.
+        physics: this.livePhysics ? { ...this.livePhysics, ...this.physicsPatch } : undefined,
       });
     });
     this.preset.addEventListener("change", () => {
@@ -584,6 +590,26 @@ export class Drawer {
       ),
       launch,
     );
+  }
+
+  /** Puts Physics and Feeding back to the selected preset's values. Launching a seed keeps them. */
+  private resetButton(): HTMLElement {
+    const reset = h(
+      "button",
+      { type: "button", title: "Physics and Feeding back to the selected preset's values" },
+      "Reset Settings",
+    );
+    reset.addEventListener("click", () => {
+      const config = this.presets.find((p) => p.id === this.preset.value)?.config;
+      if (!config) return;
+      const patch: Record<string, unknown> = {};
+      for (const key of Object.keys(DEFAULT_PHYSICS)) {
+        if (key in config) patch[key] = config[key];
+      }
+      this.physicsPatch = {};
+      this.actions.send({ type: "update_physics", ...(patch as Partial<Physics>) });
+    });
+    return reset;
   }
 
   private checkpointSection(): HTMLElement {
