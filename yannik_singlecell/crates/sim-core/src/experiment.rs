@@ -1,15 +1,15 @@
 //! Two worlds that differ by one intervention, stepped in lockstep.
 //!
-//! The original stays in the caller's engine; the experiment owns the second one. Both run with the
-//! food supply frozen at the fork (see [`SimEngine::freeze_supply`]), so the population thermostat
-//! cannot carry a single cell's difference to the whole world within one tick.
+//! The original stays in the caller's engine and runs exactly as it would without the experiment,
+//! thermostat included. The experiment owns the altered world, which takes the original's food
+//! supply every tick (see [`SimEngine::step_with_follower`]), so the population thermostat cannot
+//! carry a single cell's difference to the whole world within one tick.
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::butterfly::{Intervention, InterventionRecord, Target, apply, resolve};
-use crate::engine::frozen_supply;
 use crate::{EngineState, SimConfig, SimEngine, SimStats};
 
 /// Which world carries on when an experiment ends.
@@ -73,24 +73,22 @@ impl PopulationHistory {
 /// A forked world and how it came about.
 pub struct Experiment {
     pub fork: SimEngine,
-    /// The original at the fork, before the intervention, with the frozen config.
+    /// The original at the fork, before the intervention.
     origin: Arc<EngineState>,
-    /// The frozen config both worlds run with.
+    /// The config both worlds run with: the original's at the fork.
     config: SimConfig,
-    /// The original's config before the fork, with its thermostat.
-    restore: SimConfig,
     pub record: InterventionRecord,
     pub history: PopulationHistory,
 }
 
-/// Resolves `action` against `state` under the config the experiment would use.
+/// Resolves `action` against `state` as [`Experiment::create`] would.
 pub fn preview(
     state: &EngineState,
     config: &SimConfig,
     target: &Target,
     action: Intervention,
 ) -> Result<InterventionRecord> {
-    resolve(state, &frozen_supply(config, &state.stats), target, action)
+    resolve(state, config, target, action)
 }
 
 /// `origin` with `record` applied.
@@ -111,14 +109,13 @@ impl Experiment {
         action: Intervention,
     ) -> Result<Self> {
         ensure!(origin.tick == main.tick(), "the snapshot is not of the current tick");
-        let config = frozen_supply(main.config(), &origin.stats);
-        let record = resolve(&origin, &config, target, action)?;
+        let config = main.config().clone();
+        let record = preview(&origin, &config, target, action)?;
         let altered = altered_state(&origin, &record)?;
         let mut fork = SimEngine::new(main.device().clone(), main.queue().clone(), config.clone())?;
         fork.upload_state(&altered)?;
-        // Nothing below can fail: only now does the original change.
-        let restore = main.config().clone();
-        main.update_config(config.clone());
+        // Nothing below can fail: only now does the original change. It records no snapshots
+        // while the experiment runs.
         main.clear_rewind();
         let first = PopulationSample {
             tick: origin.tick,
@@ -129,7 +126,6 @@ impl Experiment {
             fork,
             origin,
             config,
-            restore,
             record,
             history: PopulationHistory::new(first),
         })
@@ -148,20 +144,14 @@ impl Experiment {
         &self.origin
     }
 
-    /// The config both worlds run with.
+    /// The config both worlds run with: the original's at the fork.
     pub fn config(&self) -> &SimConfig {
         &self.config
     }
 
-    /// The original's config from before the fork.
-    pub fn restore_config(&self) -> &SimConfig {
-        &self.restore
-    }
-
-    /// Advances both worlds by the same number of ticks.
+    /// Advances both worlds by the same number of ticks, the altered one with the original's food.
     pub fn step(&mut self, main: &mut SimEngine, ticks: u32) {
-        main.step(ticks);
-        self.fork.step(ticks);
+        main.step_with_follower(&mut self.fork, ticks);
         debug_assert_eq!(main.tick(), self.fork.tick());
     }
 
@@ -177,7 +167,6 @@ impl Experiment {
         let altered = altered_state(&self.origin, &self.record)?;
         self.fork.upload_state(&altered)?;
         main.upload_state(&self.origin)?;
-        main.update_config(self.config.clone());
         self.history = PopulationHistory::new(PopulationSample {
             tick: self.origin.tick,
             main: self.origin.stats.live_count,
@@ -186,15 +175,14 @@ impl Experiment {
         Ok(())
     }
 
-    /// Makes `main` an ordinary world again, with its thermostat back. Returns the fork-point
-    /// state, e.g. to try another intervention from it.
+    /// Makes `main` an ordinary world again. Returns the fork-point state, e.g. to try another
+    /// intervention from it.
     pub fn end(mut self, main: &mut SimEngine, keep: Keep) -> Result<Arc<EngineState>> {
         match keep {
             Keep::Original => {}
             Keep::Altered => std::mem::swap(main, &mut self.fork),
             Keep::ForkPoint => main.upload_state(&self.origin)?,
         }
-        main.update_config(self.restore.clone());
         main.clear_rewind();
         Ok(self.origin)
     }
@@ -255,8 +243,9 @@ mod tests {
             main.step(40);
             let origin = Arc::new(main.download_state());
             let target = some_cell(&origin);
-            // The original must run exactly like an untouched copy of the fork point.
-            let mut copy = engine(&gpu, &frozen_supply(&cfg, &origin.stats));
+            // The original must run exactly like an untouched copy of the fork point, thermostat
+            // and all: the experiment does not change how the world develops.
+            let mut copy = engine(&gpu, &cfg);
             let action = Intervention::Rotate { degrees: 1. };
             let mut exp = Experiment::create(&mut main, origin.clone(), &target, action).unwrap();
             copy.upload_state(&origin).unwrap();
@@ -274,6 +263,50 @@ mod tests {
             fresh.upload_state(&origin).unwrap();
             assert_eq!(main.compute_state_hash(), fresh.compute_state_hash());
             assert_eq!(main.config().thermostat_gamma, cfg.thermostat_gamma);
+        }
+    }
+
+    #[test]
+    fn a_follower_eats_what_the_leader_is_served() {
+        let Some((gpu, configs)) = worlds() else { return };
+        for cfg in configs {
+            let mut leader = engine(&gpu, &cfg);
+            leader.step(30);
+            let origin = leader.download_state();
+            let world = || {
+                let mut e = engine(&gpu, &cfg);
+                e.upload_state(&origin).unwrap();
+                e
+            };
+            let (mut alone, mut same, mut recorder, mut taped) = (world(), world(), world(), world());
+            let mut tape = Vec::new();
+            // 300 ticks take two chunks of the GPU tape.
+            for n in [1, 7, 300] {
+                alone.step(n);
+                leader.step_with_follower(&mut same, n);
+                tape.extend(recorder.step_recording_stats(n).1);
+            }
+            taped.step_supplied_counting_refusals(&tape);
+            // Leading leaves a world as it is, and an unchanged follower stays identical to it,
+            // whether it follows on the GPU or from a recorded tape.
+            let hash = alone.compute_state_hash();
+            for (name, e) in [("leader", &leader), ("follower", &same), ("recorder", &recorder), ("taped", &taped)] {
+                assert_eq!(e.compute_state_hash(), hash, "{name}: {cfg:?}");
+            }
+
+            // A changed follower goes its own way on the same food.
+            let record = preview(&origin, &cfg, &some_cell(&origin), Intervention::Kill).unwrap();
+            let (mut lead, mut changed) = (world(), world());
+            changed.upload_state(&altered_state(&origin, &record).unwrap()).unwrap();
+            for _ in 0..40 {
+                lead.step_with_follower(&mut changed, 5);
+                let (a, b) = (lead.read_stats(), changed.read_stats());
+                assert_eq!(
+                    (a.oasis_power_eff, a.ambient_energy_eff),
+                    (b.oasis_power_eff, b.ambient_energy_eff)
+                );
+            }
+            assert_ne!(lead.compute_state_hash(), changed.compute_state_hash());
         }
     }
 

@@ -227,7 +227,6 @@ pub fn run(args: Args) -> Result<()> {
     }
     let warmup = args.warmup.unwrap_or(if checkpoint { 0 } else { 400 });
     original.step(warmup);
-    original.freeze_supply();
     let cfg = original.config().clone();
     let origin = original.download_state();
     let selected = targets(&origin, &cfg, &args.slots)?;
@@ -236,9 +235,12 @@ pub fn run(args: Args) -> Result<()> {
     let mut extractor = EvalMapExtractor::new(gpu.device.clone(), gpu.queue.clone())?;
     let hash = original.compute_state_hash();
     ensure!(hash == branch.compute_state_hash(), "fork mismatch");
-    // Run the two identical controls first. Cache only the small spatial maps
-    // so every intervention can reuse the same baseline and second GPU world.
+    // Run the two identical controls first. Cache only the small spatial maps and the
+    // control's food supply, so every intervention can reuse the same baseline and second
+    // GPU world. The second control and every edited branch take that supply each tick in
+    // place of their own thermostat's, which would carry one cell's difference everywhere.
     let mut reference = Vec::new();
+    let mut supply = Vec::new();
     let mut controls = Vec::new();
     let mut previous = 0;
     let mut refused = 0;
@@ -246,8 +248,8 @@ pub fn run(args: Args) -> Result<()> {
     for &offset in &args.samples {
         let start = Instant::now();
         let delta = offset - previous;
-        let left = original.step_counting_refusals(delta);
-        let right = branch.step_counting_refusals(delta);
+        let (left, tape) = original.step_recording_stats(delta);
+        let right = branch.step_supplied_counting_refusals(&tape);
         seconds += start.elapsed().as_secs_f64();
         if refused == 0 && left > 0 {
             eprintln!(
@@ -273,6 +275,7 @@ pub fn run(args: Args) -> Result<()> {
             "refused_total": refused,
         }));
         reference.push(map);
+        supply.push(tape);
         previous = offset;
     }
     let paired_sps = f64::from(previous) / seconds;
@@ -303,11 +306,10 @@ pub fn run(args: Args) -> Result<()> {
             branch.upload_state(&state)?;
             drop(state);
             let mut samples = Vec::new();
-            let mut previous = 0;
             let mut denied = 0;
             let mut peak = 0f64;
-            for (&offset, baseline) in args.samples.iter().zip(&reference) {
-                denied += branch.step_counting_refusals(offset - previous);
+            for ((&offset, baseline), tape) in args.samples.iter().zip(&reference).zip(&supply) {
+                denied += branch.step_supplied_counting_refusals(tape);
                 let map = extractor.extract(&branch)?;
                 ensure!(
                     map.metrics.non_finite_count == 0,
@@ -316,7 +318,6 @@ pub fn run(args: Args) -> Result<()> {
                 let diff = difference(baseline, &map, target.pos);
                 peak = peak.max(diff.density_l1);
                 samples.push(json!({"offset":offset,"refused_total":denied,"difference":diff}));
-                previous = offset;
             }
             println!(
                 "{:8} slot {:6} {} peak density L1 {peak:.6}, {denied} refused",
@@ -337,6 +338,7 @@ pub fn run(args: Args) -> Result<()> {
         "warmup": warmup,
         "fork_tick": origin.tick,
         "config": cfg,
+        "supply": "edited branches take the control's food supply every tick",
         "fork_hash": blake3::Hash::from_bytes(hash).to_hex().as_str(),
         "gpu": gpu.info,
         "shader_hash": original.shader_hash(),

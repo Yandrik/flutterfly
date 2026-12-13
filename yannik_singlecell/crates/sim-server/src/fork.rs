@@ -26,7 +26,8 @@ pub struct ExperimentFile {
     pub fork_tick: u32,
     pub description: String,
     pub record: InterventionRecord,
-    /// The config both worlds ran with (the original's, with its food supply frozen).
+    /// The config both worlds ran with: the original's. Files saved before the altered world
+    /// followed the original's food supply have it frozen here; loading uses `origin.flf`.
     pub config: SimConfig,
     /// Ticks the experiment had run when it was saved.
     pub elapsed: u32,
