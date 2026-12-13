@@ -74,6 +74,113 @@ export interface Physics {
   mutations_per_genome: number;
 }
 
+/**
+ * `MaterialsConfig` (crates/sim-core/src/config.rs). Live fields are listed in `MaterialsLive`;
+ * the rest change the crafting tree or the genome and apply with the next world (`load_job`).
+ */
+export interface MaterialsConfig extends MaterialsLive {
+  enabled: boolean;
+  /** Fixed accept/craft/burn/offer policy instead of network outputs. */
+  auto: boolean;
+  num_minerals: number;
+  num_materials: number;
+  /** `null` uses the world seed. */
+  recipe_seed: number | null;
+  /** Relative chances of 2-, 3- and 4-input recipes. */
+  arity_probs: [number, number, number];
+  /** Raw value factor of 2-, 3- and 4-input recipes. */
+  arity_bonus: [number, number, number];
+  a_max: number;
+  max_tier: number;
+  tier_bias: number;
+  lock_max_bits: number;
+  lock_inherit_share: number;
+  lock_forbid: boolean;
+  enzyme_founder_density: number;
+}
+
+/** Live materials settings (`update_materials`). */
+export interface MaterialsLive {
+  mineral_spawn_rate: number;
+  deposit_count: number;
+  /** Percent of the world width. */
+  deposit_radius: number;
+  craft_cost_base: number;
+  energy_per_unit: number;
+  max_stack: number;
+  share_enabled: boolean;
+  /** 0 = materials add energy, 1 = energy-neutral. */
+  material_offset: number;
+  offset_floor: number;
+  enzyme_mutation_rate: number;
+  enzyme_cost: number;
+}
+
+/** One mineral or material; `id` indexes `CraftingTree.items` and the telemetry arrays. */
+export interface CraftingItem {
+  id: number;
+  name: string;
+  /** `#rrggbb`. */
+  color: string;
+  kind: "mineral" | "material";
+  /** 0 for minerals. */
+  tier: number;
+  /** 0 for minerals. */
+  arity: number;
+  /** Input ids, ascending. */
+  inputs: number[];
+  /** Effective value burning uses (1 for minerals, at most `a_max`). */
+  a: number;
+  a_raw: number;
+  /** Crafting steps `ln(a_raw) / ln(1.1)`. */
+  steps: number;
+  /** Minerals: relative abundance in (0.25, 1]; materials: 0. */
+  abundance: number;
+  /** Minerals: number of veins; materials: 0. */
+  deposits: number;
+  /** Enzyme bits that must be on (bit i = gene i). */
+  require: number;
+  /** Enzyme bits that must be off. */
+  forbid: number;
+  /** Required bits not required by the highest-tier input. */
+  new_genes: number;
+}
+
+export interface CraftingTreeSummary {
+  num_minerals: number;
+  num_materials: number;
+  s_max: number;
+  max_a_raw: number;
+  a_max: number;
+  deepest_tier: number;
+  /** Effective `a` of a tier-1 2-input recipe. */
+  first_step_bonus: number;
+  unused_minerals: number;
+}
+
+export interface CraftingTree {
+  recipe_seed: number;
+  items: CraftingItem[];
+  summary: CraftingTreeSummary;
+}
+
+/** Material economy per item id; sent only in worlds with materials. */
+export interface MaterialsTelemetry {
+  held: number[];
+  ground: number[];
+  crafted: number[];
+  capable: number[];
+  /** `null` while undiscovered. */
+  first_tick: (number | null)[];
+  crafts_per_tick: number;
+  handovers_per_tick: number;
+  handovers_kin_per_tick: number;
+  material_energy_share: number;
+  supply_factor: number;
+  deepest_tier: number;
+  discovered: number;
+}
+
 // --- HTTP -------------------------------------------------------------------------------------
 
 export interface GpuInfo {
@@ -413,6 +520,19 @@ export interface Telemetry {
   camera: Camera;
   render_style: RenderStyle;
   physics: Physics;
+  materials_config: MaterialsConfig;
+  /** Absent without materials. */
+  materials?: MaterialsTelemetry;
+}
+
+/**
+ * Tree of the running world (`preview: false`, on connect, reset and checkpoint load; `tree: null`
+ * without materials), or the answer to `preview_crafting_tree` (`preview: true`).
+ */
+export interface CraftingTreeMessage {
+  type: "crafting_tree";
+  preview: boolean;
+  tree: CraftingTree | null;
 }
 
 export interface StatusMessage {
@@ -436,7 +556,7 @@ export interface CellInspect {
   hidden: number[];
 }
 
-export type ServerMessage = Telemetry | StatusMessage | CellInspect;
+export type ServerMessage = Telemetry | CraftingTreeMessage | StatusMessage | CellInspect;
 
 // --- Client -> server JSON --------------------------------------------------------------------
 
@@ -453,6 +573,8 @@ export interface LoadJob {
   rnn_hidden?: number;
   /** Physics of a `preset` world; the preset's own values when left out. */
   physics?: Physics;
+  /** Materials settings of a `preset` world; off when left out. */
+  materials?: Partial<MaterialsConfig>;
 }
 
 /** Cuts an organism out of a checkpoint and transplants copies of it into a new, larger world. */
@@ -475,6 +597,9 @@ export type ClientMessage =
   | { type: "sim_control"; paused?: boolean; target_steps_per_sec?: number; step_once?: boolean }
   | ({ type: "render_style" } & Partial<RenderStyle>)
   | ({ type: "update_physics" } & Partial<Physics>)
+  | ({ type: "update_materials" } & Partial<MaterialsLive>)
+  /** `seed`: world seed used when `materials.recipe_seed` is null (default: the running world's). */
+  | { type: "preview_crafting_tree"; materials: Partial<MaterialsConfig>; seed?: number | null }
   | ({ type: "load_job" } & LoadJob)
   | ({ type: "breed_specimen" } & BreedSpecimen)
   | { type: "save_checkpoint"; name?: string }

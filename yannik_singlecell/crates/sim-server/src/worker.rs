@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use sim_core::checkpoint::capture_checkpoint;
 use sim_core::config::{CameraState, RenderConfig, SimConfig};
 use sim_core::{
-    CellInspectInfo, EvalMapExtractor, FieldAutoRange, GpuContext, SimEngine, SimRenderer, SimStats,
+    CellInspectInfo, CraftingTree, EvalMapExtractor, FieldAutoRange, GpuContext, SimEngine, SimRenderer, SimStats,
     export_specimen, load_checkpoint, load_genome_bank, save_checkpoint,
     seed_engine_from_genome_bank, transplant_specimen,
 };
@@ -63,6 +63,8 @@ pub struct GpuWorkerHandle {
     pub telemetry_tx: broadcast::Sender<ServerMessage>,
     pub summary: Arc<RwLock<GpuWorkerSummary>>,
     pub latest_telemetry: Arc<RwLock<Option<ServerMessage>>>,
+    /// `CraftingTree` message of the running world; `None` without materials.
+    pub latest_crafting_tree: Arc<RwLock<Option<ServerMessage>>>,
     pub active_viewers: Arc<AtomicUsize>,
     pub ready_viewers: Arc<AtomicUsize>,
 }
@@ -108,6 +110,8 @@ impl GpuWorkerHandle {
         let summary_w = summary_slot.clone();
         let latest_telemetry: Arc<RwLock<Option<ServerMessage>>> = Arc::new(RwLock::new(None));
         let latest_w = latest_telemetry.clone();
+        let latest_crafting_tree: Arc<RwLock<Option<ServerMessage>>> = Arc::new(RwLock::new(None));
+        let latest_tree_w = latest_crafting_tree.clone();
 
         thread::Builder::new()
             .name(format!("flutterfly-gpu-{gpu_id}"))
@@ -124,6 +128,7 @@ impl GpuWorkerHandle {
                     telemetry_tx_w,
                     summary_w,
                     latest_w,
+                    latest_tree_w,
                     active_w,
                     ready_w,
                     init_tx,
@@ -142,6 +147,7 @@ impl GpuWorkerHandle {
             telemetry_tx,
             summary: summary_slot,
             latest_telemetry,
+            latest_crafting_tree,
             active_viewers,
             ready_viewers,
         })
@@ -155,6 +161,10 @@ impl GpuWorkerHandle {
 
     pub fn latest_telemetry(&self) -> Option<ServerMessage> {
         self.latest_telemetry.read().unwrap().clone()
+    }
+
+    pub fn latest_crafting_tree(&self) -> Option<ServerMessage> {
+        self.latest_crafting_tree.read().unwrap().clone()
     }
 }
 
@@ -171,6 +181,7 @@ fn run_worker_thread(
     telemetry_tx: broadcast::Sender<ServerMessage>,
     summary_lock: Arc<RwLock<GpuWorkerSummary>>,
     latest_telemetry_lock: Arc<RwLock<Option<ServerMessage>>>,
+    latest_tree_lock: Arc<RwLock<Option<ServerMessage>>>,
     active_viewers: Arc<AtomicUsize>,
     ready_viewers: Arc<AtomicUsize>,
     init_tx: std::sync::mpsc::Sender<Result<GpuWorkerSummary>>,
@@ -234,6 +245,7 @@ fn run_worker_thread(
         config: Box::new(config.clone()),
         genome_bank: None,
     };
+    publish_crafting_tree(&config, &latest_tree_lock, &telemetry_tx);
     let mut camera = CameraState::centered(config.grid_size);
     let mut render_cfg = RenderConfig::default();
     let mut field_auto_range = FieldAutoRange::default();
@@ -304,6 +316,10 @@ fn run_worker_thread(
                         last_telemetry_sent = Instant::now() - Duration::from_secs(1);
                         last_gini_poll = last_telemetry_sent;
                     }
+                    let new_world = matches!(
+                        msg,
+                        ClientMessage::LoadJob { .. } | ClientMessage::BreedSpecimen { .. }
+                    );
                     let reply = handle_client_command(
                         msg,
                         &gpu,
@@ -328,6 +344,9 @@ fn run_worker_thread(
                     );
                     if let (Some(tx), Some(resp)) = (reply_tx, reply) {
                         let _ = tx.send(resp);
+                    }
+                    if new_world {
+                        publish_crafting_tree(&config, &latest_tree_lock, &telemetry_tx);
                     }
                 }
             }
@@ -490,6 +509,9 @@ fn run_worker_thread(
                 camera,
                 render_style: RenderStyleSnapshot::from(&render_cfg),
                 physics: PhysicsSnapshot::from(&config),
+                materials_config: config.materials.clone(),
+                // TODO(materials engine): fill from SimStats and material_counters (contract 8.4).
+                materials: None,
             };
             *latest_telemetry_lock.write().unwrap() = Some(msg.clone());
             if viewers > 0 {
@@ -514,6 +536,20 @@ fn run_worker_thread(
             thread::sleep(Duration::from_millis(2));
         }
     }
+}
+
+/// Sends the running world's crafting tree to every viewer and keeps it for those that connect later.
+fn publish_crafting_tree(
+    config: &SimConfig,
+    latest: &RwLock<Option<ServerMessage>>,
+    telemetry_tx: &broadcast::Sender<ServerMessage>,
+) {
+    // TODO(materials engine): take the engine's tree once checkpoints store it (format v6), so a
+    // loaded world shows the tree it was saved with even if the generator has changed since.
+    let tree = config.materials.enabled.then(|| CraftingTree::for_world(config));
+    let msg = ServerMessage::CraftingTree { preview: false, tree };
+    *latest.write().unwrap() = config.materials.enabled.then(|| msg.clone());
+    let _ = telemetry_tx.send(msg);
 }
 
 fn engine_initial_stats(engine: &SimEngine) -> SimStats {
@@ -802,6 +838,26 @@ fn handle_client_command(
             engine.update_config(config.clone());
             None
         }
+        ClientMessage::UpdateMaterials(update) => {
+            update.apply_to(&mut config.materials);
+            // TODO(materials engine): SimEngine::update_config must pick up the live materials
+            // fields (uniforms, recipe craft costs, deposit sites).
+            engine.update_config(config.clone());
+            None
+        }
+        ClientMessage::PreviewCraftingTree { materials, seed } => Some(match materials.validate() {
+            Ok(()) => ServerMessage::CraftingTree {
+                preview: true,
+                tree: Some(CraftingTree::generate(
+                    materials.resolved_seed(seed.unwrap_or(config.seed)),
+                    &materials,
+                )),
+            },
+            Err(e) => ServerMessage::Status {
+                ok: false,
+                message: format!("Invalid materials settings: {e}"),
+            },
+        }),
         ClientMessage::LoadJob {
             preset,
             seed,
@@ -811,6 +867,7 @@ fn handle_client_command(
             initial_state_hash,
             rnn_hidden,
             physics,
+            materials,
         } => {
             if let Some(ckpt_id) = checkpoint_id.filter(|s| !s.is_empty()) {
                 // Sanitize filename to prevent path traversal
@@ -863,6 +920,9 @@ fn handle_client_command(
                     resolve_preset(&preset_name, seed).and_then(|mut cfg| {
                         if let Some(p) = &physics {
                             p.apply_to(&mut cfg);
+                        }
+                        if let Some(m) = &materials {
+                            cfg.materials = m.clone();
                         }
                         network.apply(cfg)
                     })

@@ -1,8 +1,11 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sim_core::config::{CameraState, FieldView, FoodSpawn, RenderConfig, RenderMode, SensorFrame, SimConfig};
-use sim_core::{CellInspectInfo, CheckpointMeta, read_checkpoint_meta};
+use sim_core::config::{
+    CameraState, FieldView, FoodSpawn, MaterialsConfig, RenderConfig, RenderMode, SensorFrame,
+    SimConfig,
+};
+use sim_core::{CellInspectInfo, CheckpointMeta, CraftingTree, read_checkpoint_meta};
 
 /// 4-byte little-endian magic `"FLFR"` (`0x52464C46`).
 pub const FRAME_MAGIC: u32 = u32::from_le_bytes(*b"FLFR");
@@ -109,10 +112,7 @@ pub fn resolve_preset(name_or_path: &str, seed_override: Option<u64>) -> anyhow:
         "hero" | "hero_1m" | "hero_1m_1024" => SimConfig::hero_1m(),
         "dense" | "dense_2m" | "dense_hero_2m_1024" => SimConfig::dense_hero_2m(),
         "dense_3m" | "hero_3m" | "dense_hero_3m_1024" => SimConfig::dense_hero_3m(),
-        path => {
-            let text = std::fs::read_to_string(path)?;
-            serde_json::from_str(&text)?
-        }
+        path => SimConfig::from_json_str(&std::fs::read_to_string(path)?)?,
     };
     if let Some(seed) = seed_override {
         cfg.seed = seed;
@@ -321,6 +321,88 @@ impl From<&SimConfig> for PhysicsSnapshot {
     }
 }
 
+/// Material economy of the running world, per item id and per tick (materials_plan.md 4.4).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MaterialsTelemetry {
+    /// Units held by live cells.
+    pub held: Vec<f32>,
+    /// Units lying on the ground.
+    pub ground: Vec<f32>,
+    /// Crafts since the world began.
+    pub crafted: Vec<u32>,
+    /// Live cells whose enzyme genes fit the lock (0 for minerals); from the last sampling tick.
+    pub capable: Vec<u32>,
+    /// Tick of the first craft, `None` while undiscovered (and for minerals).
+    pub first_tick: Vec<Option<u32>>,
+    pub crafts_per_tick: f32,
+    pub handovers_per_tick: f32,
+    /// Hand-overs whose giver and recipient share a lineage id.
+    pub handovers_kin_per_tick: f32,
+    /// Material bonus / (injected supply + bonus), from the EMAs.
+    pub material_energy_share: f32,
+    /// Supply factor `f` of the material offset (1 = no reduction).
+    pub supply_factor: f32,
+    /// Deepest tier crafted so far (0 = none).
+    pub deepest_tier: u32,
+    /// Materials crafted at least once.
+    pub discovered: u32,
+}
+
+/// Live materials settings (`MaterialsConfig` fields marked live).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MaterialsLiveUpdate {
+    pub mineral_spawn_rate: Option<f32>,
+    pub deposit_count: Option<u32>,
+    pub deposit_radius: Option<f32>,
+    pub craft_cost_base: Option<f32>,
+    pub energy_per_unit: Option<f32>,
+    pub max_stack: Option<u32>,
+    pub share_enabled: Option<bool>,
+    pub material_offset: Option<f32>,
+    pub offset_floor: Option<f32>,
+    pub enzyme_mutation_rate: Option<f32>,
+    pub enzyme_cost: Option<f32>,
+}
+
+impl MaterialsLiveUpdate {
+    /// Sets the given fields, clamped to the ranges `MaterialsConfig::validate` accepts.
+    pub fn apply_to(&self, m: &mut MaterialsConfig) {
+        if let Some(v) = self.mineral_spawn_rate {
+            m.mineral_spawn_rate = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = self.deposit_count {
+            m.deposit_count = v.clamp(1, 8);
+        }
+        if let Some(v) = self.deposit_radius {
+            m.deposit_radius = v.clamp(0.5, 50.0);
+        }
+        if let Some(v) = self.craft_cost_base {
+            m.craft_cost_base = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = self.energy_per_unit {
+            m.energy_per_unit = v.clamp(0.01, 10.0);
+        }
+        if let Some(v) = self.max_stack {
+            m.max_stack = v.clamp(1, 16);
+        }
+        if let Some(v) = self.share_enabled {
+            m.share_enabled = v;
+        }
+        if let Some(v) = self.material_offset {
+            m.material_offset = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = self.offset_floor {
+            m.offset_floor = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = self.enzyme_mutation_rate {
+            m.enzyme_mutation_rate = v.clamp(0.0, 0.5);
+        }
+        if let Some(v) = self.enzyme_cost {
+            m.enzyme_cost = v.clamp(0.0, 0.01);
+        }
+    }
+}
+
 /// Server -> Client JSON messages on WebSocket Channel 1.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -355,6 +437,18 @@ pub enum ServerMessage {
         camera: CameraState,
         render_style: RenderStyleSnapshot,
         physics: PhysicsSnapshot,
+        /// Materials settings of the running world.
+        materials_config: MaterialsConfig,
+        /// Material economy; absent without materials.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        materials: Option<MaterialsTelemetry>,
+    },
+    /// Crafting tree of the running world (`preview: false`; `tree: None` without materials), sent
+    /// on connect, reset and checkpoint load, or the answer to `PreviewCraftingTree`
+    /// (`preview: true`).
+    CraftingTree {
+        preview: bool,
+        tree: Option<CraftingTree>,
     },
     Status {
         ok: bool,
@@ -463,6 +557,14 @@ pub enum ClientMessage {
         ambient_energy: Option<f32>,
         mutations_per_genome: Option<f32>,
     },
+    /// Live materials settings; restart settings go through `LoadJob`.
+    UpdateMaterials(MaterialsLiveUpdate),
+    /// Tree that `materials` would generate, without touching the world. `seed` is the world seed
+    /// used when `materials.recipe_seed` is `None` (default: the running world's).
+    PreviewCraftingTree {
+        materials: MaterialsConfig,
+        seed: Option<u64>,
+    },
     LoadJob {
         preset: Option<String>,
         seed: Option<u64>,
@@ -474,6 +576,8 @@ pub enum ClientMessage {
         rnn_hidden: Option<u32>,
         /// Physics of a `preset` world, so live tweaks survive a relaunch; preset values otherwise.
         physics: Option<PhysicsSnapshot>,
+        /// Materials settings of a `preset` world; the preset's (off) otherwise.
+        materials: Option<MaterialsConfig>,
     },
     BreedSpecimen {
         checkpoint_id: String,
@@ -492,4 +596,40 @@ pub enum ClientMessage {
         px: u32,
         py: u32,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn materials_messages_parse() {
+        let msg: ClientMessage =
+            serde_json::from_str(r#"{"type":"update_materials","mineral_spawn_rate":0.004,"share_enabled":false}"#)
+                .unwrap();
+        let ClientMessage::UpdateMaterials(update) = msg else { panic!() };
+        let mut m = MaterialsConfig::default();
+        update.apply_to(&mut m);
+        assert_eq!((m.mineral_spawn_rate, m.share_enabled), (0.004, false));
+
+        let msg: ClientMessage = serde_json::from_str(
+            r#"{"type":"preview_crafting_tree","materials":{"num_minerals":4,"recipe_seed":7},"seed":null}"#,
+        )
+        .unwrap();
+        let ClientMessage::PreviewCraftingTree { materials, seed } = msg else { panic!() };
+        assert_eq!((materials.num_minerals, materials.recipe_seed, seed), (4, Some(7), None));
+        assert_eq!(materials.num_materials, 16);
+
+        // Load jobs from dashboards without materials still parse.
+        let msg: ClientMessage = serde_json::from_str(r#"{"type":"load_job","preset":"search"}"#).unwrap();
+        assert!(matches!(msg, ClientMessage::LoadJob { materials: None, .. }));
+
+        let tree = CraftingTree::generate(7, &materials);
+        let json = serde_json::to_value(ServerMessage::CraftingTree { preview: true, tree: Some(tree) }).unwrap();
+        assert_eq!(json["type"], "crafting_tree");
+        assert_eq!(json["tree"]["items"][0]["kind"], "mineral");
+        assert_eq!(json["tree"]["summary"]["num_minerals"], 4);
+        let json = serde_json::to_value(ServerMessage::CraftingTree { preview: false, tree: None }).unwrap();
+        assert!(json["tree"].is_null());
+    }
 }

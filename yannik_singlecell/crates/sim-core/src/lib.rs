@@ -1,5 +1,6 @@
 pub mod checkpoint;
 pub mod config;
+pub mod crafting;
 pub mod engine;
 pub mod eval_map;
 pub mod gpu;
@@ -13,7 +14,11 @@ pub use checkpoint::{
     seed_engine_from_genome_bank, transplant_specimen,
 };
 pub use config::{
-    CameraState, FieldView, InitMode, RenderConfig, RenderMode, SensorFrame, SimConfig,
+    CameraState, FieldView, InitMode, MaterialsConfig, RenderConfig, RenderMode, SensorFrame,
+    SimConfig,
+};
+pub use crafting::{
+    CraftingTree, Item, ItemKind, MaterialCounter, MaterialStats, Recipe, TreeSummary,
 };
 pub use engine::{CellInspectInfo, EngineState, SimEngine, SimResources};
 pub use eval_map::{EVAL_MAP_SIZE, EvalMap, EvalMapExtractor, Tier0Metrics};

@@ -635,7 +635,7 @@ impl ViewerState {
         let res = std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read {}", path.display()))
             .and_then(|text| {
-                let cfg: SimConfig = serde_json::from_str(&text)
+                let cfg = SimConfig::from_json_str(&text)
                     .with_context(|| format!("Failed to parse {}", path.display()))?;
                 cfg.validate()?;
                 Ok(cfg)

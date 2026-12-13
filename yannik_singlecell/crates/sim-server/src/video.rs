@@ -671,6 +671,12 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
         args.out_dir.join("config.json"),
         serde_json::to_string_pretty(&cfg)?,
     )?;
+    if cfg.materials.enabled {
+        std::fs::write(
+            args.out_dir.join("crafting_tree.json"),
+            serde_json::to_string_pretty(&sim_core::CraftingTree::for_world(&cfg))?,
+        )?;
+    }
 
     let t0 = Instant::now();
     let eval_iv = args.eval_interval.max(1);

@@ -257,6 +257,157 @@ pub struct SimConfig {
     pub init_weight_std: f32,
     /// Probability of mutating lineage hue tag slightly on division (0 = strict clonal ID).
     pub lineage_drift_prob: f32,
+
+    // --- Minerals, materials & crafting (materials_plan.md) ---
+    /// Left out of the JSON while it holds the defaults, so configs and checkpoint headers of
+    /// worlds without materials are byte-identical to those from before.
+    #[serde(skip_serializing_if = "MaterialsConfig::is_default")]
+    pub materials: MaterialsConfig,
+}
+
+/// Minerals, materials & crafting (materials_plan.md section 3.8). Everything is off unless
+/// `enabled`.
+///
+/// Restart settings change the crafting tree or the genome and take effect with the next world:
+/// `enabled`, `auto`, `num_minerals`, `num_materials`, `recipe_seed`, `arity_probs`, `arity_bonus`,
+/// `a_max`, `max_tier`, `tier_bias`, `lock_max_bits`, `lock_inherit_share`, `lock_forbid`,
+/// `enzyme_founder_density`. The others are live (`SimEngine::update_config`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaterialsConfig {
+    /// Restart. Allocates the material buffers and runs the material passes.
+    pub enabled: bool,
+    /// Restart. Fixed policy (always accept, craft and burn; offer inputs the cell cannot use)
+    /// instead of network outputs.
+    pub auto: bool,
+    /// Restart. Minerals 1..=15.
+    pub num_minerals: u32,
+    /// Restart. Materials asked for, 0..=48; the tree may hold fewer.
+    pub num_materials: u32,
+    /// Restart. Seed of the crafting tree; `None` uses the world seed.
+    pub recipe_seed: Option<u64>,
+    /// Restart. Relative chances of 2-, 3- and 4-input recipes.
+    pub arity_probs: [f32; 3],
+    /// Restart. Raw value factor of 2-, 3- and 4-input recipes (each > 1).
+    pub arity_bonus: [f32; 3],
+    /// Restart. Effective value of the deepest material; hard cap on every value.
+    pub a_max: f32,
+    /// Restart. Deepest tier a recipe may have (1..=8).
+    pub max_tier: u32,
+    /// Restart. Ingredient weight `(1 + tier)^tier_bias`.
+    pub tier_bias: f32,
+    /// Restart. Largest lock: a material requires `min(1 + tier, lock_max_bits)` enzyme bits.
+    pub lock_max_bits: u32,
+    /// Restart. Share of a lock's bits copied from the lock of the highest-tier input.
+    pub lock_inherit_share: f32,
+    /// Restart. From tier 2 on, forbid one bit that a sibling material requires.
+    pub lock_forbid: bool,
+    /// Restart. Chance of each enzyme bit being on in a founder.
+    pub enzyme_founder_density: f32,
+    /// Live. Spawn chance per texel and tick at the centre of a mineral vein.
+    pub mineral_spawn_rate: f32,
+    /// Live. Veins of the most abundant mineral; rarer ones get fewer, at least one.
+    pub deposit_count: u32,
+    /// Live. Vein radius as a percentage of the world width (rarer minerals get smaller veins).
+    pub deposit_radius: f32,
+    /// Live. Energy per input of one craft.
+    pub craft_cost_base: f32,
+    /// Live. Food intake one unit of material boosts.
+    pub energy_per_unit: f32,
+    /// Live. Units one inventory slot holds.
+    pub max_stack: u32,
+    /// Live. Hand-over between touching cells (dropping and picking up stay on).
+    pub share_enabled: bool,
+    /// Live. Share of the material bonus taken off the next tick's supply (0 = materials add
+    /// energy, 1 = energy-neutral).
+    pub material_offset: f32,
+    /// Live. Smallest supply factor the offset may leave (`f_min`).
+    pub offset_floor: f32,
+    /// Live. Flip chance of each enzyme bit of a daughter.
+    pub enzyme_mutation_rate: f32,
+    /// Live. Energy per tick for each enzyme bit that is on.
+    pub enzyme_cost: f32,
+}
+
+impl Default for MaterialsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto: false,
+            num_minerals: 8,
+            num_materials: 16,
+            recipe_seed: None,
+            arity_probs: [0.70, 0.25, 0.05],
+            arity_bonus: [1.1, 1.2, 1.3],
+            a_max: 2.0,
+            max_tier: 6,
+            tier_bias: 1.0,
+            lock_max_bits: 6,
+            lock_inherit_share: 0.5,
+            lock_forbid: true,
+            enzyme_founder_density: 0.2,
+            mineral_spawn_rate: 0.002,
+            deposit_count: 2,
+            deposit_radius: 4.0,
+            craft_cost_base: 0.05,
+            energy_per_unit: 1.0,
+            max_stack: 4,
+            share_enabled: true,
+            material_offset: 1.0,
+            offset_floor: 0.05,
+            enzyme_mutation_rate: 1.0 / 64.0,
+            enzyme_cost: 0.0003,
+        }
+    }
+}
+
+impl MaterialsConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Seed of the crafting tree in a world with `world_seed`.
+    pub fn resolved_seed(&self, world_seed: u64) -> u64 {
+        self.recipe_seed.unwrap_or(world_seed)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let finite = |v: &[f32]| v.iter().all(|x| x.is_finite());
+        anyhow::ensure!(
+            (1..=crate::crafting::MAX_MINERALS).contains(&self.num_minerals)
+                && self.num_materials <= crate::crafting::MAX_MATERIALS
+                && finite(&self.arity_probs)
+                && self.arity_probs.iter().all(|&p| p >= 0.0)
+                && self.arity_probs.iter().sum::<f32>() > 0.0
+                && finite(&self.arity_bonus)
+                && self.arity_bonus.iter().all(|&b| b > 1.0 && b <= 4.0)
+                && (1.0..=4.0).contains(&self.a_max)
+                && (1..=crate::crafting::MAX_TIER).contains(&self.max_tier)
+                && (-4.0..=8.0).contains(&self.tier_bias),
+            "invalid materials tree parameters"
+        );
+        anyhow::ensure!(
+            self.lock_max_bits <= crate::crafting::ENZYME_BITS
+                && (0.0..=1.0).contains(&self.lock_inherit_share)
+                && (0.0..=1.0).contains(&self.enzyme_founder_density)
+                && (0.0..=0.5).contains(&self.enzyme_mutation_rate)
+                && (0.0..=0.01).contains(&self.enzyme_cost),
+            "invalid materials gene parameters"
+        );
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&self.mineral_spawn_rate)
+                && (1..=8).contains(&self.deposit_count)
+                && (0.5..=50.0).contains(&self.deposit_radius)
+                && (0.0..=1.0).contains(&self.craft_cost_base)
+                && self.energy_per_unit > 0.0
+                && self.energy_per_unit <= 10.0
+                && (1..=16).contains(&self.max_stack)
+                && (0.0..=1.0).contains(&self.material_offset)
+                && (0.0..=1.0).contains(&self.offset_floor),
+            "invalid materials economy parameters"
+        );
+        Ok(())
+    }
 }
 
 impl Default for SimConfig {
@@ -360,6 +511,8 @@ impl SimConfig {
             epigenetic_asym_sigma: 0.08,
             init_weight_std: 0.28,
             lineage_drift_prob: 0.002,
+
+            materials: MaterialsConfig::default(),
         }
     }
 
@@ -515,13 +668,50 @@ impl SimConfig {
                 "feeding and adhesion require a positive cell diameter no larger than half the world"
             );
         }
+        self.materials.validate()?;
         self.rnn_shape()?;
         Ok(())
+    }
+
+    /// Parses a config from JSON. Top-level keys with dots address nested fields and win over
+    /// them, so flat overrides such as `"materials.mineral_spawn_rate": 0.004` (evaluator `--set`)
+    /// work.
+    pub fn from_json_str(text: &str) -> anyhow::Result<Self> {
+        let mut value: serde_json::Value = serde_json::from_str(text)?;
+        expand_dotted_keys(&mut value);
+        Ok(serde_json::from_value(value)?)
     }
 
     /// Resolved network shape, or why the configured one is invalid.
     pub fn rnn_shape(&self) -> anyhow::Result<RnnShape> {
         RnnShape::new(self.rnn_hidden, self.rnn_fan_in)
+    }
+}
+
+/// Moves `"a.b": v` of a JSON object to `"a": {"b": v}`.
+fn expand_dotted_keys(value: &mut serde_json::Value) {
+    let serde_json::Value::Object(map) = value else {
+        return;
+    };
+    let dotted: Vec<String> = map.keys().filter(|k| k.contains('.')).cloned().collect();
+    for key in dotted {
+        let Some(v) = map.remove(&key) else { continue };
+        let mut slot = &mut *map;
+        let mut parts = key.split('.').peekable();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() {
+                slot.insert(part.to_owned(), v);
+                break;
+            }
+            let next = slot
+                .entry(part.to_owned())
+                .or_insert_with(|| serde_json::Value::Object(Default::default()));
+            if !next.is_object() {
+                *next = serde_json::Value::Object(Default::default());
+            }
+            let serde_json::Value::Object(inner) = next else { unreachable!() };
+            slot = inner;
+        }
     }
 }
 
@@ -689,5 +879,57 @@ impl Default for RenderConfig {
             field_auto_range: true,
             field_range: 1.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn materials_stay_out_of_default_json() {
+        let cfg = SimConfig::default();
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert!(json.get("materials").is_none());
+        let back: SimConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(back.materials, MaterialsConfig::default());
+        cfg.materials.validate().unwrap();
+
+        let mut on = cfg.clone();
+        on.materials.enabled = true;
+        on.materials.recipe_seed = Some(5);
+        let json = serde_json::to_string(&on).unwrap();
+        let back = SimConfig::from_json_str(&json).unwrap();
+        assert_eq!(back.materials, on.materials);
+    }
+
+    #[test]
+    fn dotted_keys_address_nested_fields() {
+        let cfg = SimConfig::from_json_str(
+            r#"{"seed": 3, "materials": {"enabled": true, "num_minerals": 5},
+                "materials.mineral_spawn_rate": 0.004, "materials.num_minerals": 9}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.seed, 3);
+        assert!(cfg.materials.enabled);
+        assert_eq!(cfg.materials.num_minerals, 9);
+        assert_eq!(cfg.materials.mineral_spawn_rate, 0.004);
+        let cfg = SimConfig::from_json_str(r#"{"materials.recipe_seed": 11}"#).unwrap();
+        assert_eq!(cfg.materials.recipe_seed, Some(11));
+        assert_eq!(cfg.materials.resolved_seed(cfg.seed), 11);
+        assert_eq!(SimConfig::default().materials.resolved_seed(42), 42);
+    }
+
+    #[test]
+    fn invalid_materials_are_rejected() {
+        let mut cfg = SimConfig::default();
+        cfg.materials.num_minerals = 16;
+        assert!(cfg.validate().is_err());
+        cfg.materials.num_minerals = 8;
+        cfg.materials.arity_bonus[1] = 1.0;
+        assert!(cfg.validate().is_err());
+        cfg.materials.arity_bonus[1] = 1.2;
+        cfg.materials.max_tier = 0;
+        assert!(cfg.validate().is_err());
     }
 }

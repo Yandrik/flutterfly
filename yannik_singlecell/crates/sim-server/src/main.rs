@@ -688,8 +688,9 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
     let _ = worker.cmd_tx.send(WorkerCommand::ForceFrame);
     let mut is_ready_counted = true;
 
-    // Immediately send latest telemetry snapshot on connect so UI populates without delay.
-    if let Some(msg) = worker.latest_telemetry() {
+    // Immediately send latest telemetry snapshot (and crafting tree) on connect so UI populates
+    // without delay.
+    for msg in [worker.latest_telemetry(), worker.latest_crafting_tree()].into_iter().flatten() {
         if let Ok(text) = serde_json::to_string(&msg) {
             let _ = ws_tx.send(Message::Text(text.into())).await;
         }
@@ -729,6 +730,7 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
                                         | ClientMessage::BreedSpecimen { .. }
                                         | ClientMessage::SaveCheckpoint { .. }
                                         | ClientMessage::InspectPixel { .. }
+                                        | ClientMessage::PreviewCraftingTree { .. }
                                 );
                                 if needs_reply {
                                     let (reply_tx, reply_rx) = oneshot::channel();
