@@ -382,6 +382,7 @@ button.accent:hover:enabled { background: rgb(242 199 127 / 0.24); border-color:
   border: 0;
   background: none;
   color: var(--ink);
+  overflow: hidden;
 }
 .viewer[open] { display: flex; align-items: center; justify-content: center; gap: 16px; }
 .viewer::backdrop { background: rgb(4 6 9 / 0.86); }
@@ -393,10 +394,17 @@ button.accent:hover:enabled { background: rgb(242 199 127 / 0.24); border-color:
   aspect-ratio: var(--ratio, 1);
   background: #030406;
   border-radius: var(--radius);
+  cursor: zoom-in;
+  touch-action: none;
+  user-select: none;
 }
+.viewer img.is-zoomed { cursor: grab; }
+.viewer img.is-dragging { cursor: grabbing; }
+/* Zoomed pictures pass under the controls, which stay usable. */
+.viewer-step, .viewer-close, .viewer figcaption { position: relative; z-index: 1; }
 .viewer-caption { font-size: 13px; color: var(--ink-2); text-align: center; }
 .viewer-step { flex: none; width: 44px; min-height: 44px; padding: 0; border-radius: 50%; font-size: 22px; line-height: 1; }
-.viewer-close { position: absolute; top: 14px; right: 14px; }
+.viewer button.viewer-close { position: absolute; top: 14px; right: 14px; }
 
 /* --- Small screens ----------------------------------------------------------------------- */
 
