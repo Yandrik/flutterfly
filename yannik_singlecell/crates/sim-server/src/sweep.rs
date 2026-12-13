@@ -29,7 +29,63 @@ pub const SEARCH_RANGES: &str =
 const ENERGY_SOURCES: [&str; 3] = ["fields", "food", "mix"];
 const STATUS_FILE: &str = "sweep_status.json";
 const LOG_LINES: usize = 400;
-const WORLDS: [&str; 6] = ["256k", "512k", "1m", "1m-big", "2m", "2m-big"];
+/// World presets of `run_eval.sh`: name, grid size, target population, clonal founders.
+const WORLDS: [(&str, u32, u32, u32); 6] = [
+    ("256k", 640, 256_000, 38_000),
+    ("512k", 896, 512_000, 77_000),
+    ("1m", 1280, 1_000_000, 150_000),
+    ("1m-big", 1536, 1_000_000, 150_000),
+    ("2m", 1792, 2_000_000, 300_000),
+    ("2m-big", 2176, 2_000_000, 300_000),
+];
+/// Hard fixed-slot capacity of `SimConfig::validate`.
+const MAX_CELLS: u32 = 4_194_304;
+/// Largest grid the dashboard offers.
+const MAX_GRID: u32 = 4096;
+
+/// A world size of the dashboard's own, instead of a preset.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorldSize {
+    pub grid_size: u32,
+    pub min_target_pop: u32,
+    pub max_target_pop: u32,
+    /// Fixed cell slots of every trial; none sizes them to each trial's target (about 1.28x).
+    #[serde(default)]
+    pub max_cells: Option<u32>,
+}
+
+impl WorldSize {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            (128..=MAX_GRID).contains(&self.grid_size) && self.grid_size % 8 == 0,
+            "the grid size must be a multiple of 8 within 128..{MAX_GRID}"
+        );
+        ensure!(
+            1000 <= self.min_target_pop
+                && self.min_target_pop <= self.max_target_pop
+                && self.max_target_pop <= MAX_CELLS,
+            "the target population must lie within 1000..{MAX_CELLS}, low before high"
+        );
+        if let Some(cap) = self.max_cells {
+            ensure!(
+                (1024..=MAX_CELLS).contains(&cap),
+                "the cell cap must be within 1024..{MAX_CELLS}"
+            );
+            ensure!(
+                cap >= self.max_target_pop,
+                "the cell cap ({cap}) is below the largest target population ({})",
+                self.max_target_pop
+            );
+        }
+        Ok(())
+    }
+
+    /// Clonal founders as in the presets: 15% of the target population.
+    fn founders(&self) -> u32 {
+        (self.max_target_pop as f64 * 0.15).round().max(1000.0) as u32
+    }
+}
 
 /// What the dashboard may ask for. Everything else about a sweep keeps its default.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -45,6 +101,9 @@ pub struct SweepRequest {
     /// World size preset of `run_eval.sh`, e.g. `1m`; none searches the default small worlds.
     #[serde(default)]
     pub world: Option<String>,
+    /// A custom world size, instead of `world`.
+    #[serde(default)]
+    pub size: Option<WorldSize>,
     /// Pause the live worlds on the sweep's GPUs until it ends.
     #[serde(default)]
     pub pause_live: bool,
@@ -313,6 +372,23 @@ mod tests {
         assert!(validate_range("seed", &json!([1, 2])).is_err());
         assert!(validate_range("sensor_frame", &json!([])).is_err());
     }
+
+    #[test]
+    fn custom_world_sizes_are_checked() {
+        let size = |grid, lo, hi, cap| WorldSize {
+            grid_size: grid,
+            min_target_pop: lo,
+            max_target_pop: hi,
+            max_cells: cap,
+        };
+        assert!(size(1024, 100_000, 400_000, None).validate().is_ok());
+        assert!(size(1024, 100_000, 400_000, Some(500_000)).validate().is_ok());
+        assert!(size(1024, 100_000, 400_000, Some(300_000)).validate().is_err());
+        assert!(size(1020, 100_000, 400_000, None).validate().is_err());
+        assert!(size(1024, 400_000, 100_000, None).validate().is_err());
+        assert!(size(1024, 100_000, 5_000_000, None).validate().is_err());
+        assert_eq!(size(1280, 1_000_000, 1_000_000, None).founders(), 150_000);
+    }
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -382,7 +458,11 @@ impl SweepManager {
                 "name": name,
                 "live": self.workers.contains_key(index),
             })).collect::<Vec<_>>(),
-            "worlds": WORLDS,
+            "worlds": WORLDS.iter().map(|(name, grid, target, _)| json!({
+                "name": name,
+                "grid_size": grid,
+                "target_pop": target,
+            })).collect::<Vec<_>>(),
             "log": inner.log.iter().collect::<Vec<_>>(),
         })
     }
@@ -418,9 +498,13 @@ impl SweepManager {
         }
         if let Some(world) = &request.world {
             ensure!(
-                WORLDS.contains(&world.as_str()),
+                WORLDS.iter().any(|(name, ..)| name == world),
                 "unknown world preset '{world}'"
             );
+        }
+        if let Some(size) = &request.size {
+            ensure!(request.world.is_none(), "choose a world preset or a custom size, not both");
+            size.validate()?;
         }
         if let Some(energy) = &request.energy {
             ensure!(
@@ -496,6 +580,21 @@ impl SweepManager {
         }
         if let Some(world) = &request.world {
             args.push(format!("--{world}"));
+        }
+        if let Some(size) = &request.size {
+            args.extend([
+                "--grid-size".into(),
+                size.grid_size.to_string(),
+                "--min-target-pop".into(),
+                size.min_target_pop.to_string(),
+                "--max-target-pop".into(),
+                size.max_target_pop.to_string(),
+                "--clonal-founders".into(),
+                size.founders().to_string(),
+            ]);
+            if let Some(cap) = size.max_cells {
+                args.extend(["--max-cells".into(), cap.to_string()]);
+            }
         }
         // The same network as the live worlds, so archive entries replay and breed here.
         if let Some(hidden) = self.network.rnn_hidden {

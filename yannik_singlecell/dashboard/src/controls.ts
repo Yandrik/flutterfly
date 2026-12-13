@@ -204,6 +204,8 @@ export interface RangeSliderOptions {
   max: number;
   /** Decimals of a value. */
   digits: number;
+  /** Rounds a value further, e.g. to a few significant digits. */
+  snap?: (v: number) => number;
   onInput: (v: [number, number]) => void;
 }
 
@@ -293,7 +295,8 @@ export class RangeSlider {
 
   private round(v: number): number {
     const f = 10 ** this.opts.digits;
-    return clamp(Math.round(v * f) / f, this.opts.min, this.opts.max);
+    const snapped = this.opts.snap?.(v) ?? v;
+    return clamp(Math.round(snapped * f) / f, this.opts.min, this.opts.max);
   }
 
   private paint(moved?: HTMLInputElement): void {

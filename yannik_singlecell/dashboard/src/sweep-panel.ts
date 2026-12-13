@@ -1,7 +1,8 @@
 import { fetchSweep, putSteer, startSweep, stopSweep } from "./api";
 import { Segmented, Slider, Toggle } from "./controls";
-import type { ObjectiveSpec, Steer, SweepRequest, SweepStatus } from "./protocol";
+import type { EnergySource, ObjectiveSpec, SearchRange, Steer, SweepRequest, SweepStatus } from "./protocol";
 import { SearchRanges } from "./sweep-ranges";
+import { WorldControls, type WorldSettings } from "./sweep-world";
 import { clamp, fmtCompact, fmtInt, h, loadPref, savePref, setText } from "./util";
 
 const POLL_SHOWN_MS = 2000;
@@ -96,7 +97,8 @@ export class SweepPanel {
   private readonly launchNote = h("p", { class: "panel-note" });
   private readonly trials = h("input", { type: "number", min: 1, max: 1_000_000, step: 1 });
   private readonly workers = h("input", { type: "number", min: 1, max: 16, step: 1 });
-  private readonly world = h("select", { "aria-label": "World size" });
+  private readonly world: WorldControls;
+  private readonly fileInput = h("input", { type: "file", accept: ".json,application/json", hidden: true });
   private readonly gpuPills = h("div", { class: "segmented", role: "group", "aria-label": "Sweep GPUs" });
   private readonly fast: Toggle;
   private readonly pause: Toggle;
@@ -126,11 +128,11 @@ export class SweepPanel {
     });
     this.trials.valueAsNumber = prefs.trials;
     this.workers.valueAsNumber = prefs.workers;
-    this.world.dataset.wanted = prefs.world;
+    this.world = new WorldControls(prefs.world);
     this.gpus = prefs.gpus ? new Set(prefs.gpus) : null;
     this.fast = new Toggle("Fast trials (800 ticks)", prefs.fast, () => this.saveLaunch());
     this.pause = new Toggle("Pause live worlds on those GPUs", prefs.pause, () => this.saveLaunch());
-    for (const el of [this.trials, this.workers, this.world]) {
+    for (const el of [this.trials, this.workers]) {
       el.addEventListener("change", () => this.saveLaunch());
     }
     this.startButton.addEventListener("click", () => void this.start());
@@ -142,10 +144,11 @@ export class SweepPanel {
       h("h3", {}, "New sweep"),
       h("div", { class: "row" }, field("Trials", this.trials), field("Workers per GPU", this.workers)),
       h("div", { class: "field" }, h("span", { class: "field-label" }, "GPUs"), this.gpuPills),
-      field("World size", this.world),
+      this.world.el,
       this.fast.el,
       this.pause.el,
       this.searchRanges.el,
+      this.settingsButtons(),
       this.startButton,
       this.launchNote,
     );
@@ -388,7 +391,7 @@ export class SweepPanel {
       gpus,
       workers_per_gpu: Math.round(this.workers.valueAsNumber),
       fast: this.fast.current,
-      world: this.world.value || null,
+      ...this.world.request(),
       pause_live: this.pause.current,
       ...this.searchRanges.request(),
     };
@@ -431,13 +434,67 @@ export class SweepPanel {
     }
   }
 
+  // --- Settings files ---------------------------------------------------------------------------
+
+  private settingsButtons(): HTMLElement {
+    const exportButton = h("button", { type: "button", title: "Save energy source, search ranges and world size as a JSON file" }, "Export Settings");
+    const importButton = h("button", { type: "button", title: "Load settings from an exported JSON file" }, "Import Settings");
+    exportButton.addEventListener("click", () => this.exportSettings());
+    importButton.addEventListener("click", () => this.fileInput.click());
+    this.fileInput.addEventListener("change", () => {
+      const file = this.fileInput.files?.[0];
+      this.fileInput.value = "";
+      if (file) void this.importSettings(file);
+    });
+    return h("div", { class: "row" }, exportButton, importButton, this.fileInput);
+  }
+
+  private exportSettings(): void {
+    const settings: SweepSettings = {
+      format: SETTINGS_FORMAT,
+      version: 1,
+      ...this.searchRanges.settings(),
+      world: this.world.settings(),
+    };
+    const blob = new Blob([`${JSON.stringify(settings, null, 2)}\n`], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[-:]/g, "").replace("T", "-");
+    const a = h("a", { href: url, download: `sweep-settings-${stamp}.json` });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  }
+
+  private async importSettings(file: File): Promise<void> {
+    let data: Partial<SweepSettings>;
+    try {
+      data = JSON.parse(await file.text()) as Partial<SweepSettings>;
+    } catch {
+      this.actions.onError(`${file.name} is not a JSON file.`);
+      return;
+    }
+    if (!data || typeof data !== "object" || data.format !== SETTINGS_FORMAT) {
+      this.actions.onError(`${file.name} is not a sweep settings file.`);
+      return;
+    }
+    const dropped = this.searchRanges.apply(data);
+    const worldOk = data.world === undefined || this.world.apply(data.world);
+    const problems = [
+      ...(dropped.length ? [`ignored ranges: ${dropped.join(", ")}`] : []),
+      ...(worldOk ? [] : ["the world size is invalid and was kept"]),
+    ];
+    if (problems.length) this.actions.onError(`Imported ${file.name}, but ${problems.join("; ")}.`);
+    else this.actions.onInfo(`Imported sweep settings from ${file.name}.`);
+  }
+
   // --- Painting ---------------------------------------------------------------------------------
 
   private saveLaunch(): void {
     const prefs: LaunchPrefs = {
       trials: this.trials.valueAsNumber || 300,
       workers: this.workers.valueAsNumber || 1,
-      world: this.world.value,
+      world: "",
       fast: this.fast.current,
       pause: this.pause.current,
       gpus: this.gpus ? [...this.gpus] : null,
@@ -612,18 +669,19 @@ export class SweepPanel {
     for (const pill of this.gpuPills.querySelectorAll("button")) {
       pill.setAttribute("aria-pressed", String(this.gpus?.has(Number(pill.dataset.gpu)) ?? false));
     }
-    const worlds = s.worlds.join();
-    if (this.world.dataset.key !== worlds) {
-      this.world.dataset.key = worlds;
-      const wanted = this.world.dataset.wanted ?? this.world.value;
-      this.world.replaceChildren(
-        h("option", { value: "" }, "Small (30k–90k cells, 512²)"),
-        ...s.worlds.map((w) => h("option", { value: w }, w.replace("-big", ", larger grid").replace(/^(\d+)([km])/, (_, n, u) => `${n}${u.toUpperCase()} cells`))),
-      );
-      this.world.value = s.worlds.includes(wanted) ? wanted : "";
-      delete this.world.dataset.wanted;
-    }
+    this.world.setPresets(s.worlds);
   }
+}
+
+/** `format` of an exported settings file; `flutterfly-eval sweep --ranges` reads it too. */
+const SETTINGS_FORMAT = "flutterfly-sweep-settings";
+
+interface SweepSettings {
+  format: typeof SETTINGS_FORMAT;
+  version: 1;
+  energy: EnergySource;
+  ranges: Record<string, SearchRange>;
+  world: WorldSettings;
 }
 
 const percent = (v: number): string => `${Math.round(v * 100)}%`;

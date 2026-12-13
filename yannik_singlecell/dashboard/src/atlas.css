@@ -511,3 +511,4 @@ button.danger { border-color: var(--bad); color: var(--bad); }
 .range2-track input[type="range"]:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--lamp); outline-offset: 2px; }
 .range2-track input[type="range"]:focus-visible::-moz-range-thumb { outline: 2px solid var(--lamp); outline-offset: 2px; }
 .range2-track:has(input:disabled) { opacity: 0.45; }
+.sweep-world { display: grid; gap: 10px; }

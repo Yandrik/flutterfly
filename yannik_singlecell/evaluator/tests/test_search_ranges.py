@@ -118,3 +118,27 @@ def test_cli_reads_ranges(tmp_path):
     assert space.ranges == {"drag": (0.6, 0.7), "predation": (True,)}
     config = P.propose_config(1, [], space=space).config
     assert 0.6 <= config["drag"] <= 0.7 and config["predation"] is True
+
+
+def test_cli_reads_dashboard_exports(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(
+        json.dumps(
+            {
+                "format": "flutterfly-sweep-settings",
+                "version": 1,
+                "energy": "mix",
+                "ranges": {"drag": [0.6, 0.7]},
+                "world": {"preset": "1m"},
+            }
+        )
+    )
+    args = cli.build_parser().parse_args(["sweep", "--ranges", str(path)])
+    space = cli._build_search_space(args)
+    assert space.ranges == {"drag": (0.6, 0.7)}
+    assert space.overrides["food_particles"] is True
+    assert space.overrides["replace_energy"] is False
+    args = cli.build_parser().parse_args(
+        ["sweep", "--ranges", str(path), "--set", "food_particles=false"]
+    )
+    assert cli._build_search_space(args).overrides["food_particles"] is False

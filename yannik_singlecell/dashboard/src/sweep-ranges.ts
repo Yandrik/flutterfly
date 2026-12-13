@@ -98,6 +98,31 @@ export class SearchRanges {
     return { energy: this.energy, ranges: this.specs.length ? structuredClone(this.ranges) : {} };
   }
 
+  /** Energy source and changed ranges, for a settings file. */
+  settings(): { energy: EnergySource; ranges: Record<string, SearchRange> } {
+    return { energy: this.energy, ranges: structuredClone(this.ranges) };
+  }
+
+  /** Takes over imported settings. Returns the keys of ranges that were not valid. */
+  apply(settings: { energy?: unknown; ranges?: unknown }): string[] {
+    const dropped: string[] = [];
+    if (settings.energy === "fields" || settings.energy === "food" || settings.energy === "mix") {
+      this.energy = settings.energy;
+    } else if (settings.energy !== undefined) dropped.push("energy");
+    const ranges: Record<string, SearchRange> = {};
+    if (settings.ranges && typeof settings.ranges === "object") {
+      for (const [key, value] of Object.entries(settings.ranges)) {
+        const spec = this.specs.find((s) => s.key === key);
+        // Before the specs arrive, `load` checks the ranges instead.
+        if (this.specs.length && (!spec || !valid(spec, value))) dropped.push(key);
+        else ranges[key] = value as SearchRange;
+      }
+    }
+    this.ranges = ranges;
+    this.changed();
+    return dropped;
+  }
+
   /** The Steering tab's resource level overrides ambient energy and oasis power while set. */
   setResourcesSet(on: boolean): void {
     if (on === this.resourcesSet) return;

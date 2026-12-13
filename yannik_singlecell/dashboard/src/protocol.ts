@@ -227,11 +227,28 @@ export interface SweepRequest {
   workers_per_gpu: number;
   fast: boolean;
   world: string | null;
+  /** A custom world size, instead of `world`. */
+  size?: WorldSize | null;
   pause_live: boolean;
   /** Where cells get energy; none keeps the dissolved field alone. */
   energy?: EnergySource;
   /** Search ranges that differ from the defaults of `search_ranges.json`. */
   ranges?: Record<string, SearchRange>;
+}
+
+export interface WorldSize {
+  grid_size: number;
+  min_target_pop: number;
+  max_target_pop: number;
+  /** Fixed cell slots; null sizes them to each trial's target population. */
+  max_cells: number | null;
+}
+
+/** A world size preset of `run_eval.sh`. */
+export interface WorldPreset {
+  name: string;
+  grid_size: number;
+  target_pop: number;
 }
 
 export type EnergySource = "fields" | "food" | "mix";
@@ -280,7 +297,7 @@ export interface SweepStatus {
   progress: SweepProgress | null;
   steer: Partial<Steer>;
   gpus: { index: number; name: string; live: boolean }[];
-  worlds: string[];
+  worlds: WorldPreset[];
   log: string[];
 }
 

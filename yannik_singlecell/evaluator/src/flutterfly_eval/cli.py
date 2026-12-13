@@ -156,7 +156,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="JSON",
         help="JSON object of search ranges replacing those of search_ranges.json, e.g. "
-        '{"motor_strength": [0.1, 0.3], "predation": [true, false]}',
+        '{"motor_strength": [0.1, 0.3], "predation": [true, false]}, or a settings file '
+        "exported from the dashboard (its ranges and energy source; --set wins)",
     )
     sweep.add_argument(
         "--dense",
@@ -430,6 +431,9 @@ def _build_search_space(args: argparse.Namespace) -> SearchSpace:
     if preset_json is not None:
         structural_from_preset, overrides = load_preset_overrides(preset_json, allow_unknown=True)
 
+    ranges, energy = _load_ranges(getattr(args, "ranges", None))
+    for key, value in energy.items():
+        overrides[key] = value
     for item in getattr(args, "sim_overrides", ()):
         key, value = parse_override(item, allow_unknown=True)
         overrides[key] = value
@@ -485,17 +489,31 @@ def _build_search_space(args: argparse.Namespace) -> SearchSpace:
         initial_pop=None if initial_pop is None else int(initial_pop),
         clonal_founders=args.clonal_founders,
         overrides=overrides,
-        ranges=_load_ranges(getattr(args, "ranges", None)),
+        ranges=ranges,
     )
 
 
-def _load_ranges(path: Path | None) -> dict[str, object]:
+#: `SimConfig` switches of the dashboard's energy sources.
+_ENERGY_SOURCES = {
+    "fields": {"food_particles": False, "replace_energy": False},
+    "food": {"food_particles": True, "replace_energy": True},
+    "mix": {"food_particles": True, "replace_energy": False},
+}
+
+
+def _load_ranges(path: Path | None) -> tuple[dict[str, object], dict[str, object]]:
+    """`(ranges, energy overrides)` of a ranges file or a dashboard settings export."""
     if path is None:
-        return {}
+        return {}, {}
     data = json.loads(Path(path).read_text())
     if not isinstance(data, dict):
         raise ValueError(f"{path}: search ranges must be a JSON object")
-    return data
+    if not isinstance(data.get("ranges"), dict):
+        return data, {}
+    energy = data.get("energy")
+    if energy is not None and energy not in _ENERGY_SOURCES:
+        raise ValueError(f"{path}: unknown energy source {energy!r}")
+    return data["ranges"], dict(_ENERGY_SOURCES.get(energy, {}))
 
 
 def _sweep(args: argparse.Namespace) -> int:
