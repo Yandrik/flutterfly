@@ -1,0 +1,13 @@
+test_clone_history_mapping (__main__.Consolidation.test_clone_history_mapping) ... ok
+test_config_ablations (__main__.Consolidation.test_config_ablations) ... ok
+test_feedback_bounds (__main__.Consolidation.test_feedback_bounds) ... ok
+test_js_seam_split (__main__.Consolidation.test_js_seam_split) ... PASS: uniform/seam/translated occupancy, energy seam contrast, observed split candidates.
+ok
+test_map (__main__.Consolidation.test_map) ... ok
+test_periodic (__main__.Consolidation.test_periodic) ... ok
+test_quorum_and_corpse (__main__.Consolidation.test_quorum_and_corpse) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.249s
+
+OK

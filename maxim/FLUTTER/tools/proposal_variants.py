@@ -162,3 +162,8 @@ for _lanes in (4,8,16,32):
     EXPERIMENTS[f'stripe-copy{_lanes}']=(
         lambda shader, lanes=_lanes: stripe_copy(shader,lanes),
         lambda source, lanes=_lanes: stripe_copy_host(source,lanes))
+
+# Lossless immutable cohort representation: only eligible zero-mutation private
+# groups; all other configurations keep the original private/frozen layout.
+import dedup_variant
+EXPERIMENTS['clone-pool']=(dedup_variant.shader,dedup_variant.host)

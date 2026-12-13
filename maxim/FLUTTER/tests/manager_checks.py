@@ -124,7 +124,7 @@ class ManagerTest(unittest.TestCase):
         self.req('/api/start',c|{'ticks':200,'record_snapshots':True,'gpu_profile':False});d=self.until('completed');self.assertEqual(d['analysis_min_ms'],0)
 
     def test_presets_and_validation(self):
-        m=self.req('/api/meta');self.assertEqual(len(m['presets']),len(launch.PRESETS));self.assertEqual(m['version'],'0.30')
+        m=self.req('/api/meta');self.assertEqual(len(m['presets']),len(launch.PRESETS));self.assertEqual(m['version'],'0.31')
         for asset in ('/app.js','/optics.js','/morphology.js','/style.css'):
             with urlopen(self.url+asset) as res:self.assertEqual(res.status,200);self.assertGreater(len(res.read()),100)
         for p in m['presets']:launch.validate(p['config'],FOUND)

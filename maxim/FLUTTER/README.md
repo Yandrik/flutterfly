@@ -1,10 +1,16 @@
-# FLUTTER 0.30 — Pure Exploration & Iteration
+# FLUTTER 0.31 — Ecological & Architectural Consolidation
 
 Strange Attractors / Flutterfly: GPU neural particle-field artificial life, genome discovery and deterministic counterfactual experiments. This is the existing FLUTTER Rust/wgpu simulator, not the Flutter UI toolkit.
 
 **Status: source integration candidate, not a native-GPU-validated release.** The previous 0.21 dual-runtime implementation is retired from the application. There is one manager, one executable, one settings schema, one simulation kernel and one checkpoint/search workflow. The peer implementation is not launched. Historical GPU measurements apply to previous builds only.
 
-## New in 0.30 — Pure Exploration & Iteration
+## New in 0.31 — Ecological & Architectural Consolidation
+
+**Native compilation and hardware validation pending.** Development retains its previous intended rules; the new **Coupled ecology · experimental** preset activates five independently ablatable mechanisms: quorum nutrient conversion, corpse chemistry, bilateral sensing, adaptive nutrient supply and PI population regulation. No additional recurrent neurons or forced cohesion. The peer equations are adapted to the FLUTTER integer field model, not an exact peer port. 140% peak conversion intentionally permits energy amplification; 100% is the conservative control. Corpse chemistry replaces the otherwise unused donation plane and is separately accounted from energy.
+
+Fine/medium/coarse periodic lookup now avoids negative signed remainder, and disabled resource sources bypass Gaussian and patch calculations. **Lineages & clusters → Arena seam diagnostic** measures occupancy and external energy contrasts on the last committed sample; it does not prove a seam defect. New ignored native tests exercise translated diffusion and cubic sensing (`cargo test --locked --release native_periodic_seam -- --ignored --nocapture`) and the opt-in GPU map (`cargo test --locked --release native_evaluation_map -- --ignored --nocapture`). Explicit native CLI `--evaluation-map FILE` saves a read-only 256² `FLE1` map of world A at the final tick, with no default allocation or output. The isolated `clone-pool` candidate deduplicates immutable private founding cohorts only under strict guards; general copy-on-write and native rendering remain future work. All new GPU speed claims require native measurements. See [consolidation details, exact ablations, and acceptance commands](docs/CONSOLIDATION_v031.md).
+
+## New in 0.30 — Pure Exploration & Iteration (historical)
 
 Built on the local agent's native-tested performance handoff. Default single-world exploration now streams live visuals but requests detailed analysis only at initial/pause/final or when **Sample details** is pressed. No persistent run logs, diagnostics, snapshots, bank export or checkpoint unless explicitly requested. The temporary control workspace and startup validation still use files; it is not literally disk-free. Choose Auto or another interval in Performance before Start to restore periodic detail. Matched experiments and explicit scientific workloads keep their existing sample contracts. Enable **Save diagnostics** or **GPU profiling** before starting if you want a native performance report. Recording and checkpoint saving remain separate opt-ins. The current snapshot is still exportable on demand while the run is held in memory.
 

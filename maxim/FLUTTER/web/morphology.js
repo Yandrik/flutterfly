@@ -67,6 +67,29 @@ function identityStats(points,grid,hidden){
  const globalDistance=pairs?Math.sqrt(Math.max(0,n*sq-sumsq(global))/(pairs*d)):null,localDistance=localPairs?Math.sqrt(localSS/(localPairs*d)):null;
  return {n,rms:Math.sqrt(sq/(n*d)),spread:Math.sqrt(variance),active:active/n,globalDistance,localDistance,localPairs,ratio:globalDistance>1e-8&&localDistance!==null?localDistance/globalDistance:null,binWidth:grid/m};
 }
-const api={histogram,lineageDistance,components,analyze,smoothDensity,nearPairs,cohesion,identityStats};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.FlutterMorphology=api;
+// On-demand diagnostics. Occupancy uses exact positions, not rendered splats.
+function seamStats(points,resources,grid,width=2){
+ if(!Number.isInteger(grid)||grid<4)throw Error('Invalid grid');
+ const w=Math.min(grid/4,Math.max(1,width)),wrap=x=>((x%grid)+grid)%grid;
+ let x=0,y=0;for(const p of points){const px=wrap(p.x),py=wrap(p.y);if(px<w||px>=grid-w)x++;if(py<w||py>=grid-w)y++;}
+ const expected=points.length*2*w/grid;
+ const result={width:w,population:points.length,expected,xCount:x,yCount:y,xRatio:expected?x/expected:null,yRatio:expected?y/expected:null};
+ if(resources?.length===grid*grid){let crossX=0,crossY=0,innerX=0,innerY=0;
+  for(let j=0;j<grid;j++)for(let i=0;i<grid;i++){const a=resources[j*grid+i];const dx=Math.abs(a-resources[j*grid+(i+1)%grid]);const dy=Math.abs(a-resources[((j+1)%grid)*grid+i]);if(i===grid-1)crossX+=dx;else innerX+=dx;if(j===grid-1)crossY+=dy;else innerY+=dy;}
+  result.resourceX={seam:crossX/grid,interior:innerX/(grid*(grid-1))};result.resourceY={seam:crossY/grid,interior:innerY/(grid*(grid-1))};
+ }
+ return result;
+}
+// Split candidates: two observed components share surviving members of one
+// previous component. This is not a verified reproduction/fission event.
+function splitCandidates(previous,current){
+ if(!previous||!current||current.tick<=previous.tick)return [];
+ const owners=new Map();current.groups.forEach((g,i)=>{for(const k of g.members)owners.set(k,i);});
+ const result=[];for(const old of previous.groups){const overlaps=new Map();for(const k of old.members){const i=owners.get(k);if(i!==undefined)overlaps.set(i,(overlaps.get(i)||0)+1);}
+  const children=[...overlaps].filter(([i,n])=>n>=6&&n/old.members.size>=.20&&n/current.groups[i].members.size>=.25).map(([i,n])=>({id:current.groups[i].id,shared:n}));
+  if(children.length>=2)result.push({parent:old.id,children,fromTick:previous.tick,toTick:current.tick});
+ }return result;
+}
+const api={histogram,lineageDistance,components,analyze,smoothDensity,nearPairs,cohesion,identityStats,seamStats,splitCandidates};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.FlutterMorphology=api;
 })(typeof globalThis!=='undefined'?globalThis:this);
 

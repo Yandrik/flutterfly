@@ -66,6 +66,12 @@ SCHEMA = {
     'identity_enabled': (int,0,1,1,'Persistent identity feedback (ablation switch)'),
     'developmental_controller': (int,0,1,0,'Persistent identity and richer neural outputs'),
     'developmental_lifecycle': (int,0,1,0,'Crowding-aware regulated lifecycle and steric pressure'),
+    'quorum_metabolism': (int,0,1,0,'Quorum-dependent metabolism'),
+    'corpse_field': (int,0,1,0,'Corpse chemistry (replaces reserve)'),
+    'bilateral_sensing': (int,0,1,0,'Bilateral sensory encoding'),
+    'resource_thermostat': (int,0,1,0,'Adaptive nutrient thermostat'),
+    'population_pi': (int,0,1,0,'PI population regulation'),
+    'quorum_eta_percent': (int,100,140,100,'Quorum maximum conversion (%)'),
     'cubic_sampling': (int,0,1,0,'Cubic B-spline sensing (0 = bilinear)'),
     'independent_steering': (int,0,1,0,'Dedicated steering outputs (0 = legacy coupling)'),
     'neural_tanh': (int,0,1,0,'Tanh activation (0 = softsign)'),
@@ -176,6 +182,10 @@ DEVELOPMENT_TEMPLATE = UNIFIED_SHARED | dict(grid=128,initial=2813,capacity=6250
     pressure=175,medium_flow=1,polar_turn=10,memory_percent=50,
     division_cost=225,signal_decay=32,medium_lifetime=96,long_lifetime=256,
     perturb='none',intervention_tick=0,target_mode=0,slot=0)
+# Peer-derived ecology, separate from the established Development control.
+COUPLED_TEMPLATE = DEVELOPMENT_TEMPLATE | dict(quorum_metabolism=1,corpse_field=1,
+    bilateral_sensing=1,resource_thermostat=1,population_pi=1,quorum_eta_percent=140,
+    donation=0,chemistry_strength=0)
 # Preserve useful controls as complete templates; no presets promise morphology.
 ACTIVE_PRESETS = [
     ('Development','Default: one shared genome, persistent cellular identity and regulated turnover; peer search density.',DEVELOPMENT_TEMPLATE),
@@ -184,6 +194,7 @@ ACTIVE_PRESETS = [
     ('Resource islands','Shared development under moving resource gradients, not preprogrammed organisms.',DEVELOPMENT_TEMPLATE | dict(supply=100,ambient=2,source_count=6,source_radius=12)),
     ('Delayed intervention','Three matched worlds; perturb one living cell at tick 5,000.',DEVELOPMENT_TEMPLATE | dict(experiment_mode=0,perturb='position',intervention_tick=5000,target_mode=1,delta=.01)),
     ('Quick validation','Tiny finite matched no-op control. Not a morphology preset.',DEVELOPMENT_TEMPLATE | dict(experiment_mode=0,grid=24,initial=99,capacity=220,ticks=200,every=20)),
+    ('Coupled ecology · experimental','Quorum metabolism, corpse memory, bilateral sensing and adaptive feedback. 140% peak conversion permits energy amplification; use 100% for conservative conversion.',COUPLED_TEMPLATE),
 ]
 # Archive earlier recipes rather than duplicate active labels.
 PRESETS = ACTIVE_PRESETS + [('v0.23 · '+n,d,p) for n,d,p in V023_PRESETS] + ARCHIVED_PRESETS

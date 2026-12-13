@@ -1,7 +1,10 @@
 //! Native wgpu compute host. Local manager owns lifecycle; snapshots are immutable commits.
 #![recursion_limit = "256"]
 mod analysis_wire;
+#[cfg(test)]
+mod seam_probe;
 mod bank;
+mod evaluation_map;
 mod checkpoint;
 use bytemuck::{Pod, Zeroable};
 use serde::Serialize;
@@ -149,10 +152,17 @@ impl Rng {
 struct Opt {
     resume: Option<PathBuf>,
     save: Option<PathBuf>,
+    evaluation_map: Option<PathBuf>,
     experiment_mode: u32,
     developmental_controller: u32,
     identity_enabled: u32,
     developmental_lifecycle: u32,
+    quorum_metabolism: u32,
+    corpse_field: u32,
+    bilateral_sensing: u32,
+    resource_thermostat: u32,
+    population_pi: u32,
+    quorum_eta_percent: u32,
     cubic_sampling: u32,
     independent_steering: u32,
     neural_tanh: u32,
@@ -253,10 +263,17 @@ impl Default for Opt {
         Self {
             resume: None,
             save: None,
+            evaluation_map: None,
             experiment_mode: 0,
             developmental_controller: 0,
             identity_enabled: 1,
             developmental_lifecycle: 0,
+            quorum_metabolism: 0,
+            corpse_field: 0,
+            bilateral_sensing: 0,
+            resource_thermostat: 0,
+            population_pi: 0,
+            quorum_eta_percent: 100,
             cubic_sampling: 0,
             independent_steering: 0,
             neural_tanh: 0,
@@ -495,6 +512,13 @@ impl Opt {
     }
     fn shader_with_shards(&self, shard_floats: u32) -> String {
         let shader = include_str!("sim.wgsl")
+            .replace("// ECOLOGY_FUNCTIONS", include_str!("ecology.wgsl"))
+            .replace("const QUORUM_METABOLISM: u32 = 0u;", &format!("const QUORUM_METABOLISM: u32 = {}u;", self.quorum_metabolism))
+            .replace("const CORPSE_FIELD: u32 = 0u;", &format!("const CORPSE_FIELD: u32 = {}u;", self.corpse_field))
+            .replace("const BILATERAL_SENSING: u32 = 0u;", &format!("const BILATERAL_SENSING: u32 = {}u;", self.bilateral_sensing))
+            .replace("const RESOURCE_THERMOSTAT: u32 = 0u;", &format!("const RESOURCE_THERMOSTAT: u32 = {}u;", self.resource_thermostat))
+            .replace("const POPULATION_PI: u32 = 0u;", &format!("const POPULATION_PI: u32 = {}u;", self.population_pi))
+            .replace("const QUORUM_ETA_PERCENT: u32 = 100u;", &format!("const QUORUM_ETA_PERCENT: u32 = {}u;", self.quorum_eta_percent))
             .replace("const DEV_LIFECYCLE: u32 = 0u;", &format!("const DEV_LIFECYCLE: u32 = {}u;", self.developmental_lifecycle))
             .replace("const DEV_CONTROLLER: u32 = 0u;", &format!("const DEV_CONTROLLER: u32 = {}u;", self.developmental_controller))
             .replace("const IDENTITY_ENABLED: u32 = 1u;", &format!("const IDENTITY_ENABLED: u32 = {}u;", self.identity_enabled))
@@ -750,6 +774,13 @@ fn parse() -> Result<Opt, String> {
             "--developmental-controller" => num!(developmental_controller),
             "--identity-enabled" => num!(identity_enabled),
             "--developmental-lifecycle" => num!(developmental_lifecycle),
+            "--quorum-metabolism" => num!(quorum_metabolism),
+            "--corpse-field" => num!(corpse_field),
+            "--bilateral-sensing" => num!(bilateral_sensing),
+            "--resource-thermostat" => num!(resource_thermostat),
+            "--population-pi" => num!(population_pi),
+            "--quorum-eta-percent" => num!(quorum_eta_percent),
+
             "--cubic-sampling" => num!(cubic_sampling),
             "--independent-steering" => num!(independent_steering),
             "--neural-tanh" => num!(neural_tanh),
@@ -760,6 +791,7 @@ fn parse() -> Result<Opt, String> {
 
             "--resume" => o.resume = Some(v.into()),
             "--checkpoint" => o.save = Some(v.into()),
+            "--evaluation-map" => o.evaluation_map = Some(v.into()),
             "--medium-flow" => num!(medium_flow),
             "--daughter-noise" => num!(daughter_noise),
             "--batch" => num!(batch),
@@ -768,6 +800,10 @@ fn parse() -> Result<Opt, String> {
             _ => return Err(format!("unknown option: {k}")),
         }
     }
+    if [o.quorum_metabolism,o.corpse_field,o.bilateral_sensing,o.resource_thermostat,o.population_pi].into_iter().any(|v| v>1) || !(100..=140).contains(&o.quorum_eta_percent) {return Err("invalid coupled ecology parameters".into());}
+    if o.corpse_field==1 && o.donation!=0 {return Err("Corpse field occupies the reserve plane: disable energy exchange".into());}
+    if o.bilateral_sensing==1 && (o.sensor_frame!=3 || o.polar_signals!=1 || o.directional_signals!=0) {return Err("Bilateral sensing requires polar gradient motor and isotropic emission".into());}
+    if (o.resource_thermostat==1 || o.population_pi==1) && (o.native_fields!=1 || o.turnover_rate<=0.0) {return Err("Adaptive population feedback requires native fields and regulated turnover".into());}
     if o.medium_flow > 2
         || (o.medium_flow != 0 && (o.native_fields != 1 || o.sensor_frame != 3 || o.cic != 1))
     {
@@ -782,6 +818,7 @@ fn parse() -> Result<Opt, String> {
     if !(-1..=100).contains(&o.daughter_noise) {
         return Err("daughter noise must be -1..100".into());
     }
+    if o.evaluation_map.as_ref().is_some_and(|p| p.exists()) {return Err("evaluation map already exists".into());}
     if o.save.as_ref().is_some_and(|p| p.exists()) {
         return Err("checkpoint already exists".into());
     }
@@ -979,6 +1016,15 @@ fn initial_state(o: &Opt) -> (Vec<Cell>, Vec<f32>, Vec<Texel>) {
         } else {
             256 + 128 * (key % 12) as i32
         };
+    }
+    // The first medium texel has unused lanes 0,4,5,15. They are committed
+    // controller state, not field concentrations, only in adaptive runs.
+    if o.resource_thermostat==1 || o.population_pi==1 {
+        let goal = (o.cap as f32 * o.turnover_target as f32 / 100.0).max(1.0);
+        let ratio = (65536.0*o.initial as f32/goal).round() as i32;
+        let state = &mut field[(o.grid*o.grid) as usize].v;
+        state[0] = ratio;
+        state[15] = (65536.0*(1.0/(ratio as f32/65536.0).max(1.0/goal)).powf(1.8).clamp(0.02,10.0)).round() as i32;
     }
     let groups = o.genome_groups.min(o.initial) as usize;
     // A founder label is inherited on slot reuse. Its residue is the immutable bank index.
@@ -1818,7 +1864,8 @@ impl World {
         let resources: Vec<u32> = field.iter().map(|f| f.v[0].max(0) as u32).collect();
         let field_energy = resources.iter().map(|&x| x as u64).sum();
         let reserve: Vec<u32> = field.iter().map(|f| f.v[15].max(0) as u32).collect();
-        let reserve_energy = reserve.iter().map(|&x| x as u64).sum::<u64>();
+        let reserve_mass = reserve.iter().map(|&x| x as u64).sum::<u64>();
+        let (reserve_energy, corpse_units) = if o.corpse_field==1 {(0,reserve_mass)} else {(reserve_mass,0)};
         let signals: Vec<Vec<i32>> = (2..15)
             .map(|k| field.iter().map(|f| f.v[k]).collect())
             .collect();
@@ -1847,6 +1894,8 @@ impl World {
             resources,
             reserve,
             reserve_energy,
+            corpse_units,
+            reserve_kind: if o.corpse_field==1 {"corpse"} else {"energy"},
             signals,
             cell_bytes: cb,
             field_bytes: fb,
@@ -1967,6 +2016,8 @@ struct Snapshot {
     resources: Vec<u32>,
     reserve: Vec<u32>,
     reserve_energy: u64,
+    corpse_units: u64,
+    reserve_kind: &'static str,
     signals: Vec<Vec<i32>>,
     #[serde(skip)]
     cell_bytes: Vec<u8>,
@@ -2584,7 +2635,7 @@ fn main() {
         return;
     }
     if env::args().any(|x| x == "--help") {
-        println!("flutter-wgpu --list-adapters | --limits | [--batch 1..32] [--checkpoint FILE] [--resume FILE] [--medium-flow 0..2] [--daughter-noise -1..100] [--genome-groups 0..64] [--cohort-percent 10,20,30,40 --genome-seed N --spatial-seed N --bank-input JSON --bank-output JSON] --adapters 0,0,0 --grid 64 --initial 256 --capacity 3072 --seed 42 --ticks 2000 --every 20 --out out --perturb position|weight|none --slot 0 --delta 0.001 [--intervention-tick 0 --weight-index 0 --target-mode 0..3] [--verify-weights] [--supply 75 --basal 10 --move-cost 6 --crowd 2 --max-age 0 --mutation-rate 0.005 --mutation-step 0.12 --signal-decay 16 --resource-mode 2 --donation 1 --uptake 64 --signal-diff 8 --pressure 0 --affinity 0 --chemotaxis 0 --reach 3 --source-period 3000 --source-radius 7 --reserve-diff 32 --reserve-decay 128 --morphogen-scale 0 --sensor-frame 0 --brain-period 1 --memory-percent 100 --birth-density 0 --controller-mode 0 --pulse-period 0 --signal-cost 0 --cic 0 --ambient 0 --immigration-period 0 --smooth-transport 0 --directional-signals 0 --hidden-size 64 --niche-strength 0 --chemistry-strength 0 --age-cost 0 --division-cost 0 --trait-mutation 0.06 --polar-signals 0 --alignment-strength 0 --polar-turn 15 --polar-decay 32 --native-fields 0 --mutation-budget -1] [--legacy-live-readback] [--full-cell-layout] [--compact-cell-layout] [--gpu-profile] [--legacy-submit] [--ungrouped-live] [--hash-genomes] [--final-only-files] [--stream-port PORT --analysis-min-ms N --analysis-on-demand --no-report-file --record-snapshots]");
+        println!("flutter-wgpu --list-adapters | --limits | [--batch 1..32] [--checkpoint FILE] [--evaluation-map FILE] [--resume FILE] [--medium-flow 0..2] [--daughter-noise -1..100] [--genome-groups 0..64] [--cohort-percent 10,20,30,40 --genome-seed N --spatial-seed N --bank-input JSON --bank-output JSON] --adapters 0,0,0 --grid 64 --initial 256 --capacity 3072 --seed 42 --ticks 2000 --every 20 --out out --perturb position|weight|none --slot 0 --delta 0.001 [--intervention-tick 0 --weight-index 0 --target-mode 0..3] [--verify-weights] [--supply 75 --basal 10 --move-cost 6 --crowd 2 --max-age 0 --mutation-rate 0.005 --mutation-step 0.12 --signal-decay 16 --resource-mode 2 --donation 1 --uptake 64 --signal-diff 8 --pressure 0 --affinity 0 --chemotaxis 0 --reach 3 --source-period 3000 --source-radius 7 --reserve-diff 32 --reserve-decay 128 --morphogen-scale 0 --sensor-frame 0 --brain-period 1 --memory-percent 100 --birth-density 0 --controller-mode 0 --pulse-period 0 --signal-cost 0 --cic 0 --ambient 0 --immigration-period 0 --smooth-transport 0 --directional-signals 0 --hidden-size 64 --niche-strength 0 --chemistry-strength 0 --age-cost 0 --division-cost 0 --trait-mutation 0.06 --polar-signals 0 --alignment-strength 0 --polar-turn 15 --polar-decay 32 --native-fields 0 --mutation-budget -1] [--quorum-metabolism 0|1 --quorum-eta-percent 100..140 --corpse-field 0|1 --bilateral-sensing 0|1 --resource-thermostat 0|1 --population-pi 0|1] [--legacy-live-readback] [--full-cell-layout] [--compact-cell-layout] [--gpu-profile] [--legacy-submit] [--ungrouped-live] [--hash-genomes] [--final-only-files] [--stream-port PORT --analysis-min-ms N --analysis-on-demand --no-report-file --record-snapshots]");
         return;
     }
     let o = parse().unwrap_or_else(|e| panic!("{e}"));
@@ -2942,7 +2993,7 @@ fn main() {
             }
             last_analysis = Some(Instant::now());
             if write_files || (ending && !o.no_report_file) {
-                let mut summary = serde_json::json!({"tick":tick,"intervention":&intervention,"trace":&trace,"population":snapshots.iter().map(|s|s.population).collect::<Vec<_>>(),"generation":snapshots.iter().map(|s|s.generations).collect::<Vec<_>>(),"mean_generation":snapshots.iter().map(|s|s.mean_generation).collect::<Vec<_>>(),"mean_age":snapshots.iter().map(|s|s.mean_age).collect::<Vec<_>>(),"births":snapshots.iter().map(|s|s.births).collect::<Vec<_>>(),"deaths":snapshots.iter().map(|s|s.deaths).collect::<Vec<_>>(),"immigrants":snapshots.iter().map(|s|s.immigrants).collect::<Vec<_>>(),"immigration_energy":snapshots.iter().map(|s|s.immigration_energy).collect::<Vec<_>>(),"lineages":snapshots.iter().map(|s|s.lineages).collect::<Vec<_>>(),"total_energy":snapshots.iter().map(|s|s.total_energy).collect::<Vec<_>>(),"field_energy":snapshots.iter().map(|s|s.field_energy).collect::<Vec<_>>(),"reserve_energy":snapshots.iter().map(|s|s.reserve_energy).collect::<Vec<_>>(),"density_signature":snapshots.iter().map(|s|density_signature(&s.density,o.grid)).collect::<Vec<_>>(),"hashes":snapshots.iter().map(|s|&s.state_hash).collect::<Vec<_>>(),"control_matches_twin":twin,"genomes_match_at_final":genomes,"density_distance":frame.density_distance,"resource_distance":frame.resource_distance,"wall_ticks_per_second":frame.wall_ticks_per_second});
+                let mut summary = serde_json::json!({"tick":tick,"intervention":&intervention,"trace":&trace,"population":snapshots.iter().map(|s|s.population).collect::<Vec<_>>(),"generation":snapshots.iter().map(|s|s.generations).collect::<Vec<_>>(),"mean_generation":snapshots.iter().map(|s|s.mean_generation).collect::<Vec<_>>(),"mean_age":snapshots.iter().map(|s|s.mean_age).collect::<Vec<_>>(),"births":snapshots.iter().map(|s|s.births).collect::<Vec<_>>(),"deaths":snapshots.iter().map(|s|s.deaths).collect::<Vec<_>>(),"immigrants":snapshots.iter().map(|s|s.immigrants).collect::<Vec<_>>(),"immigration_energy":snapshots.iter().map(|s|s.immigration_energy).collect::<Vec<_>>(),"lineages":snapshots.iter().map(|s|s.lineages).collect::<Vec<_>>(),"total_energy":snapshots.iter().map(|s|s.total_energy).collect::<Vec<_>>(),"field_energy":snapshots.iter().map(|s|s.field_energy).collect::<Vec<_>>(),"reserve_energy":snapshots.iter().map(|s|s.reserve_energy).collect::<Vec<_>>(),"corpse_units":snapshots.iter().map(|s|s.corpse_units).collect::<Vec<_>>(),"density_signature":snapshots.iter().map(|s|density_signature(&s.density,o.grid)).collect::<Vec<_>>(),"hashes":snapshots.iter().map(|s|&s.state_hash).collect::<Vec<_>>(),"control_matches_twin":twin,"genomes_match_at_final":genomes,"density_distance":frame.density_distance,"resource_distance":frame.resource_distance,"wall_ticks_per_second":frame.wall_ticks_per_second});
                 // Compact headless sample for offline morphology. No additional GPU readback.
                 if snapshots.len() == 1 {
                     summary["morphology_points"] = serde_json::json!(snapshots[0]
@@ -3054,6 +3105,7 @@ fn main() {
     if let Some(path) = &o.save {
         checkpoint::save(path, &o, &worlds[0], final_tick, &adapter).expect("save world A");
     }
+    if let Some(path)=&o.evaluation_map {evaluation_map::save(path,&worlds[0],&o,final_tick).expect("save GPU evaluation map");}
     // Pure exploration does not need to assemble or write a diagnostic report.
     if o.no_report_file {
         if !all_match { std::process::exit(2); }
