@@ -10,7 +10,7 @@ stub='<script>window.fetch=async(path,opt)=>({ok:true,json:async()=>path==="/api
 with sync_playwright() as p:
  b=p.chromium.launch(executable_path=os.environ.get('FLUTTER_CHROMIUM'),headless=True,args=['--no-sandbox','--disable-dev-shm-usage']);page=b.new_page(viewport={'width':1440,'height':1000});page.set_default_timeout(5000);errors=[];page.on('pageerror',lambda e:errors.append(str(e)));page.set_content(html_fixture(root).replace('<script>',stub+'<script>',1),wait_until='domcontentloaded');page.wait_for_function("document.querySelector('#c_seed') && !document.querySelector('#start').disabled")
  assert page.evaluate('form()')==base
- page.locator('#environmentSetup').evaluate('e=>e.open=true');page.locator('#bankOptions').evaluate('e=>e.open=true');page.fill('#genomeSeed','17');page.fill('#spatialSeed','29');page.select_option('#environmentProfile_genomes','4 genomes · 1/4 each');page.fill('#percentages','10,20,30,40');before=page.evaluate('form()');assert before['genome_groups']==4
+ page.locator('#configurationFold').evaluate('e=>e.open=true');page.locator('#environmentSetup').evaluate('e=>e.open=true');page.locator('#bankOptions').evaluate('e=>e.open=true');page.fill('#genomeSeed','17');page.fill('#spatialSeed','29');page.select_option('#environmentProfile_genomes','4 genomes · 1/4 each');page.fill('#percentages','10,20,30,40');before=page.evaluate('form()');assert before['genome_groups']==4
  for name in ['environmentSeed','newEnvironmentSeed','restartShuffle','shuffleSequence','varyEnvironment']:assert page.locator('#'+name).count()==0
  protected=page.evaluate('FlutterEnvironments.protectedKeys.filter(k=>k!=="turnover_rate")');seen=set()
  for _ in range(12):

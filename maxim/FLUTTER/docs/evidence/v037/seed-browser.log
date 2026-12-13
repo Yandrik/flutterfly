@@ -1,0 +1,1 @@
+PASS: visible editable world seed, non-repeating randomization, entropy randomization preserves simulation seed, explicit overrides, start payload and engine CLI forwarding.

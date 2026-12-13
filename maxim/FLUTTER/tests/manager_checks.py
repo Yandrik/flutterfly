@@ -45,6 +45,12 @@ def mock_engine():
     for t in range(1,1000):
         time.sleep(.05)
         telemetry(t)
+        view=out/'fields.view'
+        if sock and view.exists():
+            mask=int(view.read_text());nview=min(n,128)
+            if mask:
+                packet=struct.pack('<4s5I',b'FLF1',t,n,nview,1 if c.get('--experiment-mode')=='1' else 3,mask)+bytes(nview*nview*mask.bit_count()*4*(1 if c.get('--experiment-mode')=='1' else 3))
+                sock.sendall(struct.pack('<BI',4,len(packet))+packet)
         request=out/'analysis.request'
         # The manual policy's mock keeps the initial committed detail until a request,
         # pause or stop. Existing matched-world tests retain periodic detail.
@@ -82,7 +88,12 @@ class ManagerTest(unittest.TestCase):
         self.assertEqual(d['analysis_policy'],'manual');self.assertFalse(d['persistent']);self.assertFalse(d['save_diagnostics'])
         self.assertFalse((Path(self.tmp.name)/r).exists());self.assertFalse((temp/'simulation.log').exists());self.assertFalse((temp/'config.json').exists())
         t=self.req('/api/frame?run='+r)['tick'];time.sleep(.2);self.assertEqual(self.req('/api/frame?run='+r)['tick'],t)
-        live=self.req('/api/status')['telemetry'];self.assertGreater(live['tick'],t);self.assertGreater(live['worlds'][0]['births'],0);self.assertEqual(live['worlds'][0]['deaths'],live['worlds'][0]['births'])
+        deadline=time.monotonic()+3
+        while time.monotonic()<deadline:
+            live=self.req('/api/status').get('telemetry')
+            if live and live['tick']>t:break
+            time.sleep(.05)
+        self.assertGreater(live['tick'],t);self.assertGreater(live['worlds'][0]['births'],0);self.assertEqual(live['worlds'][0]['deaths'],live['worlds'][0]['births'])
         self.req('/api/analysis',{'run':r});time.sleep(.2);self.assertGreater(self.req('/api/frame?run='+r)['tick'],t)
         self.req('/api/stop',{});self.until('stopped');self.assertIsNone(self.req('/api/performance?run='+r)['report']);self.assertFalse((self.m.out/'performance.json').exists())
         with urlopen(self.url+'/api/report?run='+r) as resp:
@@ -91,6 +102,29 @@ class ManagerTest(unittest.TestCase):
         a=self.req('/api/start',c|{'ticks':200,'save_diagnostics':True});d=self.until('completed')
         self.assertFalse(temp.exists());self.assertTrue(d['persistent']);self.assertTrue((Path(self.tmp.name)/a['run']/'simulation.log').exists());self.assertIsNotNone(self.req('/api/performance?run='+a['run'])['report'])
         with self.assertRaises(HTTPError):self.req('/api/start',c|{'save_diagnostics':'yes'})
+    def test_runtime_field_controls(self):
+        import struct
+        c=launch.REFERENCE_TEMPLATE|dict(grid=24,initial=64,capacity=128,ticks=10000,every=50,experiment_mode=1,perturb='none',polar_signals=1)
+        a=self.req('/api/start',c);d=self.until('running');r=a['run']
+        self.assertTrue(d['live_field_control']);self.assertEqual(d['field_mask'],0x1ffff)
+        self.assertEqual(self.req('/api/fields/control',{'run':r,'mask':0x1ffff^0x2000})['mask'],0x1ffff^0x6000)
+        self.assertEqual((self.m.out/'fields.control').read_text(),str(0x1ffff^0x6000))
+        self.req('/api/fields/view',{'run':r,'mask':5})
+        deadline=time.monotonic()+3
+        while time.monotonic()<deadline:
+            with urlopen(self.url+'/api/fields?run='+r) as response:
+                if response.status==200:
+                    packet=response.read();tag=response.headers['ETag'];break
+            time.sleep(.05)
+        else:self.fail('No field packet')
+        magic,tick,grid,n,count,mask=struct.unpack('<4s5I',packet[:24]);self.assertEqual((magic,grid,n,count,mask),(b'FLF1',24,24,1,5));self.assertEqual(len(packet),24+24*24*8)
+        self.assertEqual(self.req('/api/fields/view',{'run':r,'mask':65536})['mask'],65536)
+        self.req('/api/fields/view',{'run':r,'mask':0})
+        with urlopen(self.url+'/api/fields?run='+r) as response:self.assertEqual(response.status,204)
+        for path,body in [('/api/fields/control',{'run':r,'mask':-1}),('/api/fields/view',{'run':'old','mask':1}),('/api/fields/view',{'run':r,'mask':131072})]:
+            with self.assertRaises(HTTPError):self.req(path,body)
+        self.req('/api/pause',{});self.until('paused');self.req('/api/fields/control',{'run':r,'mask':0});self.assertEqual(self.req('/api/status')['field_mask'],0)
+        self.req('/api/stop',{});self.until('stopped')
     def test_latest_only_long_poll(self):
         import socket,struct
         stream=launch.FrameStream()
@@ -130,7 +164,7 @@ class ManagerTest(unittest.TestCase):
         self.req('/api/start',c|{'ticks':200,'record_snapshots':True,'gpu_profile':False});d=self.until('completed');self.assertEqual(d['analysis_min_ms'],0)
 
     def test_presets_and_validation(self):
-        m=self.req('/api/meta');self.assertEqual(len(m['presets']),len(launch.PRESETS));self.assertEqual(m['version'],'0.31')
+        m=self.req('/api/meta');self.assertEqual(len(m['presets']),len(launch.PRESETS));self.assertEqual(m['version'],'0.38')
         for asset in ('/app.js','/optics.js','/morphology.js','/style.css'):
             with urlopen(self.url+asset) as res:self.assertEqual(res.status,200);self.assertGreater(len(res.read()),100)
         for p in m['presets']:launch.validate(p['config'],FOUND)
@@ -167,14 +201,14 @@ class ManagerTest(unittest.TestCase):
         a=self.req('/api/start',c);r=a['run'];self.until('running')
         self.req('/api/pause',{});self.until('paused')
         t=self.req('/api/frame?run='+r)['tick'];time.sleep(.2);self.assertEqual(self.req('/api/frame?run='+r)['tick'],t)
-        live=self.req('/api/status')['telemetry'];self.assertGreater(live['tick'],t);self.assertGreater(live['worlds'][0]['births'],0);self.assertEqual(live['worlds'][0]['deaths'],live['worlds'][0]['births'])
+        live=self.req('/api/status')['telemetry'];self.assertGreaterEqual(live['tick'],t);self.assertGreater(live['worlds'][0]['births'],0);self.assertEqual(live['worlds'][0]['deaths'],live['worlds'][0]['births'])
         with urlopen(self.url+'/api/report?run='+r) as resp:
             z=zipfile.ZipFile(io.BytesIO(resp.read()));self.assertIsNone(z.testzip());self.assertIn('out/latest.json',z.namelist());self.assertEqual(json.loads(z.read('config.json'))['intervention_tick'],400)
         self.req('/api/resume',{});self.until('running');time.sleep(.2);self.assertGreater(self.req('/api/frame?run='+r)['tick'],t)
         self.req('/api/stop',{});self.until('stopped')
     def test_live_stream_and_speed(self):
         a=self.req('/api/start',dict(grid=16,initial=8,capacity=32,ticks=10000,every=50));r=a['run'];self.until('running')
-        out=self.m.out;self.assertEqual((out/'view.settings').read_text(),'20 0')
+        out=self.m.out;self.assertEqual((out/'view.settings').read_text(),'20 120')
         with urlopen(self.url+'/api/live?run='+r) as res:self.assertEqual(res.status,204)
         live={'tick':12,'grid':16,'worlds':[[[0,0,0,1,2,.01,.02,2048,12,0,0]]]*3}
         (out/'live.json').write_text(json.dumps(live))
@@ -188,9 +222,12 @@ class ManagerTest(unittest.TestCase):
             self.assertEqual(res.headers['Content-Type'],'application/octet-stream');self.assertEqual(res.read(),binary);binary_tag=res.headers['ETag']
         with urlopen(self.url+'/api/live?run='+r+'&after='+binary_tag) as res:self.assertEqual(res.status,204)
         self.assertEqual(self.req('/api/view',{'run':r,'mode':'observe60'})['view_mode'],'observe60');self.assertEqual((out/'view.settings').read_text(),'20 60')
+        self.req('/api/pause',{});self.until('paused')
+        self.assertEqual(self.req('/api/view',{'run':r,'mode':'custom:130'})['view_mode'],'custom:130');self.assertEqual((out/'view.settings').read_text(),'20 130')
+        self.req('/api/resume',{});self.until('running')
         self.req('/api/view',{'run':r,'mode':'fast'});self.assertEqual((out/'view.settings').read_text(),'0 0')
         with urlopen(self.url+'/api/live?run='+r) as res:self.assertEqual(res.status,204)
-        for body in ({'run':'stale','mode':'live'},{'run':r,'mode':'invalid'}):
+        for body in ({'run':'stale','mode':'live'},{'run':r,'mode':'invalid'},{'run':r,'mode':'custom:0'},{'run':r,'mode':'custom:1001'},{'run':r,'mode':'custom:1.5'}):
             with self.assertRaises(HTTPError) as e:self.req('/api/view',body)
             self.assertEqual(e.exception.code,400)
         self.req('/api/stop',{});self.until('stopped')

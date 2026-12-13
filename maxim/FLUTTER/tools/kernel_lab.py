@@ -22,6 +22,7 @@ def main():
     root.mkdir(parents=True,exist_ok=False)
     shutil.copytree(ROOT/'src',root/'src');shutil.copy2(ROOT/'Cargo.toml',root);shutil.copy2(ROOT/'Cargo.lock',root)
     original=(ROOT/'src/sim.wgsl').read_bytes();candidate=generate(original.decode('utf-8').replace('\r\n','\n'),a.variant)
+    candidate += '\n// FLUTTER_KERNEL_CANDIDATE\n'
     (root/'src/sim.wgsl').write_bytes(candidate.encode('utf-8'))
     host=root/'src/main.rs'
     original_host=host.read_text(encoding='utf8')

@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 ROOT = Path(__file__).resolve().parent.parent
 SMOKE_TICKS = 96
+from videos import VideoManager
 from analysis_wire import MAGIC as ANALYSIS_MAGIC, json_payload as analysis_json_payload
 
 def parse_adapters(output):
@@ -85,6 +86,10 @@ def validate(raw, found):
     if type(c['record_snapshots']) is not bool:raise ValueError('record_snapshots must be boolean')
     for key in ('genome_seed','spatial_seed'):
         if key in c and (type(c[key]) is not int or not 0<=c[key]<=2147483647):raise ValueError('Invalid '+key)
+    if c['coarse_diffusion_divisor'] not in (0,*range(4,129)):raise ValueError('Coarse spread divisor must be 0 or at least 4')
+    if c['flow_relax_percent'] and c['medium_flow']!=2:raise ValueError('Flow relaxation requires medium density + momentum')
+    if (c['food_particles'] or c['predation']) and c['quorum_metabolism'] and c['quorum_eta_percent']>100:raise ValueError('Feeding requires conservative quorum conversion (100%)')
+    if c['energy_gated_turnover'] and not c['developmental_lifecycle']:raise ValueError('Energy-gated turnover requires developmental lifecycle')
     if c['corpse_field'] and c['donation']:raise ValueError('Corpse chemistry replaces the reserve plane; disable energy exchange')
     if c['bilateral_sensing'] and (c['sensor_frame']!=3 or not c['polar_signals'] or c['directional_signals']):raise ValueError('Bilateral sensing requires polar gradient motor and isotropic emission')
     if (c['resource_thermostat'] or c['population_pi']) and (not c['native_fields'] or not c['turnover_rate']):raise ValueError('Adaptive feedback requires native fields and regulated turnover')
@@ -137,7 +142,7 @@ class FrameStream:
         self.listener=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
         self.listener.bind(('127.0.0.1',0));self.listener.listen(1);self.listener.settimeout(.2)
         self.port=self.listener.getsockname()[1];self.token=secrets.token_hex(32)
-        self.closed=threading.Event();self.lock=threading.Condition();self.finished=False;self.frames={};self.counter=0;self.received_counts={1:0,2:0,3:0};self.received_bytes={1:0,2:0,3:0};self.conn=None;self.error=None
+        self.closed=threading.Event();self.lock=threading.Condition();self.finished=False;self.frames={};self.counter=0;self.received_counts={1:0,2:0,3:0,4:0};self.received_bytes={1:0,2:0,3:0,4:0};self.conn=None;self.error=None
         self.thread=threading.Thread(target=self.receive,daemon=True);self.thread.start()
     @staticmethod
     def exact(conn,n):
@@ -160,7 +165,7 @@ class FrameStream:
                 conn.settimeout(None)
                 while not self.closed.is_set():
                     kind,n=struct.unpack('<BI',self.exact(conn,5))
-                    if kind not in (1,2,3) or not 0<n<=(65536 if kind==3 else 512*1024*1024):raise ValueError('Invalid frame header')
+                    if kind not in (1,2,3,4) or not 0<n<=({3:65536,4:24+3*17*128*128*4}.get(kind,512*1024*1024)):raise ValueError('Invalid frame header')
                     data=self.exact(conn,n)
                     with self.lock:
                         self.counter+=1;self.frames[kind]=(str(self.counter),data);self.received_counts[kind]+=1;self.received_bytes[kind]+=n;self.lock.notify_all()
@@ -188,7 +193,7 @@ class FrameStream:
         self.listener.close();self.thread.join(2)
 
 class Manager:
-    def __init__(self,engine,found,initial,root):
+    def __init__(self,engine,found,initial,root,videos_dir=None):
         self.engine=engine;self.found=found;self.initial=initial;self.root=root
         self.lock=threading.RLock();self.command=threading.Lock();self.thread=None;self.cancel=None
         self.validated=set();self.token=secrets.token_urlsafe(32)
@@ -196,6 +201,7 @@ class Manager:
         self.out=None;self.log=None;self.stream=None;self.temp_run=None;self.memory_log=bytearray();self.recovery=None
         self.universe_thread=None;self.universe_cancel=None;self.universe_folder=None
         self.universe={"phase":"idle","completed":0,"trials":0,"workers":0,"candidates":[],"message":"Ready"}
+        self.videos=VideoManager(self,videos_dir or (root.parent/"videos" if root.name=="runs" else root/"videos"),engine_args,stop_process,ROOT)
     def update(self,**data):
         with self.lock:self.state.update(data)
     def status(self):
@@ -217,6 +223,9 @@ class Manager:
             if (out/'pause.request').exists():
                 d['phase']='paused' if (out/'paused.ack').exists() else 'pausing';d['message']='Paused at committed tick' if d['phase']=='paused' else 'Waiting for tick boundary'
             elif (out/'paused.ack').exists():d['phase']='resuming';d['message']='Resuming simulation'
+            if d['phase']=='paused':
+                try:d['paused_tick']=int((out/'paused.ack').read_text())
+                except (OSError,ValueError):pass
 
         if d['phase']=='failed':
             with self.lock:d['error_log']=bytes(self.memory_log[-6000:]).decode('utf-8','replace')
@@ -233,15 +242,23 @@ class Manager:
                 if enabled:flag.touch()
                 else:flag.unlink(missing_ok=True)
         return self.status()
-    def set_view(self,mode,run):
+    @staticmethod
+    def view_settings(mode):
         modes={'live':(20,0),'observe120':(20,120),'observe60':(20,60),'observe30':(20,30),'fast':(0,0)}
-        if not isinstance(mode,str) or mode not in modes:raise ValueError('Unknown view mode')
+        if isinstance(mode,str):
+            if mode in modes:return modes[mode]
+            if mode.startswith('custom:') and mode[7:].isascii() and mode[7:].isdigit() and len(mode[7:])<=4:
+                rate=int(mode[7:])
+                if 1<=rate<=1000:return (20,rate)
+        raise ValueError('Unknown view mode')
+    def set_view(self,mode,run):
+        settings=self.view_settings(mode)
         with self.command:
             with self.lock:
                 if not self.out or run!=self.state['run']:raise ValueError('Run changed')
-                if self.state['phase'] not in ('starting','validating','running'):raise ValueError('No active run')
+                if self.state['phase'] not in ('starting','validating','running','paused','pausing','resuming'):raise ValueError('No active run')
                 dest=self.out/'view.settings';tmp=dest.with_suffix('.tmp')
-                tmp.write_text('%d %d'%modes[mode],encoding='ascii')
+                tmp.write_text('%d %d'%settings,encoding='ascii')
                 for attempt in range(5):
                     try:os.replace(tmp,dest);break
                     except PermissionError:
@@ -249,6 +266,29 @@ class Manager:
                         time.sleep(.02)
                 self.state['view_mode']=mode
         return self.status()
+    def set_field_mask(self,run,mask,simulation=False):
+        limit=0x1ffff
+        if type(mask) is not int or not 0<=mask<=limit:raise ValueError('Invalid field mask')
+        with self.command:
+            with self.lock:
+                if not self.out or run!=self.state['run']:raise ValueError('Run changed')
+                if self.state['phase'] not in ('starting','validating','running'):raise ValueError('No active run')
+                c=self.state['config']
+                if simulation:
+                    if not self.state.get('live_field_control') or self.state['phase']!='running':raise ValueError('Field changes require a single world without snapshots or checkpoints')
+                    if c.get('polar_signals') and mask&0x6000!=0x6000:mask&=~0x6000
+                key='field_mask' if simulation else 'field_view_mask'
+                if self.state.get(key)!=mask:
+                    dest=self.out/('fields.control' if simulation else 'fields.view');tmp=dest.with_suffix(dest.suffix+'.tmp')
+                    tmp.write_text(str(mask),encoding='ascii')
+                    for attempt in range(5):
+                        try:os.replace(tmp,dest);break
+                        except PermissionError:
+                            if attempt==4:raise
+                            time.sleep(.02)
+                    self.state[key]=mask
+                    if simulation:self.state["field_edited"]=True
+        return {'run':run,'mask':mask}
     def request_analysis(self,run):
         # One outstanding request, scoped to the current running simulation.
         with self.command:
@@ -425,11 +465,14 @@ class Manager:
             self.cancel.set();self.thread.join(12)
             if self.thread.is_alive():raise RuntimeError('Engine still stopping; try again in a moment.')
     def close(self):
+        self.videos.close()
         self.stop()
         if self.temp_run is not None:
             self.temp_run.cleanup();self.temp_run=None
     def start(self,raw):
         if not isinstance(raw,dict):raise ValueError('Expected run configuration')
+        view_mode=raw.get('view_mode','observe120')
+        view_settings=self.view_settings(view_mode)
         save_checkpoint=raw.get('save_checkpoint',False)
         gpu_profile=raw.get('gpu_profile',False)
         profile_start_tick=raw.get('profile_start_tick',16)
@@ -441,7 +484,7 @@ class Manager:
         if type(gpu_profile) is not bool:raise ValueError('gpu_profile must be boolean')
         resume_id=raw.get('resume_checkpoint')
         if type(save_checkpoint) is not bool:raise ValueError('save_checkpoint must be boolean')
-        config={k:v for k,v in raw.items() if k not in ('save_checkpoint','resume_checkpoint','gpu_profile','analysis_policy','profile_start_tick','save_diagnostics')}
+        config={k:v for k,v in raw.items() if k not in ('save_checkpoint','resume_checkpoint','gpu_profile','analysis_policy','profile_start_tick','save_diagnostics','view_mode')}
         c,ids=validate(config,self.found)
         if analysis_policy=='manual' and (c['experiment_mode']!=1 or c['record_snapshots']):analysis_policy='auto'
         analysis_min_ms=0 if c['record_snapshots'] else {'manual':2000,'auto':2000 if c['experiment_mode']==1 else 750,'detailed':750,'balanced':2000,'sparse':5000}[analysis_policy]
@@ -463,13 +506,13 @@ class Manager:
             else:
                 self.temp_run=tempfile.TemporaryDirectory(prefix='flutter-run-');folder=Path(self.temp_run.name)
             out=folder/'out';out.mkdir()
-            (out/'view.settings').write_text('20 0',encoding='ascii')
+            (out/'view.settings').write_text('%d %d'%view_settings,encoding='ascii')
             if persistent:(folder/'config.json').write_text(json.dumps(c|{'resolved_adapters':ids},indent=2),encoding='utf-8')
             recovery={'save_checkpoint':save_checkpoint,'resume_checkpoint':resume_id,
                       'resume_tick':resume_tick,'gpu_profile':gpu_profile,'profile_start_tick':profile_start_tick,'analysis_policy':analysis_policy,'analysis_min_ms':analysis_min_ms,'save_diagnostics':diagnostics,'persistent':persistent}
             if persistent:(folder/'recovery.json').write_text(json.dumps(recovery,indent=2),encoding='utf-8')
             with self.lock:
-                self.out=out;self.log=None;self.stream=None;self.memory_log.clear();self.recovery=recovery;self.state={'phase':'starting','message':'Preparing experiment','run':run,'config':c,'selection':ids,'view_mode':'live','gpu_profile':gpu_profile,'profile_start_tick':profile_start_tick,'analysis_policy':analysis_policy,'analysis_min_ms':analysis_min_ms,'save_diagnostics':diagnostics,'persistent':persistent}
+                self.out=out;self.log=None;self.stream=None;self.memory_log.clear();self.recovery=recovery;self.state={'phase':'starting','message':'Preparing experiment','run':run,'config':c,'selection':ids,'view_mode':view_mode,'gpu_profile':gpu_profile,'profile_start_tick':profile_start_tick,'analysis_policy':analysis_policy,'analysis_min_ms':analysis_min_ms,'save_diagnostics':diagnostics,'persistent':persistent,'live_field_control':c['experiment_mode']==1 and not c['record_snapshots'] and not save_checkpoint and resume_path is None,'field_mask':0x1ffff,'field_view_mask':0}
             self.cancel=threading.Event()
             self.thread=threading.Thread(target=self.worker,args=(c,ids,folder,out,self.cancel,resume_path,resume_tick,save_checkpoint,gpu_profile,analysis_min_ms,profile_start_tick,analysis_policy,diagnostics),daemon=True);self.thread.start()
         return self.status()
@@ -577,10 +620,21 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local():return self.reply({'error':'Invalid host'},403)
         m=self.server.manager;u=urlsplit(self.path)
         if u.path in ('/','/index.html'):return self.reply((ROOT/'web'/'index.html').read_bytes(),kind='text/html; charset=utf-8')
-        assets={'/discovery.js':('discovery.js','text/javascript; charset=utf-8'),'/analysis-wire.js':('analysis-wire.js','text/javascript; charset=utf-8'),'/app.js':('app.js','text/javascript; charset=utf-8'),'/environments.js':('environments.js','text/javascript; charset=utf-8'),'/optics.js':('optics.js','text/javascript; charset=utf-8'),'/morphology.js':('morphology.js','text/javascript; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8')}
+        assets={'/videos.js':('videos.js','text/javascript; charset=utf-8'),'/field-view.js':('field-view.js','text/javascript; charset=utf-8'),'/discovery.js':('discovery.js','text/javascript; charset=utf-8'),'/analysis-wire.js':('analysis-wire.js','text/javascript; charset=utf-8'),'/app.js':('app.js','text/javascript; charset=utf-8'),'/environments.js':('environments.js','text/javascript; charset=utf-8'),'/optics.js':('optics.js','text/javascript; charset=utf-8'),'/morphology.js':('morphology.js','text/javascript; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8')}
         if u.path in assets:
             name,kind=assets[u.path];return self.reply((ROOT/'web'/name).read_bytes(),kind=kind)
-        if u.path=='/api/meta':return self.reply({'version':'0.32','environments':catalog(),'schema':{k:[v[0].__name__,*v[1:]] for k,v in SCHEMA.items()},'presets':[{'name':n,'description':d,'config':DEFAULT|p,'primary':i<len(ACTIVE_PRESETS)} for i,(n,d,p) in enumerate(PRESETS)],'initial':m.initial,'defaults':DEFAULT,'adapters':{i:v[2] for i,v in m.found.items()},'token':m.token,'architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4}})
+        if u.path=='/api/meta':return self.reply({'version':'0.40','environments':catalog(),'schema':{k:[v[0].__name__,*v[1:]] for k,v in SCHEMA.items()},'presets':[{'name':n,'description':d,'config':DEFAULT|p,'primary':i<len(ACTIVE_PRESETS)} for i,(n,d,p) in enumerate(PRESETS)],'initial':m.initial,'defaults':DEFAULT,'adapters':{i:v[2] for i,v in m.found.items()},'token':m.token,'architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4}})
+        if u.path=='/api/videos':return self.reply(m.videos.status())
+        if u.path.startswith('/api/videos/file/'):
+            try:path=m.videos.path(u.path.split('/')[-1]);return self.video_file(path)
+            except (ValueError,OSError):return self.reply({'error':'Video not found'},404)
+        match=re.fullmatch(r'/api/videos/jobs/([a-f0-9]{32})/(style|frame)',u.path)
+        if match:
+            try:
+                ident,kind=match.groups();q=parse_qs(u.query)
+                if kind=='style':return self.reply(m.videos.style(ident))
+                status,data=m.videos.get(ident,int(q.get('seq',['-1'])[0]),q.get('client',[''])[0]);return self.reply(data,status,kind='application/octet-stream')
+            except (ValueError,TypeError):return self.reply(b'',410)
         if u.path=='/api/universe':return self.reply(m.universe_status())
         if u.path=='/api/universe/searches':return self.reply(m.universe_searches())
         if u.path=='/api/checkpoints':return self.reply(m.checkpoints())
@@ -615,6 +669,14 @@ class Handler(BaseHTTPRequestHandler):
                     _,data=stream.get(1)
                     if data is not None:z.writestr('out/latest.json',analysis_json_payload(data))
             return self.reply(buf.getvalue(),kind='application/zip')
+        if u.path=='/api/fields':
+            with m.lock:run=m.state['run'];stream=m.stream;mask=m.state.get('field_view_mask',0);mode=m.state.get('view_mode','live')
+            q=parse_qs(u.query)
+            if q.get('run')!=[run]:return self.reply({'error':'Run changed'},404)
+            if not stream or not mask or mode=='fast':return self.reply(b'',204)
+            tag,data=stream.newer(4,q.get('after',[''])[0]) if q.get('wait')==['1'] else stream.get(4)
+            if data is None or q.get('after')==[tag]:return self.reply(b'',204,etag=tag)
+            return self.reply(data,kind='application/octet-stream',etag=tag)
         if u.path=='/api/live':
             with m.lock:out=m.out;run=m.state['run'];mode=m.state.get('view_mode','live');stream=m.stream
             q=parse_qs(u.query)
@@ -653,16 +715,50 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(f.read(),etag=tag)
             except OSError:return self.reply({'error':'Awaiting committed snapshot'},404)
         return self.reply({'error':'Not found'},404)
+    def video_file(self,path):
+        size=path.stat().st_size;start=0;end=size-1;status=200;range_header=self.headers.get('Range')
+        if range_header:
+            match=re.fullmatch(r'bytes=(\d*)-(\d*)',range_header)
+            if match and (match[1] or match[2]):
+                if not match[1]:start=max(0,size-int(match[2]))
+                else:start=int(match[1]);end=min(end,int(match[2])) if match[2] else end
+            else:start=size
+            if not 0<=start<=end<size:
+                self.send_response(416);self.send_header('Content-Range',f'bytes */{size}');self.send_header('Content-Length','0');self.end_headers();return
+            status=206
+        self.send_response(status);self.send_header('Content-Type','video/mp4');self.send_header('Content-Length',str(end-start+1));self.send_header('Accept-Ranges','bytes');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Cross-Origin-Resource-Policy','same-origin')
+        if status==206:self.send_header('Content-Range',f'bytes {start}-{end}/{size}')
+        self.end_headers()
+        try:
+            with path.open('rb') as f:
+                f.seek(start);remaining=end-start+1
+                while remaining:
+                    chunk=f.read(min(remaining,1024*1024))
+                    if not chunk:break
+                    self.wfile.write(chunk);remaining-=len(chunk)
+        except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):pass
     def do_POST(self):
         m=self.server.manager
         if not self.local() or self.headers.get('X-Flutter-Token')!=m.token or self.headers.get('Origin') not in (None,f'http://127.0.0.1:{self.server.server_port}',f'http://localhost:{self.server.server_port}'):
             return self.reply({'error':'Unauthorized local request'},403)
         try:
             n=int(self.headers.get('Content-Length','0'))
+            u=urlsplit(self.path);match=re.fullmatch(r'/api/videos/jobs/([a-f0-9]{32})/frame',u.path)
+            if match:
+                self.close_connection=True
+                self.connection.settimeout(30)
+                if self.headers.get('Content-Type','').split(';')[0]!='application/octet-stream':raise ValueError('Expected RGBA bytes')
+                q=parse_qs(u.query);status=m.videos.upload(match[1],int(q.get('seq',['-1'])[0]),q.get('client',[''])[0],self.rfile,n);return self.reply({'ok':status==200},status)
             if not 0<=n<=(131072 if self.path=='/api/start' else 16384) or self.headers.get('Content-Type','').split(';')[0]!='application/json':raise ValueError('Expected bounded JSON')
             raw=json.loads(self.rfile.read(n))
+            if u.path=='/api/videos':return self.reply(m.videos.start(raw))
+            match=re.fullmatch(r'/api/videos/jobs/([a-f0-9]{32})/(cancel|claim|fail)',u.path)
+            if match:return self.reply(m.videos.cancel(match[1]) if match[2]=='cancel' else m.videos.fail(match[1],raw.get('client'),raw.get('error')) if match[2]=='fail' else m.videos.claim(match[1],raw.get('client')))
+            if u.path=='/api/videos/delete':return self.reply(m.videos.delete(raw.get('name')))
             if self.path=='/api/universe/start':return self.reply(m.start_universe(raw))
             if self.path=='/api/universe/stop':return self.reply(m.stop_universe())
+            if self.path=='/api/fields/view':return self.reply(m.set_field_mask(raw.get('run'),raw.get('mask')))
+            if self.path=='/api/fields/control':return self.reply(m.set_field_mask(raw.get('run'),raw.get('mask'),True))
             if self.path=='/api/view':return self.reply(m.set_view(raw.get('mode'),raw.get('run')))
             if self.path=='/api/analysis':return self.reply(m.request_analysis(raw.get('run')))
             if self.path=='/api/start':return self.reply(m.start(raw))
@@ -674,7 +770,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:return self.reply({'error':str(e)},500)
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--engine',type=Path,required=True);p.add_argument('--adapters',default='auto');p.add_argument('--perturb',default=None,choices=('weight','position','none'));p.add_argument('--port',type=int,default=8000);p.add_argument('--no-browser',action='store_true');p.add_argument('--auto-start',action='store_true');p.add_argument('--legacy-start',action='store_true');p.add_argument('--record-snapshots',action='store_true',default=None)
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--engine',type=Path,required=True);p.add_argument('--adapters',default='auto');p.add_argument('--perturb',default=None,choices=('weight','position','none'));p.add_argument('--port',type=int,default=8000);p.add_argument('--videos-dir',type=Path,default=ROOT/'videos');p.add_argument('--no-browser',action='store_true');p.add_argument('--auto-start',action='store_true');p.add_argument('--legacy-start',action='store_true');p.add_argument('--record-snapshots',action='store_true',default=None)
     for k,(typ,_,_,d,_) in SCHEMA.items():p.add_argument('--'+k.replace('_','-'),type=typ,default=None)
     a=p.parse_args();engine=str(a.engine.resolve(strict=True));root=ROOT/'runs';root.mkdir(exist_ok=True)
     listing=subprocess.run([engine,'--list-adapters'],cwd=ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,encoding='utf-8',errors='replace')
@@ -686,7 +782,7 @@ def main():
     initial.update({k:getattr(a,k) for k in DEFAULT if getattr(a,k) is not None})
     if a.intervention_tick is None and (initial['perturb']=='none' or (initial['ticks'] and initial['ticks']<initial['intervention_tick'])):initial['intervention_tick']=0
     validate(initial,found)
-    m=Manager(engine,found,initial,root)
+    m=Manager(engine,found,initial,root,a.videos_dir)
     try:server=ThreadingHTTPServer(('127.0.0.1',a.port),Handler)
     except OSError:server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
     server.manager=m;url=f'http://127.0.0.1:{server.server_port}/';print('FLUTTER manager:',url,'\nKeep terminal open; Ctrl+C shuts down all services.',flush=True)

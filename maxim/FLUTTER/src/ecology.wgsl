@@ -41,7 +41,20 @@ fn quorum_conversion(pos:vec2<f32>,j:u32)->vec2<f32> {
     let eta=f32(QUORUM_ETA_PERCENT)/100.0;
     return eta*vec2<f32>(max(tanh(clamp(2.8*(chemical-0.08),-10.0,10.0)),0.0),max(tanh(clamp(-2.8*chemical,-10.0,10.0)),0.0));
 }
+// Weber-style relative sensing with an isotropic bounded vector. The field
+// ABI is FLUTTER's, so the scale is an analogue rather than peer parity.
+fn observation_gradient(v:vec3<f32>,c:u32)->vec2<f32> {
+    if RELATIVE_SENSING==1u {
+        let g=v.yz*(f32(signal_stride(c))/(0.2+abs(v.x)));
+        return g/(1.0+length(g));
+    }
+    return v.yz;
+}
 fn body_gradient_features(g:vec2<f32>,axis:vec2<f32>,side:vec2<f32>)->vec2<f32> {
+    if RELATIVE_SENSING==1u {
+        if BILATERAL_SENSING==1u {return vec2<f32>(length(g),dot(g,axis));}
+        return vec2<f32>(dot(g,axis),dot(g,side));
+    }
     if BILATERAL_SENSING==1u {return vec2<f32>(clamp(length(g)*4.0,0.0,1.0),clamp(dot(g,axis)*4.0,-1.0,1.0));}
     return vec2<f32>(clamp(dot(g,axis)*4.0,-1.0,1.0),clamp(dot(g,side)*4.0,-1.0,1.0));
 }

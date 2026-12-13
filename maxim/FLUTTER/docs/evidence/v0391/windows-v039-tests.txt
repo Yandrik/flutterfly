@@ -1,0 +1,421 @@
+PS C:\WINDOWS\system32> cd C:\Users\LOCAL_USER\Desktop\Hackathon\flutterfly\maxim\FLUTTER
+
+PS C:\Users\LOCAL_USER\Desktop\Hackathon\flutterfly\maxim\FLUTTER> .\Start-FLUTTER.cmd -SetupOnly
+
+cargo test --locked --release
+
+cargo test --locked --release native_feeding -- --ignored --nocapture
+
+cargo test --locked --release native_telemetry_matches_snapshot -- --ignored --nocapture
+
+cargo test --locked --release native_food_projection_matches_state -- --ignored --nocapture
+
+== Checking prerequisites (internet access needed for first setup) ==
+Reusing MSVC: C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+Python: C:\Users\LOCAL_USER\AppData\Local\Programs\Python\Python314\python.exe
+
+== Validating source and building release engine ==
+PASS: 10,000 proportional-allocation fixtures; 1,000 conservative periodic diffusion fixtures (Python formulas only).
+PASS: uniform/linear field slopes, repulsion and signed affinity, 10,000 disabled-force and bounded-velocity fixtures (Python formulas only).
+PASS: expanded ABI formulas; 10,000 reserve budget fixtures; 1,000 moving source fixtures (Python reference only).
+.\Start-FLUTTER.cmd : test_genome_only_fixed_environment (__main__.Checks.test_genome_only_fixed_environment) ... ok
+At line:1 char:1
++ .\Start-FLUTTER.cmd -SetupOnly
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (test_genome_onl...ronment) ... ok:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+test_mutation (__main__.Checks.test_mutation) ... ok
+test_schedules (__main__.Checks.test_schedules) ... ok
+test_scores (__main__.Checks.test_scores) ... ok
+test_shader_host_layout (__main__.Checks.test_shader_host_layout) ... ok
+test_transport_conservation (__main__.Checks.test_transport_conservation) ... ok
+----------------------------------------------------------------------
+Ran 6 tests in 0.917s
+OK
+test_matched (__main__.Test.test_matched) ... ok
+test_neighbor_identity (__main__.Test.test_neighbor_identity) ... ok
+test_ring_and_wrap (__main__.Test.test_ring_and_wrap) ... ok
+----------------------------------------------------------------------
+Ran 3 tests in 0.007s
+OK
+test_contended_grants (__main__.Checks.test_contended_grants) ... ok
+test_coupling (__main__.Checks.test_coupling) ... ok
+test_immigrant_accounting (__main__.Checks.test_immigrant_accounting) ... ok
+test_mixed_geometry_and_preview (__main__.Checks.test_mixed_geometry_and_preview) ... ok
+test_separable_mass (__main__.Checks.test_separable_mass) ... ok
+test_template_and_controls (__main__.Checks.test_template_and_controls) ... ok
+----------------------------------------------------------------------
+Ran 6 tests in 1.126s
+OK
+test_moving_rim (__main__.Checks.test_moving_rim) ... ok
+test_packed_offsets (__main__.Checks.test_packed_offsets) ... ok
+test_ports_mass (__main__.Checks.test_ports_mass) ... ok
+test_quiet_preview (__main__.Checks.test_quiet_preview) ... ok
+test_template (__main__.Checks.test_template) ... ok
+----------------------------------------------------------------------
+Ran 5 tests in 0.013s
+OK
+test_controls (__main__.Checks.test_controls) ... ok
+test_density_restoring_force (__main__.Checks.test_density_restoring_force) ... ok
+test_energy (__main__.Checks.test_energy) ... ok
+test_gene_sizes (__main__.Checks.test_gene_sizes) ... ok
+test_source_abi_and_binding (__main__.Checks.test_source_abi_and_binding) ... ok
+----------------------------------------------------------------------
+Ran 5 tests in 0.055s
+OK
+test_config_and_legacy (__main__.PolarChecks.test_config_and_legacy) ... ok
+test_gradient (__main__.PolarChecks.test_gradient) ... ok
+test_retention_and_alignment (__main__.PolarChecks.test_retention_and_alignment) ... ok
+test_signed_vector_and_budget (__main__.PolarChecks.test_signed_vector_and_budget) ... ok
+test_source (__main__.PolarChecks.test_source) ... ok
+----------------------------------------------------------------------
+Ran 5 tests in 0.036s
+OK
+test_controls_and_legacy_import (__main__.CheckpointChecks.test_controls_and_legacy_import) ... ok
+test_native_gradient_units (__main__.CheckpointChecks.test_native_gradient_units) ... ok
+test_native_layout_and_flux (__main__.CheckpointChecks.test_native_layout_and_flux) ... ok
+test_source_contract (__main__.CheckpointChecks.test_source_contract) ... ok
+----------------------------------------------------------------------
+Ran 4 tests in 0.330s
+OK
+test_decay (__main__.Release14.test_decay) ... ok
+test_medium_density (__main__.Release14.test_medium_density) ... ok
+test_relative_motor_rotation (__main__.Release14.test_relative_motor_rotation) ... ok
+test_scaled_worlds_and_legacy (__main__.Release14.test_scaled_worlds_and_legacy) ... ok
+test_voids (__main__.Release14.test_voids) ... ok
+----------------------------------------------------------------------
+Ran 5 tests in 0.042s
+OK
+test_archive_novelty (__main__.Release16.test_archive_novelty) ... ok
+test_candidates (__main__.Release16.test_candidates) ... ok
+test_pairs_exact (__main__.Release16.test_pairs_exact) ... ok
+test_preview_founder (__main__.Release16.test_preview_founder) ... ok
+test_representatives (__main__.Release16.test_representatives) ... ok
+test_streaming_measurement (__main__.Release16.test_streaming_measurement) ... ok
+----------------------------------------------------------------------
+Ran 6 tests in 0.299s
+OK
+test_frozen_search (__main__.EnvironmentChecks.test_frozen_search) ... ok
+test_genome_modes (__main__.EnvironmentChecks.test_genome_modes) ... ok
+test_partition (__main__.EnvironmentChecks.test_partition) ... ok
+test_profiles (__main__.EnvironmentChecks.test_profiles) ... ok
+test_scenarios (__main__.EnvironmentChecks.test_scenarios) ... ok
+test_worlds (__main__.EnvironmentChecks.test_worlds) ... ok
+----------------------------------------------------------------------
+Ran 6 tests in 10.802s
+OK
+test_mapped (__main__.ReferenceChecks.test_mapped) ... ok
+test_native (__main__.ReferenceChecks.test_native) ... ok
+----------------------------------------------------------------------
+Ran 2 tests in 0.001s
+OK
+test_ablation (__main__.DevelopmentChecks.test_ablation) ... ok
+test_algebra (__main__.DevelopmentChecks.test_algebra) ... ok
+test_defaults (__main__.DevelopmentChecks.test_defaults) ... ok
+----------------------------------------------------------------------
+Ran 3 tests in 0.003s
+OK
+test_candidate_generation (__main__.Performance.test_candidate_generation) ... ok
+test_checkpoint_payload (__main__.Performance.test_checkpoint_payload) ... ok
+test_config (__main__.Performance.test_config) ... ok
+test_mock_arm (__main__.Performance.test_mock_arm) ... ok
+test_split_dispatch (__main__.Performance.test_split_dispatch) ... ok
+test_stripe_copy_dispatch (__main__.Performance.test_stripe_copy_dispatch) ... ok
+test_verify (__main__.Performance.test_verify) ... ok
+----------------------------------------------------------------------
+Ran 7 tests in 0.084s
+OK
+test_campaign_failure_isolation (__main__.Iteration.test_campaign_failure_isolation) ... usage: campaign [-h] --config CONFIG [--engine ENGINE] [--variants VARIANTS]
+                [--adapter ADAPTER] [--ticks TICKS] [--every EVERY]
+                [--repeat REPEAT] [--smoke-ticks SMOKE_TICKS]
+                [--profile-start PROFILE_START] [--worlds {1,3}]
+                [--output OUTPUT] [--cargo CARGO] [--cargo-cache CARGO_CACHE]
+                [--resume] [--compact-verified]
+campaign: error: Campaign inputs changed, use a fresh output directory
+ok
+test_dispatch_and_host (__main__.Iteration.test_dispatch_and_host) ... ok
+test_reports (__main__.Iteration.test_reports) ... ok
+test_tiles (__main__.Iteration.test_tiles) ... ok
+----------------------------------------------------------------------
+Ran 4 tests in 2.655s
+OK
+Campaign: C:\Users\LOCAL_USER\AppData\Local\Temp\tmppadphfd5\campaign
+Campaign: C:\Users\LOCAL_USER\AppData\Local\Temp\tmppadphfd5\campaign
+test_bad_packet (__main__.Wire.test_bad_packet) ... ok
+PASS: FLA1 numeric values, typed arrays, identity metrics and truncated packet rejection
+test_js (__main__.Wire.test_js) ... ok
+test_roundtrip (__main__.Wire.test_roundtrip) ... ok
+----------------------------------------------------------------------
+Ran 3 tests in 0.070s
+OK
+test_clone_history_mapping (__main__.Consolidation.test_clone_history_mapping) ... ok
+test_config_ablations (__main__.Consolidation.test_config_ablations) ... ok
+test_discovery_compatible (__main__.Consolidation.test_discovery_compatible) ... ok
+test_feedback_bounds (__main__.Consolidation.test_feedback_bounds) ... ok
+PASS: uniform/seam/translated occupancy, energy seam contrast, observed split candidates.
+test_js_seam_split (__main__.Consolidation.test_js_seam_split) ... ok
+test_map (__main__.Consolidation.test_map) ... ok
+test_periodic (__main__.Consolidation.test_periodic) ... ok
+test_quorum_and_corpse (__main__.Consolidation.test_quorum_and_corpse) ... ok
+----------------------------------------------------------------------
+Ran 8 tests in 0.262s
+OK
+test_ablation_and_search (__main__.Realignment.test_ablation_and_search) ... ok
+test_batch_modes (__main__.Realignment.test_batch_modes) ... ok
+test_integer_transport (__main__.Realignment.test_integer_transport) ... ok
+test_invalid_combinations (__main__.Realignment.test_invalid_combinations) ... ok
+test_presets_and_cli (__main__.Realignment.test_presets_and_cli) ... ok
+----------------------------------------------------------------------
+Ran 5 tests in 0.027s
+OK
+test_capacity_and_zero_yield (__main__.Feeding.test_capacity_and_zero_yield) ... ok
+test_config (__main__.Feeding.test_config) ... ok
+test_conflicts_seams (__main__.Feeding.test_conflicts_seams) ... ok
+test_random_ledger (__main__.Feeding.test_random_ledger) ... ok
+test_source_contract (__main__.Feeding.test_source_contract) ... ok
+----------------------------------------------------------------------
+Ran 5 tests in 0.490s
+OK
+500 randomized feeding-phase ledgers; exact integer energy balance and deterministic hunter ordering [5215, 6428]
+All portable reference checks passed.
+   Compiling flutter-wgpu v0.22.0 (C:\Users\LOCAL_USER\Desktop\Hackathon\flutterfly\maxim\FLUTTER)
+    Finished `release` profile [optimized] target(s) in 54.12s
+     Running unittests src\main.rs (target\x86_64-pc-windows-msvc\release\build\flutter-wgpu/576f8751e565f14f\out\flutter_wgpu-576f8751e565f14f.exe)
+
+running 36 tests
+test evaluation_map::native_evaluation_map ... ignored, requires native GPU
+test feeding::native_feeding_capacity_and_zero_yield ... ignored, requires native GPU
+test feeding::native_feeding_conflicts_and_seam ... ignored, requires native GPU
+test field_view::native_field_controls_and_projection ... ignored, requires native GPU
+test field_view::native_food_projection_matches_state ... ignored, requires native GPU
+test seam_probe::native_periodic_seam ... ignored, requires a native GPU; run explicitly on each driver
+test telemetry::native_telemetry_matches_snapshot ... ignored, requires native GPU
+test analysis_wire::tests::analysis_wire_matches_json_metadata_and_values ... ok
+test tests::layout ... ok
+test tests::clonal_initialization_preserves_positions_and_labels ... ok
+test tests::cic_density_mass ... ok
+test tests::live_pack_layout ... ok
+test tests::compact_initialization ... ok
+test tests::metric ... ok
+test tests::neural_parameter_layout ... ok
+test tests::initial_polarity_is_unit_and_seeded ... ok
+test tests::mutation_budget_matches_width ... ok
+test tests::native_grid_layout ... ok
+test evaluation_map::evaluation_map_shader_validates ... ok
+test tests::toroidal_index_all_supported_widths ... ok
+test tests::trace_defaults ... ok
+test tests::frozen_bank_is_bounded_and_seed_streams_independent ... ok
+test tests::same_seed ... ok
+test video_feed::exact_video_ticks ... ok
+test field_view::field_view_shader_validates ... ok
+test telemetry::telemetry_shader_validates ... ok
+test tests::live_shader_validates ... ok
+test tests::grouped_genomes_balanced_and_independent_state ... ok
+test tests::compact_cell_layout_round_trips_canonical_state ... ok
+test feeding::feeding_shader_validates ... ok
+test field_view::runtime_field_shader_validates ... ok
+test seam_probe::coupled_ecology_shader_layouts_validate ... ok
+test tests::peer033_initialization_and_shader ... ok
+test tests::unified_shader_parses_and_validates ... ok
+test tests::developmental_shader_layouts_validate ... ok
+test tests::shader_parses_and_validates ... ok
+
+test result: ok. 29 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+   Compiling flutter-wgpu v0.22.0 (C:\Users\LOCAL_USER\Desktop\Hackathon\flutterfly\maxim\FLUTTER)
+    Finished `release` profile [optimized] target(s) in 44.14s
+
+== Setup and source tests complete ==
+cargo :    Compiling windows-link v0.2.1
+At line:3 char:1
++ cargo test --locked --release
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling windows-link v0.2.1:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+   Compiling bitflags v2.13.2
+   Compiling cfg-if v1.0.5
+   Compiling winapi v0.3.9
+   Compiling windows_x86_64_msvc v0.52.6
+   Compiling zerocopy v0.8.66
+   Compiling thiserror v1.0.69
+   Compiling once_cell v1.21.4
+   Compiling ahash v0.8.17
+   Compiling libc v0.2.191
+   Compiling parking_lot_core v0.9.12
+   Compiling scopeguard v1.2.0
+   Compiling log v0.4.35
+   Compiling num-traits v0.2.19
+   Compiling hashbrown v0.17.2
+   Compiling bit-vec v0.6.3
+   Compiling windows-sys v0.61.2
+   Compiling libloading v0.8.9
+   Compiling unicode-width v0.1.14
+   Compiling smallvec v1.16.6
+   Compiling equivalent v1.0.3
+   Compiling allocator-api2 v0.2.22
+   Compiling lock_api v0.4.14
+   Compiling ash v0.37.3+1.3.251
+   Compiling windows-targets v0.52.6
+   Compiling windows-core v0.52.0
+   Compiling bit-set v0.5.3
+   Compiling khronos-egl v6.0.0
+   Compiling gpu-alloc-types v0.3.1
+   Compiling gpu-descriptor-types v0.1.2
+   Compiling spirv v0.3.0+sdk-1.3.268.0
+   Compiling com v0.6.0
+   Compiling glutin_wgl_sys v0.5.0
+   Compiling rustc-hash v1.1.0
+   Compiling unicode-xid v0.2.6
+   Compiling widestring v1.2.1
+   Compiling hexf-parse v0.2.1
+   Compiling presser v0.3.1
+   Compiling gpu-alloc v0.6.2
+   Compiling serde_core v1.0.230
+   Compiling parking_lot v0.12.5
+   Compiling wgpu-hal v0.19.5
+   Compiling wgpu-types v0.19.2
+   Compiling arrayvec v0.7.9
+   Compiling raw-window-handle v0.6.2
+   Compiling profiling v1.0.18
+   Compiling range-alloc v0.1.5
+   Compiling glow v0.13.1
+   Compiling indexmap v2.15.0
+   Compiling renderdoc-sys v1.1.0
+   Compiling zmij v1.0.23
+   Compiling winapi-util v0.1.11
+   Compiling wgpu-core v0.19.4
+   Compiling serde_json v1.0.157
+   Compiling windows v0.52.0
+   Compiling serde v1.0.230
+   Compiling wgpu v0.19.4
+   Compiling termcolor v1.4.1
+   Compiling itoa v1.0.19
+   Compiling static_assertions v1.1.0
+   Compiling memchr v2.8.4
+   Compiling bytemuck v1.25.2
+   Compiling pollster v0.3.0
+   Compiling codespan-reporting v0.11.1
+   Compiling naga v0.19.2
+   Compiling libloading v0.7.4
+   Compiling d3d12 v0.19.0
+   Compiling hassle-rs v0.11.0
+   Compiling hashbrown v0.14.5
+   Compiling gpu-descriptor v0.2.4
+   Compiling gpu-allocator v0.25.0
+   Compiling flutter-wgpu v0.22.0 (C:\Users\LOCAL_USER\Desktop\Hackathon\flutterfly\maxim\FLUTTER)
+    Finished `release` profile [optimized] target(s) in 1m 53s
+     Running unittests src\main.rs (target\release\build\flutter-wgpu/7d77cca01f375786\out\flutter_wgpu-7d77cca01f375786.exe)
+
+running 36 tests
+test evaluation_map::native_evaluation_map ... ignored, requires native GPU
+test feeding::native_feeding_capacity_and_zero_yield ... ignored, requires native GPU
+test feeding::native_feeding_conflicts_and_seam ... ignored, requires native GPU
+test field_view::native_field_controls_and_projection ... ignored, requires native GPU
+test field_view::native_food_projection_matches_state ... ignored, requires native GPU
+test seam_probe::native_periodic_seam ... ignored, requires a native GPU; run explicitly on each driver
+test telemetry::native_telemetry_matches_snapshot ... ignored, requires native GPU
+test analysis_wire::tests::analysis_wire_matches_json_metadata_and_values ... ok
+test tests::cic_density_mass ... ok
+test tests::clonal_initialization_preserves_positions_and_labels ... ok
+test evaluation_map::evaluation_map_shader_validates ... ok
+test tests::layout ... ok
+test tests::live_pack_layout ... ok
+test tests::mutation_budget_matches_width ... ok
+test tests::metric ... ok
+test tests::initial_polarity_is_unit_and_seeded ... ok
+test tests::frozen_bank_is_bounded_and_seed_streams_independent ... ok
+test tests::neural_parameter_layout ... ok
+test tests::same_seed ... ok
+test tests::compact_initialization ... ok
+test telemetry::telemetry_shader_validates ... ok
+test tests::toroidal_index_all_supported_widths ... ok
+test tests::native_grid_layout ... ok
+test tests::trace_defaults ... ok
+test field_view::field_view_shader_validates ... ok
+test video_feed::exact_video_ticks ... ok
+test tests::live_shader_validates ... ok
+test tests::grouped_genomes_balanced_and_independent_state ... ok
+test tests::compact_cell_layout_round_trips_canonical_state ... ok
+test feeding::feeding_shader_validates ... ok
+test field_view::runtime_field_shader_validates ... ok
+test seam_probe::coupled_ecology_shader_layouts_validate ... ok
+test tests::peer033_initialization_and_shader ... ok
+test tests::unified_shader_parses_and_validates ... ok
+test tests::developmental_shader_layouts_validate ... ok
+test tests::shader_parses_and_validates ... ok
+
+test result: ok. 29 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.36s
+
+cargo :     Finished `release` profile [optimized] target(s) in 0.31s
+At line:5 char:1
++ cargo test --locked --release native_feeding -- --ignored --nocapture
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Finished `r...get(s) in 0.31s:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+     Running unittests src\main.rs (target\release\build\flutter-wgpu/7d77cca01f375786\out\flutter_wgpu-7d77cca01f375786.exe)
+
+running 2 tests
+test feeding::native_feeding_capacity_and_zero_yield ... ok
+test feeding::native_feeding_conflicts_and_seam ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 34 filtered out; finished in 6.33s
+
+cargo :     Finished `release` profile [optimized] target(s) in 0.19s
+At line:7 char:1
++ cargo test --locked --release native_telemetry_matches_snapshot -- -- ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Finished `r...get(s) in 0.19s:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+     Running unittests src\main.rs (target\release\build\flutter-wgpu/7d77cca01f375786\out\flutter_wgpu-7d77cca01f375786.exe)
+
+running 1 test
+thread 'telemetry::native_telemetry_matches_snapshot' (23852) panicked at 
+C:\Users\LOCAL_USER\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wgpu-0.19.4\src\backend\wgpu_core.rs:2225:30:
+Error in Queue::submit: Validation Error
+Caused by:
+    QueueId is invalid
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test telemetry::native_telemetry_matches_snapshot ... FAILED
+
+failures:
+
+failures:
+    telemetry::native_telemetry_matches_snapshot
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 35 filtered out; finished in 4.58s
+
+error: test failed, to rerun pass `--bin flutter-wgpu`
+cargo :     Finished `release` profile [optimized] target(s) in 0.26s
+At line:9 char:1
++ cargo test --locked --release native_food_projection_matches_state -- ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Finished `r...get(s) in 0.26s:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+     Running unittests src\main.rs (target\release\build\flutter-wgpu/7d77cca01f375786\out\flutter_wgpu-7d77cca01f375786.exe)
+
+running 1 test
+thread 'field_view::native_food_projection_matches_state' (23208) panicked at 
+C:\Users\LOCAL_USER\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wgpu-0.19.4\src\backend\wgpu_core.rs:3006:5:
+wgpu error: Validation Error
+Caused by:
+    In Queue::write_buffer
+    QueueId is invalid
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test field_view::native_food_projection_matches_state ... FAILED
+
+failures:
+
+failures:
+    field_view::native_food_projection_matches_state
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 35 filtered out; finished in 0.94s
+
+error: test failed, to rerun pass `--bin flutter-wgpu`
+
+PS C:\Users\LOCAL_USER\Desktop\Hackathon\flutterfly\maxim\FLUTTER> 
