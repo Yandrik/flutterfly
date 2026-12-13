@@ -48,7 +48,7 @@ SCHEMA = {
     'hidden_size': (int,8,64,64,'Recurrent neurons'),
     'niche_strength': (int,0,200,0,'Evolved density preference (%)'),
     'chemistry_strength': (int,0,100,0,'Chemical metabolism (%)'),
-    'age_cost': (int,0,100,0,'Age-dependent maintenance'),
+    'age_cost': (int,0,400,0,'Age-dependent maintenance'),
     'division_cost': (int,0,1024,0,'Division energy cost'),
     'trait_mutation': (float,0,1,0.06,'Ecological gene mutation width'),
     'polar_signals': (int,0,1,0,'Directional vector field'),
@@ -79,6 +79,26 @@ SCHEMA = {
     'turnover_target': (int,1,95,56,'Turnover target (% of capacity)'),
     'medium_lifetime': (int,0,4096,0,'Medium signal lifetime (0 = derived)'),
     'long_lifetime': (int,0,4096,0,'Long signal lifetime (0 = derived)'),
+    'emission_units': (int,1,256,32,'Peak chemical emission (field units)'),
+    'emission_cost_divisor': (int,1,256,8,'Emission cost divisor (higher = cheaper)'),
+    'relative_sensing': (int,0,1,0,'Relative concentration gradient sensing'),
+    'effort_metabolism': (int,0,1,0,'Charge movement by motor effort instead of speed'),
+    'initial_weight_percent': (int,100,400,100,'Core neural initialization (% of legacy scale)'),
+    'initial_nutrient': (int,-1,4096,-1,'Initial nutrient per texel (-1 = legacy landscape)'),
+    'founder_memory_percent': (int,0,25,0,'Founder recurrent state noise (std × 100)'),
+    'flow_relax_percent': (int,0,20,0,'Polarity relaxation toward local momentum (%)'),
+    'food_particles': (int,0,1,0,'Food particles (experimental)'),
+    'predation': (int,0,1,0,'Predation (experimental)'),
+    'food_spawn_permille': (int,0,1000,2,'Food spawn chance per 1000 ticks / empty bin'),
+    'food_energy': (int,1,4096,256,'Energy per pellet'),
+    'food_decay': (int,1,4096,2,'Pellet energy loss / tick'),
+    'food_efficiency_percent': (int,0,100,80,'Grazing conversion (%)'),
+    'predation_ratio_percent': (int,101,1000,150,'Hunter / prey energy ratio (%)'),
+    'predation_efficiency_percent': (int,0,100,70,'Predation conversion (%)'),
+    'energy_gated_turnover': (int,0,1,0,'Require energy for survival and regulated division'),
+    'division_threshold': (int,1,4096,4096,'Division energy threshold before fee (units)'),
+    'coarse_diffusion_divisor': (int,0,128,0,'Coarse signal spread divisor (0 = legacy)'),
+    'nutrient_diffusion_divisor': (int,4,128,16,'Nutrient spread divisor'),
 }
 DEFAULT = {k:v[3] for k,v in SCHEMA.items()} | {'perturb':'weight','adapters':'auto','record_snapshots':False}
 # One reference-oriented template; historical experiments remain reproducible.
@@ -186,20 +206,32 @@ DEVELOPMENT_TEMPLATE = UNIFIED_SHARED | dict(grid=128,initial=2813,capacity=6250
 COUPLED_TEMPLATE = DEVELOPMENT_TEMPLATE | dict(quorum_metabolism=1,corpse_field=1,
     bilateral_sensing=1,resource_thermostat=1,population_pi=1,quorum_eta_percent=140,
     donation=0,chemistry_strength=0)
+# Separate developmental search from actual genetic selection. Preserve v0.32 recipes.
+# Peer core scale .28*4; identity mapping unchanged, stronger coarse transport is an analogue.
+PEER_DEVELOPMENT = COUPLED_TEMPLATE | dict(initial_weight_percent=400,initial_nutrient=1024,
+    founder_memory_percent=15,medium_flow=2,flow_relax_percent=3,
+    coarse_diffusion_divisor=5,nutrient_diffusion_divisor=8,division_threshold=2406,
+    emission_units=164,emission_cost_divisor=164,relative_sensing=1,effort_metabolism=1,age_cost=400)
+ENERGY_SELECTION = PEER_DEVELOPMENT | dict(turnover_rate=0,resource_thermostat=0,population_pi=0,
+    quorum_eta_percent=100,initial_weight_percent=200,division_threshold=2181,energy_gated_turnover=1)
+EVOLUTION_033 = ENERGY_SELECTION | dict(genome_groups=0,controller_mode=0,mutation_budget=.6,trait_mutation=.06)
 # Preserve useful controls as complete templates; no presets promise morphology.
 ACTIVE_PRESETS = [
-    ('Development','Default: one shared genome, persistent cellular identity and regulated turnover; peer search density.',DEVELOPMENT_TEMPLATE),
-    ('Four cohorts','Four frozen genome banks compete in the same developmental ecology.',DEVELOPMENT_TEMPLATE | dict(genome_groups=4)),
-    ('Evolution','Private genomes; energy-limited selection with the enriched controller.',DEVELOPMENT_TEMPLATE | dict(genome_groups=0,controller_mode=0,turnover_rate=0,mutation_budget=.6,trait_mutation=.06)),
-    ('Resource islands','Shared development under moving resource gradients, not preprogrammed organisms.',DEVELOPMENT_TEMPLATE | dict(supply=100,ambient=2,source_count=6,source_radius=12)),
-    ('Delayed intervention','Three matched worlds; perturb one living cell at tick 5,000.',DEVELOPMENT_TEMPLATE | dict(experiment_mode=0,perturb='position',intervention_tick=5000,target_mode=1,delta=.01)),
+    ('Development','Peer-inspired coupled ecology; shared genome, strong initialization and momentum sensing. Regulated turnover is not starvation selection.',PEER_DEVELOPMENT),
+    ('Four cohorts','Four frozen genome banks in the coupled developmental ecology.',PEER_DEVELOPMENT | dict(genome_groups=4)),
+    ('Evolution','Private genomes, nonzero mutation, starvation and energy-gated reproduction. Extinction is possible.',EVOLUTION_033),
+    ('Resource islands','Coupled development under moving resource gradients, not preprogrammed organisms.',PEER_DEVELOPMENT | dict(supply=100,ambient=2,source_count=6,source_radius=12)),
+    ('Delayed intervention','Three matched worlds; perturb one living cell at tick 5,000.',PEER_DEVELOPMENT | dict(experiment_mode=0,perturb='position',intervention_tick=5000,target_mode=1,delta=.01)),
     ('Quick validation','Tiny finite matched no-op control. Not a morphology preset.',DEVELOPMENT_TEMPLATE | dict(experiment_mode=0,grid=24,initial=99,capacity=220,ticks=200,every=20)),
-    ('Coupled ecology · experimental','Quorum metabolism, corpse memory, bilateral sensing and adaptive feedback. 140% peak conversion permits energy amplification; use 100% for conservative conversion.',COUPLED_TEMPLATE),
+    ('Coupled ecology · v0.32 control','Previous coupled ecology, legacy initialization and field transport.',COUPLED_TEMPLATE),
+    ('Energy selection','Frozen genome, starvation and energy-funded division; 100% conversion cap. Extinction is possible.',ENERGY_SELECTION),
+    ('Food and predation (experimental)','Energy-selected four frozen cohorts with food pellets and local predation. Feeding is optional and native validation is required.',ENERGY_SELECTION | dict(genome_groups=4,food_particles=1,predation=1)),
+    ('Energy-gated turnover · experimental','Regulated turnover with hard starvation and minimum division energy.',PEER_DEVELOPMENT | dict(energy_gated_turnover=1)),
 ]
 # Archive earlier recipes rather than duplicate active labels.
-PRESETS = ACTIVE_PRESETS + [('v0.23 · '+n,d,p) for n,d,p in V023_PRESETS] + ARCHIVED_PRESETS
-REFERENCE_TEMPLATE = DEVELOPMENT_TEMPLATE
+PRESETS = ACTIVE_PRESETS + [('Development · v0.32 control','Previous non-quorum developmental default.',DEVELOPMENT_TEMPLATE),('Evolution · v0.32 control','Previous energy-limited non-quorum evolution.',DEVELOPMENT_TEMPLATE | dict(genome_groups=0,controller_mode=0,turnover_rate=0,mutation_budget=.6,trait_mutation=.06))] + [('v0.23 · '+n,d,p) for n,d,p in V023_PRESETS] + ARCHIVED_PRESETS
+REFERENCE_TEMPLATE = PEER_DEVELOPMENT
 # Profile categories remain independent of run mode and controller architecture.
-# Use the new physical defaults but keep allocation/lifecycle controls separate.
+# Category reference controls retain v0.32 mappings; the startup preset is PEER_DEVELOPMENT.
 REFERENCE_ENV = DEVELOPMENT_TEMPLATE.copy()
 

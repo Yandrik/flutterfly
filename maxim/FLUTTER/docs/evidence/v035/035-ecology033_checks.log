@@ -1,0 +1,10 @@
+test_ablation_and_search (__main__.Realignment.test_ablation_and_search) ... ok
+test_batch_modes (__main__.Realignment.test_batch_modes) ... ok
+test_integer_transport (__main__.Realignment.test_integer_transport) ... ok
+test_invalid_combinations (__main__.Realignment.test_invalid_combinations) ... ok
+test_presets_and_cli (__main__.Realignment.test_presets_and_cli) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.227s
+
+OK

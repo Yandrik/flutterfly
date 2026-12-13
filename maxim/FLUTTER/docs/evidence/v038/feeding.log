@@ -1,0 +1,10 @@
+500 randomized feeding-phase ledgers; exact integer energy balance and deterministic hunter ordering [5217, 8454]
+test_config (__main__.Feeding.test_config) ... ok
+test_conflicts_seams (__main__.Feeding.test_conflicts_seams) ... ok
+test_random_ledger (__main__.Feeding.test_random_ledger) ... ok
+test_source_contract (__main__.Feeding.test_source_contract) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.624s
+
+OK

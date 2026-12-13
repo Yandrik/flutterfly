@@ -13,11 +13,11 @@ assert 64*(51+64+1)+18*(64+1)==8594
 assert struct.calcsize('<4f8I64f18f2I2f')==392
 assert struct.calcsize('<16i')==64
 assert 4*(4+13+3)==80
-assert 49*4==196
+assert 50*4==200
 wgsl_params=re.search(r'struct Params \{([^}]+)\}',shader).group(1)
 rust_params=re.search(r'struct Params \{([^}]+)\}',host).group(1)
 assert [(x.strip(),y.strip()) for x,y in re.findall(r'(\w+)\s*:\s*(\w+)',wgsl_params)]==[(x.strip(),y.strip()) for x,y in re.findall(r'(\w+)\s*:\s*(\w+)',rust_params)]
-assert len(re.findall(r'\w+\s*:\s*\w+',wgsl_params))==49
+assert len(re.findall(r'\w+\s*:\s*\w+',wgsl_params))==50
 assert 'h: array<f32,64>, a: array<f32,18>' in shader
 assert 'v: array<i32,16>' in shader
 assert 'signal: array<atomic<i32>,13>' in shader

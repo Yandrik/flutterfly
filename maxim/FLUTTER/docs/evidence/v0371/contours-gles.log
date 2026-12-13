@@ -1,0 +1,4 @@
+EGL software renderer: llvmpipe (LLVM 19.1.7, 256 bits) OpenGL ES 3.2 Mesa 25.0.7-2
+PASS: field contours
+weak field alpha pixels: 8033 90..100 plateau alpha pixels: 6586
+PASS: weak, biased, signed plateaus, uniform, zero and disabled; signed alpha pixels: 1024

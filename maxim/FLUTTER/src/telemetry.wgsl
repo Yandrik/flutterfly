@@ -4,6 +4,7 @@ struct Settings { cap:u32, fine:u32, stride:u32, banked:u32, corpse:u32, pad0:u3
 @group(0) @binding(1) var<storage,read> cells:array<u32>;
 @group(0) @binding(2) var<storage,read> fields:array<i32>;
 @group(0) @binding(3) var<storage,read_write> partials:array<vec2<u32>>;
+// FEED_BIND
 const LANES:u32=64u;
 const METRICS:u32=10u;
 var<workgroup> sums:array<vec2<u32>,640>;
@@ -30,6 +31,7 @@ fn reduce(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation
         v[6]=select(stored,0u,cfg.corpse!=0u);
         v[7]=select(0u,stored,cfg.corpse!=0u);
     }
+    // FEED_TOTALS
     for(var k=0u;k<METRICS;k++){sums[k*LANES+lane]=vec2<u32>(v[k],0u);}
     workgroupBarrier();
     for(var step=LANES/2u;step>0u;step=step/2u){

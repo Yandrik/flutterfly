@@ -26,6 +26,6 @@ with sync_playwright() as p:
  assert '4.00 ms' in page.locator('#browserPerfStats').inner_text()
  with page.expect_download() as d:page.click('#downloadBrowserPerf')
  assert json.loads(Path(d.value.path()).read_text())['live_packets']==5
- page.evaluate("()=>{busy=true;run='mock';$('analysisNow').disabled=false;}");page.click('#analysisNow');page.wait_for_function("requests.some(([p,c])=>p==='/api/analysis'&&c.run==='mock')");page.evaluate('()=>{busy=false}')
+ page.evaluate("()=>{busy=true;run='mock';$('analysisNow').disabled=false;}");page.locator('#appearance').evaluate('e=>e.open=true');page.click('#analysisNow');page.wait_for_function("requests.some(([p,c])=>p==='/api/analysis'&&c.run==='mock')");page.evaluate('()=>{busy=false}')
  assert page.locator('#analysisPolicy').input_value()=='manual';assert not page.locator('#saveDiagnostics').is_checked();page.check('#saveDiagnostics');page.check('#profileNext');page.fill('#profileStartTick','5000');page.select_option('#analysisPolicy','sparse');page.click('#start');page.wait_for_function("requests.some(([p,c])=>p==='/api/start'&&c.gpu_profile===true&&c.save_diagnostics===true&&c.profile_start_tick===5000&&c.analysis_policy==='sparse')");assert not errors,errors;b.close()
 print('PASS: memory diagnostics, report fetch/render/export, benchmark configuration export, summary import, profile flag.')

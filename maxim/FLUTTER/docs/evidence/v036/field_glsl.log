@@ -1,0 +1,3 @@
+EGL software renderer: llvmpipe (LLVM 19.1.7, 256 bits) OpenGL ES 3.2 Mesa 25.0.7-2
+PASS: field contours
+PASS: weak-field GLES pixel output, 8240 visible pixels; mask zero transparent

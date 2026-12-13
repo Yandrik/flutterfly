@@ -18,19 +18,19 @@ with sync_playwright() as p:
     assert not page.locator('#worldSetup').evaluate('e=>e.open')
     assert page.evaluate('form()')==base
     page.fill('#c_seed','123456789');c=page.evaluate('form()');assert c==base|{'seed':123456789}
-    assert 'genome 123456789' in page.locator('#seedSummary').inner_text()
+    assert 'genome 123456789' in page.locator('#seedSummary').text_content().lower();assert page.locator('#seedSummary').is_hidden()
     page.click('#random');new=page.evaluate('form()');assert new['seed']!=c['seed'] and 0<=new['seed']<=2147483647
     assert new==c|{'seed':new['seed']}
-    page.locator('#environmentSetup').evaluate('e=>e.open=true')
+    page.locator('#configurationFold').evaluate('e=>e.open=true');page.locator('#environmentSetup').evaluate('e=>e.open=true')
     assert page.locator('#environmentSeed').count()==0
     page.click('#randomizeEnvironment');c=page.evaluate('form()');assert c['seed']==new['seed'];page.click('#undoEnvironment');assert page.evaluate('form()')==new
     page.locator('#bankOptions').evaluate('e=>e.open=true')
     page.fill('#genomeSeed','17');page.fill('#spatialSeed','29');assert page.evaluate('form()')==new|{'genome_seed':17,'spatial_seed':29}
-    summary=page.locator('#seedSummary').inner_text();assert 'genome 17' in summary and 'placement 29' in summary
+    summary=page.locator('#seedSummary').inner_text().lower();assert 'genome 17' in summary and 'placement 29' in summary
     page.fill('#c_seed','555');assert page.evaluate('form()')['genome_seed']==17
     page.click('#start');page.wait_for_function("window.requests.some(r=>r[0]==='/api/start')")
     raw=page.evaluate("window.requests.find(r=>r[0]==='/api/start')[1]");
-    for key in ('save_checkpoint','profile_start_tick','gpu_profile','analysis_policy','resume_checkpoint'):raw.pop(key,None)
+    for key in ('save_checkpoint','profile_start_tick','gpu_profile','analysis_policy','resume_checkpoint','view_mode'):raw.pop(key,None)
     c,ids=launch.validate(raw,{0:('DiscreteGpu','Vulkan','Mock GPU')});args=launch.engine_args('mock',c,ids,'out')
     for key,val in [('--seed','555'),('--genome-seed','17'),('--spatial-seed','29')]:assert args[args.index(key)+1]==val
     assert '--environment-seed' not in args

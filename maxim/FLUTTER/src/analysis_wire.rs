@@ -10,7 +10,7 @@ const _: () = assert!(POINT_BYTES == 220);
 pub(super) fn encode(frame: &Frame<'_>) -> Vec<u8> {
     let worlds: Vec<_> = frame.worlds.iter().map(|w| json!({
         "name": &w.name, "adapter": &w.adapter, "population": w.population,
-        "total_energy": w.total_energy, "field_energy": w.field_energy,
+        "total_energy": w.total_energy, "field_energy": w.field_energy, "food_energy":w.food_energy,"kills":w.kills,"grazes":w.grazes,
         "generations": w.generations, "lineages": w.lineages,
         "births": w.births, "deaths": w.deaths, "immigrants": w.immigrants,
         "immigration_energy": w.immigration_energy, "mean_age": w.mean_age,
@@ -73,7 +73,7 @@ mod tests {
     fn analysis_wire_matches_json_metadata_and_values() {
         let point = Point {x: 1.25,y: -0.5,vx: 0.125,vy: -0.25,energy: 123,founder: 44,
             cohort: None,genome_index: 8,slot: 7,born: 9,age: 10,generation: 11,polarity: [0.5,-0.5],actions: [-123;O],hidden:[456;H]};
-        let snapshot = Snapshot{name:"A".into(),adapter:"fixture".into(),population:1,total_energy:123,field_energy:5,
+        let snapshot = Snapshot{name:"A".into(),adapter:"fixture".into(),population:1,total_energy:123,field_energy:5,food_energy:0,kills:0,grazes:0,
             generations:11,lineages:1,births:12,deaths:3,immigrants:0,immigration_energy:0,mean_age:10.,mean_generation:11.,state_hash:"abc".into(),
             points:vec![point],density:vec![1,0,0,0],resources:vec![5,0,0,0],reserve:vec![7,0,0,0],reserve_energy:7,corpse_units:0,reserve_kind:"energy",
             signals:(0..13).map(|i|vec![-i,0,0,0]).collect(),cell_bytes:vec![],field_bytes:vec![]};

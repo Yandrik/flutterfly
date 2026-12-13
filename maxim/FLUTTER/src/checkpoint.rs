@@ -8,13 +8,16 @@ fn metadata(o: &Opt, adapter: &str, weight_shard_floats: u32) -> Vec<u8> {
     shader.add(o.shader_with_shards(weight_shard_floats).as_bytes());
     let mut abi = Fnv::new();
     abi.add(include_bytes!("main.rs"));
+    abi.add(include_bytes!("feeding.rs"));
+    abi.add(include_bytes!("feeding.wgsl"));
     serde_json::to_vec(&serde_json::json!({
         "model":"NPF-WGPU-24","developmental_controller":o.developmental_controller,"identity_enabled":o.identity_enabled,"developmental_lifecycle":o.developmental_lifecycle,"cubic_sampling":o.cubic_sampling,"independent_steering":o.independent_steering,"neural_tanh":o.neural_tanh,"turnover_rate":o.turnover_rate,"turnover_target":o.turnover_target,"medium_lifetime":o.medium_lifetime,"long_lifetime":o.long_lifetime,"bank":o.banked(),"entries":o.genome_slots(),"percent":o.cohort_percent,"genome_seed":o.genome_seed,"spatial_seed":o.spatial_seed, "medium_flow":o.medium_flow, "daughter_noise":o.daughter_noise, "precision":"f32/i32", "adapter":adapter,
-        "abi_source":abi.0, "shader":shader.0, "initial":o.initial,
+        "abi_source":abi.0, "shader":shader.0, "initial":o.initial,"initial_nutrient":o.initial_nutrient,"founder_memory_percent":o.founder_memory_percent,
         "cell_layout":if o.compact_cells(){format!("compact-H{}",o.hidden_size)}else{"full-H64".into()},
         "cell_stride_bytes":o.cell_stride(), "checkpoint_cell_record_bytes":CELL_CANONICAL_BYTES,
         "weight_shard_floats":weight_shard_floats,
         "width":o.hidden_size, "founder_mode":o.founder_mode, "genome_groups":o.genome_groups,
+        "feeding": [o.food_particles,o.predation,o.food_spawn_permille,o.food_energy,o.food_decay,o.food_efficiency_percent,o.predation_ratio_percent,o.predation_efficiency_percent], "feeding_words":feeding::state_words(o),
         "physics":o.params(0), "parameter_bits":bytemuck::bytes_of(&o.params(0))
     }))
     .unwrap()
@@ -58,12 +61,18 @@ pub(super) fn save(
         hash.add(&part);
         out.write_all(&part)?;
     }
+    if let Some(feed)=&w.feeding {
+        for offset in (0..feed.state.size()).step_by(4194304){
+            let part=w.gpu.read_at(&feed.state,offset,(feed.state.size()-offset).min(4194304));
+            hash.add(&part);out.write_all(&part)?;
+        }
+    }
     out.write_all(&hash.0.to_le_bytes())?;
     out.flush()?;
     out.get_ref().sync_all()
 }
 
-type State = (u32, Vec<Cell>, Vec<f32>, Vec<Texel>);
+type State = (u32, Vec<Cell>, Vec<f32>, Vec<Texel>, Vec<u32>);
 
 pub(super) fn load(path: &Path, o: &Opt, adapter: &str, gpu: &Gpu) -> std::io::Result<State> {
     use std::io::{Error, ErrorKind};
@@ -100,10 +109,12 @@ pub(super) fn load(path: &Path, o: &Opt, adapter: &str, gpu: &Gpu) -> std::io::R
         input.read_exact(block)?;
         hash.add(block);
     }
+    let mut feed=vec![0u32;feeding::state_words(o)];
+    input.read_exact(bytemuck::cast_slice_mut(&mut feed))?;hash.add(bytemuck::cast_slice(&feed));
     let mut digest = [0; 8];
     input.read_exact(&mut digest)?;
     if digest != hash.0.to_le_bytes() || input.read(&mut [0])? != 0 {
         return Err(invalid());
     }
-    Ok((tick, cells, weights, fields))
+    Ok((tick, cells, weights, fields, feed))
 }

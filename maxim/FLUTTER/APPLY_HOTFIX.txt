@@ -1,0 +1,1 @@
+For existing FLUTTER v0.37 only. Stop the run and manager. Extract this archive into the existing FLUTTER project folder (the folder containing Start-FLUTTER.cmd), replacing the matching files. Restart the manager normally and hard refresh the dashboard. No native engine source has changed. Existing v0.37 checkpoint fingerprints are unchanged.

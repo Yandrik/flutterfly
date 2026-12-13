@@ -22,6 +22,7 @@ fn cubic_stencil(pos:vec2<f32>,stride:u32)->CubicStencil {
     return CubicStencil(xs,ys,cubic_weights(f.x),cubic_weights(f.y),cubic_derivative(f.x),cubic_derivative(f.y));
 }
 fn stencil_sample(st:CubicStencil,c:u32,stride:u32)->vec3<f32> {
+    if !field_enabled(c) {return vec3<f32>(0.0);}
     // Naga 0.19 requires dynamically indexed vector fields to be addressable on some backends.
     var a=st;
     var result=vec3<f32>(0.0);
@@ -48,7 +49,7 @@ def stencil(s):
             for(var c=0u;c<F;c++) {
                 if signal_stride(c)!=stride {continue;}
                 let v=stencil_sample(st,c,stride);obs[c]=v.x;
-                if cfg.sensor_frame==3u {let features=body_gradient_features(v.yz,sensor_axis,sensor_side);obs[F+c]=features.x;obs[2u*F+c]=features.y;}
+                if cfg.sensor_frame==3u {let features=body_gradient_features(observation_gradient(v,c),sensor_axis,sensor_side);obs[F+c]=features.x;obs[2u*F+c]=features.y;}
                 else {obs[F+c]=clamp(v.y,-1.0,1.0);obs[2u*F+c]=clamp(v.z,-1.0,1.0);}
             }
         }

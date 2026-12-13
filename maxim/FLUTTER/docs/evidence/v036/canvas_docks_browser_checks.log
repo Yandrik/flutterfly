@@ -1,0 +1,2 @@
+GPU contour context: False
+PASS: independent sim and visual controls, live binary contours, hover and pause-before-jump.

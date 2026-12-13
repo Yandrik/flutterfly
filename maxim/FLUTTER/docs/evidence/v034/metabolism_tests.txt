@@ -1,0 +1,9 @@
+test_committed_epoch (__main__.Metabolism.test_committed_epoch) ... ok
+test_examples (__main__.Metabolism.test_examples) ... ok
+test_fair_grants (__main__.Metabolism.test_fair_grants) ... ok
+test_no_free_energy (__main__.Metabolism.test_no_free_energy) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.895s
+
+OK
