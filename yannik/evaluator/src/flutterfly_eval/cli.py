@@ -177,6 +177,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--novelty-threshold", type=float, default=0.08, help="cosine distance of a new niche"
     )
     sweep.add_argument("--seed", type=int, default=0, help="seed of the search itself")
+    sweep.add_argument(
+        "--no-atlas", action="store_true", help="do not record trials in <archive-dir>/atlas"
+    )
     sweep.add_argument("--min-persistence", type=_positive, default=3)
     sweep.add_argument("--min-lineage-purity", type=float, default=0.45)
     sweep.add_argument("--max-void-ratio", type=float, default=0.20)
@@ -246,6 +249,34 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument(
         "--embed-images", action="store_true", help="put the images into the HTML file"
     )
+    atlas = commands.add_parser(
+        "atlas", formatter_class=formatter, help="query the Genome Atlas of behaviours"
+    )
+    atlas.add_argument("--archive-dir", type=Path, default=_REPO / "archive")
+    actions = atlas.add_subparsers(dest="atlas_command", required=True)
+    actions.add_parser("summary", help="classes, how often they were seen and confirmed")
+    query = actions.add_parser(
+        "query", formatter_class=formatter, help="recipes that grow structures of given classes"
+    )
+    query.add_argument(
+        "--class", dest="classes", action="append", required=True,
+        help="behaviour class, repeat for structures with several (see `atlas classes`)",
+    )  # fmt: skip
+    query.add_argument("--min-reliability", type=float, default=0.0)
+    query.add_argument("--min-confidence", type=float, default=None)
+    query.add_argument("--top", type=_positive, default=10)
+    show = actions.add_parser("show", help="one observation with its descriptor and classes")
+    show.add_argument("obs_id", type=int)
+    export = actions.add_parser(
+        "export", help="write genome.json + preset.json of a recipe for sim-server"
+    )
+    export.add_argument("recipe_id", type=int)
+    export.add_argument("--out", type=Path, required=True)
+    export.add_argument(
+        "--observation", type=int, help="take seed and world size from this observation's trial"
+    )
+    actions.add_parser("reclassify", help="re-label stored descriptors with the current rules")
+    actions.add_parser("classes", help="list the behaviour classes")
     return parser
 
 
@@ -350,6 +381,7 @@ def _sweep(args: argparse.Namespace) -> int:
         base_seed=args.seed,
         max_checkpoints=args.max_checkpoints,
         novelty_threshold=args.novelty_threshold,
+        atlas=not args.no_atlas,
         roi=roi,
         search_space=search_space,
     )
@@ -425,6 +457,56 @@ def _report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _atlas(args: argparse.Namespace) -> int:
+    from .atlas import ATLAS_DIR, Atlas
+    from .taxonomy import CLASSES, CONFIDENT, TAXONOMY_VERSION
+
+    if args.atlas_command == "classes":
+        for name, meaning in CLASSES.items():
+            print(f"{name:15} {meaning}")
+        return 0
+    if not (args.archive_dir / ATLAS_DIR).is_dir():
+        raise FileNotFoundError(f"no atlas in {args.archive_dir} (run a sweep first)")
+    with Atlas.for_archive(args.archive_dir) as atlas:
+        if args.atlas_command == "summary":
+            counts = atlas.counts()
+            print(
+                f"{counts['trial']} trials, {counts['genome']} genomes, {counts['recipe']} recipes,"
+                f" {counts['observation']} structures (taxonomy v{TAXONOMY_VERSION})"
+            )
+            print(f"{'class':15} {'structures':>10} {'recipes':>8} {'confirmed':>9}")
+            for row in atlas.summary():
+                print(f"{row.name:15} {row.observations:>10} {row.recipes:>8} {row.confirmed:>9}")
+        elif args.atlas_command == "query":
+            unknown = sorted(set(args.classes) - set(CLASSES))
+            if unknown:
+                raise ValueError(f"unknown class(es) {', '.join(unknown)}; see `atlas classes`")
+            hits = atlas.query(
+                args.classes,
+                min_reliability=args.min_reliability,
+                min_confidence=CONFIDENT if args.min_confidence is None else args.min_confidence,
+                top=args.top,
+            )
+            if not hits:
+                print("No recipe has grown such a structure yet")
+            for hit in hits:
+                print(hit.summary())
+        elif args.atlas_command == "show":
+            import json
+
+            obs = atlas.observation(args.obs_id)
+            print(json.dumps({k: obs[k] for k in (
+                "id", "exp_id", "recipe_id", "slot", "context", "classes", "butterfly_score",
+                "organism_score", "descriptor", "track",
+            )}, indent=2))  # fmt: skip
+        elif args.atlas_command == "export":
+            for path in atlas.export_recipe(args.recipe_id, args.out, args.observation):
+                print(path)
+        elif args.atlas_command == "reclassify":
+            print(f"Re-labelled {atlas.reclassify()} structures (taxonomy v{TAXONOMY_VERSION})")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     # Only our own progress: model loading logs every HTTP request and weight file at INFO.
@@ -438,10 +520,11 @@ def main(argv: list[str] | None = None) -> int:
         "vlm-judge": _judge,
         "breed-hero": _breed_hero,
         "report": _report,
+        "atlas": _atlas,
     }[args.command]
     try:
         return handler(args)
-    except (SimError, RuntimeError, FileNotFoundError, ValueError) as error:
+    except (SimError, RuntimeError, FileNotFoundError, ValueError, KeyError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
 

@@ -54,6 +54,32 @@ uv run flutterfly-eval breed-hero --archive-dir ../archive --checkpoints-dir ../
 A changed storyboard can be rendered again with `sim-server render --input hero.flf --storyboard
 storyboard.json --warmup-ticks 0 --follow-roi --output reel.mp4`.
 
+## Genome Atlas
+
+Every sweep trial also goes into `<archive-dir>/atlas/` ([spec](../behavior_atlas_spec.md)),
+including trials the archive turned away or that stopped early. Each tracked structure (up to 32 per
+trial) is described by numbers such as size, elongation, hollowness, symmetry, tissue types, speed,
+straightness, turning, spin, pulsing and growth (`behavior.py`). Rules turn those numbers into
+classes (`taxonomy.py`), and the classes are stored with the genome and physics ("recipe") that
+grew the structure (`atlas.py`, SQLite). `--no-atlas` turns this off.
+
+```sh
+uv run flutterfly-eval atlas classes                       # what the classes mean
+uv run flutterfly-eval atlas --archive-dir ../archive summary
+uv run flutterfly-eval atlas --archive-dir ../archive query --class glider --class differentiated
+uv run flutterfly-eval atlas --archive-dir ../archive show 42   # one structure in full
+uv run flutterfly-eval atlas --archive-dir ../archive export 7 --observation 42 --out ../recipes/glider
+cargo run --release -p sim-server -- run --preset ../recipes/glider/preset.json \
+  --genome ../recipes/glider/genome.json --ticks 1600 --out-dir /tmp/glider   # grow it again
+```
+
+`query` counts in how many seeds a recipe grew a structure with all the named classes, and ranks
+by the lower end of the 95 % confidence interval, so 3 of 3 seeds beat 1 of 1. A recipe counts as
+confirmed at 3 of 3. Today sweeps try every recipe on one seed only, so expect `1/1` until
+confirmation runs exist. After changing a threshold in `taxonomy.py`, `atlas reclassify`
+re-labels the stored structures without simulating anything. The genome of an export can also be
+loaded into a running world with the dashboard's genome **Import**.
+
 ## Showcase report
 
 `report` writes one HTML file without scripts (`report.py`): key figures, the PCA atlas, the latest

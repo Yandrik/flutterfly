@@ -1,6 +1,6 @@
 # Behaviour Classification & Genome Atlas — Feature Specification
 
-> **Status:** Draft v0.1 (2026-12-13)
+> **Status:** Draft v0.2 (2026-12-13). Implemented so far: the descriptor without fission/fusion and the burst (§5), rule taxonomy v1 (§6.1), atlas storage and the sweep hook (§7), `atlas` CLI (§9.1). See §12.
 > **Scope:** `yannik/` (`sim-core`, `sim-server`, `evaluator/`, `dashboard/`)
 > **Builds on:** [spec.md](spec.md) §7 (evaluation & discovery), [README.md](README.md) (several genomes, tissue identity)
 
@@ -39,8 +39,8 @@ Search stays strictly in the outer loop. Behaviour classes choose which genomes 
 | Term | Definition |
 |---|---|
 | **Genome** | A `WorldGenome` (`genome.json`, format v2): shared RNN + identity maps + adhesion matrix. Identified by `genome_hash` = SHA-256 of the canonical weight bytes plus shape (the hash `sim-server` already writes to checkpoint meta). |
-| **Recipe** | The unit the atlas makes claims about: `(genome_hash, physics_hash, rnn_shape, shader_hash)`. `physics_hash` hashes the `SimConfig` fields that change dynamics, excluding `seed`, `grid_size`, `target_pop` and founder counts, which are *conditions* (below). A genome without its physics is not reproducible, so the atlas never stores one without the other. |
-| **Conditions** | `seed`, world size (`grid_size`, `target_pop`), `init_mode`, founder count, number of co-resident genomes. Recorded per observation so reliability can be broken down by them. |
+| **Recipe** | The unit the atlas makes claims about: `(genome_hash, physics_hash)`; the genome hash covers the network shape. `physics_hash` hashes the `SimConfig` fields that change dynamics, excluding `seed`, `grid_size`, `target_pop`, `init_mode` and founder counts, which are *conditions* (below). The shader hash is recorded per trial as a condition too: early-stopped trials have no checkpoint to read it from, and keying recipes on it would split one recipe in two depending on how its runs ended. A genome without its physics is not reproducible, so the atlas never stores one without the other. |
+| **Conditions** | `seed`, world size (`grid_size`, `target_pop`), `init_mode`, founder count, number of co-resident genomes, shader hash, GPU. Recorded per observation so reliability can be broken down by them. |
 | **Structure** | One tracked component (`TrackedROI`) that passes the coherence gate, now carrying a genome attribution. |
 | **Behaviour descriptor** | Fixed-length numeric vector describing a structure (§5). Versioned (`descriptor_version`). |
 | **Behaviour class** | A named label from the taxonomy (§6). Multi-label: a structure can be `glider` + `bilateral` + `differentiated`. Versioned (`taxonomy_version`). |
@@ -161,7 +161,7 @@ archive[-tag][-nN]/
   archive.json            # unchanged: novelty archive for the scatter atlas
   atlas/
     atlas.sqlite          # source of truth (WAL mode, one writer, many readers)
-    genomes/<hash[:2]>/<hash>.json.zst   # content-addressed, deduplicated
+    genomes/<hash[:2]>/<hash>.json.gz    # content-addressed, deduplicated (gzip: standard library)
     specimens/<obs_id>.flsp              # optional, best structures per (recipe, class)
     media/<obs_id>_strip.png             # motion strip of stored representatives
     atlas_index.json      # compact export served to the dashboard
@@ -174,10 +174,11 @@ SQLite keeps it a single file, needs no server, is in the Python standard librar
 ```sql
 genome(hash PK, rnn_hidden, rnn_fan_in, format_version, bytes, first_seen_ms,
        parent_hash NULL, parent_b_hash NULL, op)          -- genealogy: mutate / crossover / random / import
-recipe(id PK, genome_hash FK, physics_hash, physics_json, shader_hash,
-       UNIQUE(genome_hash, physics_hash, shader_hash))
-trial(exp_id PK, sweep_tag, mode,                          -- sweep / screen / confirm / manual
-      seed, grid_size, target_pop, init_mode, num_genomes, ticks, adapter_name, created_ms)
+recipe(id PK, genome_hash FK, physics_hash, physics_json,
+       UNIQUE(genome_hash, physics_hash))
+trial(exp_id PK, mode, status,                             -- mode: sweep / screen / confirm / manual
+      seed, grid_size, target_pop, init_mode, num_genomes, ticks, adapter_name, shader_hash,
+      config_json, created_ms)
 trial_genome(exp_id FK, slot, recipe_id FK, final_share)   -- which recipe ran in which slot
 observation(id PK, exp_id FK, recipe_id FK NULL, slot, context,   -- context: solo / shared / chimera
             track_json, descriptor BLOB, descriptor_version,
@@ -191,7 +192,7 @@ label(obs_id FK, class, author, created_ms)                -- human ground truth
 
 ### 7.3 Retention
 
-- **Genomes:** every genome that ran in a trial reaching Tier 1 is stored (a 16-neuron genome is a few KiB; a 4096-neuron one about 2 MiB before zstd). Genomes from early-stopped trials are stored only as hash + genealogy, so negative results ("this mutation killed it") still count without the bytes. A size cap (`--atlas-max-gib`, default 20) evicts weights of recipes with no confident class first.
+- **Genomes:** every genome that ran in a trial reaching Tier 1 is stored (a 16-neuron genome is a few KiB; a 4096-neuron one about 2 MiB before compression). Genomes from early-stopped trials are stored only as hash + genealogy, so negative results ("this mutation killed it") still count without the bytes. A size cap (`--atlas-max-gib`, default 20) evicts weights of recipes with no confident class first.
 - **Observations:** all gated structures, not just the top 4 that get crops. Descriptor rows are ~300 bytes.
 - **Media & specimens:** only for the top `k` (default 3) observations per (recipe, class) by confidence, and for the top 50 per class atlas-wide.
 
@@ -206,7 +207,7 @@ A single seed proves little. The atlas separates **seen** from **confirmed**:
 1. **Seen:** the recipe produced class K once (any context).
 2. **Confirm queue:** a recipe is queued when it produces a confident K (`confidence ≥ 0.6`) that is rare in the atlas or better than that class's current best on a class-specific quality (e.g. `speed` for gliders, `fission_count` for replicators, `butterfly_score` for `butterfly`).
 3. **Confirmation runs:** `confirm_seeds` (default 3) fresh seeds, single-genome, at `--fast` length and the sweep's world size. Workers take them interleaved with normal trials (default share 25 % of trials).
-4. **Reliability:** Wilson 95 % lower bound of `seeds_hit / seeds_tested`. A recipe is **confirmed for K** at `reliability_lb ≥ 0.5`.
+4. **Reliability:** Wilson 95 % lower bound of `seeds_hit / seeds_tested`. A recipe is **confirmed for K** at `reliability_lb ≥ 0.4`, which 3 hits in 3 seeds reach (0.44) and 2 in 3 do not (0.21).
 5. **Transfer check (optional):** confirmed recipes for which a hero world is requested are also run once at the larger size; success is recorded as a condition-specific observation, so the atlas learns which behaviours survive scaling.
 
 ---
@@ -290,15 +291,15 @@ The live view gains **Physics → Cell colour → Genome** (exists) plus an over
 
 ## 12. Milestones
 
-| # | Deliverable | Depends on |
-|---|---|---|
-| **M1** | `FLM2` planes, genome purity + genome-aware linking in `roi.py`, chimera tracks. Lineage only for legacy worlds. | — |
-| **M2** | Fission/fusion linking, behaviour burst, descriptor (§5), rule taxonomy v1 (§6.1), synthetic tests. | M1 |
-| **M3** | `atlas.sqlite` + content-addressed genomes; every sweep trial writes observations; `atlas summary/query/export/reclassify`. | M2 |
-| **M4** | Confirm queue & reliability (§8); `--recipe` for `start_flutterfly.sh`, `run` and `breed-hero`; specimens for top observations. | M3 |
-| **M5** | Dashboard Behaviours tab with recipe cards and Grow / Import / Plant. | M3 (M4 for reliability) |
-| **M6** | `screen` mode with 16 genomes per world; `target` and quality-diversity proposal modes. | M4 |
-| **M7** | Clustering, unnamed clusters, labelling, prototype classes, ground-truth gate. | M5 |
+| # | Deliverable | Depends on | State |
+|---|---|---|---|
+| **M1** | `FLM2` planes, genome purity + genome-aware linking in `roi.py`, chimera tracks. Lineage only for legacy worlds. | — | The genome plane is being added by the structure-detection work; `behavior.py` already reads `dominant_genome` when a map has it. |
+| **M2** | Fission/fusion linking, behaviour burst, descriptor (§5), rule taxonomy v1 (§6.1), synthetic tests. | M1 | Descriptor, taxonomy and synthetic tests done (`behavior.py`, `taxonomy.py`). Open: fission/fusion (`replicator` cannot fire yet), burst, identity plane (tissue types come from display colour). |
+| **M3** | `atlas.sqlite` + content-addressed genomes; every sweep trial writes observations; `atlas summary/query/export/reclassify`. | M2 | Done (`atlas.py`, `atlas` CLI, also `show` and `classes`). Open: size cap, media and specimens per observation, `atlas_index.json`. |
+| **M4** | Confirm queue & reliability (§8); `--recipe` for `start_flutterfly.sh`, `run` and `breed-hero`; specimens for top observations. | M3 | Reliability scoring done; confirmation runs open. |
+| **M5** | Dashboard Behaviours tab with recipe cards and Grow / Import / Plant. | M3 (M4 for reliability) | Open |
+| **M6** | `screen` mode with 16 genomes per world; `target` and quality-diversity proposal modes. | M4 | Open |
+| **M7** | Clustering, unnamed clusters, labelling, prototype classes, ground-truth gate. | M5 | Open |
 
 M1–M3 already pay off on their own: sweeps stop throwing away genomes and behaviours, even before search uses them.
 
