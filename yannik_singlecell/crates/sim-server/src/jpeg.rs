@@ -23,7 +23,13 @@ pub fn encode_rgba(rgba: &[u8], width: u16, height: u16, quality: u8) -> Result<
     encode_strips(rgba, width, height, quality, threads.clamp(1, MAX_THREADS))
 }
 
-fn encode_strips(rgba: &[u8], width: u16, height: u16, quality: u8, strips: usize) -> Result<Vec<u8>> {
+fn encode_strips(
+    rgba: &[u8],
+    width: u16,
+    height: u16,
+    quality: u8,
+    strips: usize,
+) -> Result<Vec<u8>> {
     let row = usize::from(width) * 4;
     ensure!(
         width > 0 && height > 0 && rgba.len() == row * usize::from(height),
@@ -99,7 +105,12 @@ mod tests {
 
     #[test]
     fn strips_join_into_the_same_file_as_one_encoder_with_restarts() {
-        for (w, h, strips) in [(64u16, 160u16, 3), (70, 333, 16), (1920, 1080, 16), (16, 8, 4)] {
+        for (w, h, strips) in [
+            (64u16, 160u16, 3),
+            (70, 333, 16),
+            (1920, 1080, 16),
+            (16, 8, 4),
+        ] {
             let mut x = 7u32;
             let rgba: Vec<u8> = (0..usize::from(w) * usize::from(h) * 4)
                 .map(|i| {

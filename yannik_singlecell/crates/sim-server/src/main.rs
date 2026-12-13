@@ -31,8 +31,8 @@ use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
 
 use crate::protocol::{
-    ClientMessage, NetworkArgs, ServerMessage, builtin_presets, list_checkpoints, pack_binary_frame,
-    resolve_preset,
+    ClientMessage, NetworkArgs, ServerMessage, builtin_presets, list_checkpoints,
+    pack_binary_frame, resolve_preset,
 };
 use crate::sweep::{Steer, StopRequest, SweepManager, SweepRequest};
 use crate::synthetic::{generate_synthetic_suite, render_crops_batch};
@@ -452,7 +452,9 @@ fn detect_dashboard_dir(explicit: Option<PathBuf>) -> Option<PathBuf> {
         PathBuf::from("dashboard/dist"),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dashboard/dist"),
     ];
-    candidates.into_iter().find(|p| p.join("index.html").is_file())
+    candidates
+        .into_iter()
+        .find(|p| p.join("index.html").is_file())
 }
 
 async fn api_gpus(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -507,9 +509,12 @@ async fn api_archive_media(
     // Reject path traversal cleanly
     let rel = std::path::Path::new(&rel_path);
     if rel.is_absolute()
-        || rel
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::RootDir
+            )
+        })
     {
         return (StatusCode::BAD_REQUEST, "Invalid media path").into_response();
     }
@@ -535,12 +540,14 @@ async fn api_archive_media(
 }
 
 fn api_error(status: StatusCode, message: impl ToString) -> Response {
-    (status, axum::Json(serde_json::json!({ "error": message.to_string() }))).into_response()
+    (
+        status,
+        axum::Json(serde_json::json!({ "error": message.to_string() })),
+    )
+        .into_response()
 }
 
-async fn api_sweep(
-    State(state): State<Arc<AppState>>,
-) -> Response {
+async fn api_sweep(State(state): State<Arc<AppState>>) -> Response {
     let sweeps = state.sweeps.clone();
     match tokio::task::spawn_blocking(move || sweeps.status()).await {
         Ok(status) => axum::Json(status).into_response(),
@@ -603,11 +610,17 @@ async fn api_video_start(
         return api_error(StatusCode::BAD_REQUEST, e);
     }
     let Some(worker) = state.workers.get(&request.gpu_id) else {
-        return api_error(StatusCode::NOT_FOUND, format!("Unknown GPU {}", request.gpu_id));
+        return api_error(
+            StatusCode::NOT_FOUND,
+            format!("Unknown GPU {}", request.gpu_id),
+        );
     };
     let (reply_tx, reply_rx) = oneshot::channel();
     let from_start = request.from_start;
-    let _ = worker.cmd_tx.send(WorkerCommand::CaptureScene { from_start, reply_tx });
+    let _ = worker.cmd_tx.send(WorkerCommand::CaptureScene {
+        from_start,
+        reply_tx,
+    });
     let Ok(scene) = reply_rx.await else {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "GPU worker offline");
     };
@@ -628,19 +641,23 @@ async fn api_video_cancel(Path(id): Path<u32>, State(state): State<Arc<AppState>
     axum::Json(state.videos.status()).into_response()
 }
 
-async fn api_video_delete(Path(name): Path<String>, State(state): State<Arc<AppState>>) -> Response {
+async fn api_video_delete(
+    Path(name): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
     match state.videos.delete(&name) {
         Ok(()) => axum::Json(state.videos.status()).into_response(),
         Err(e) => api_error(StatusCode::NOT_FOUND, format!("{e:#}")),
     }
 }
 
-async fn api_eval_map(
-    Path(gpu_id): Path<usize>,
-    State(state): State<Arc<AppState>>,
-) -> Response {
+async fn api_eval_map(Path(gpu_id): Path<usize>, State(state): State<Arc<AppState>>) -> Response {
     let Some(worker) = state.workers.get(&gpu_id) else {
-        return (StatusCode::NOT_FOUND, format!("Unknown GPU worker {gpu_id}")).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            format!("Unknown GPU worker {gpu_id}"),
+        )
+            .into_response();
     };
     let (tx, rx) = oneshot::channel();
     if worker
@@ -671,7 +688,11 @@ async fn ws_gpu(
     ws: WebSocketUpgrade,
 ) -> Response {
     let Some(worker) = state.workers.get(&gpu_id).cloned() else {
-        return (StatusCode::NOT_FOUND, format!("Unknown GPU worker {gpu_id}")).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            format!("Unknown GPU worker {gpu_id}"),
+        )
+            .into_response();
     };
     ws.on_upgrade(move |socket| handle_ws_session(socket, worker))
 }
@@ -690,7 +711,10 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
 
     // Immediately send latest telemetry snapshot (and crafting tree) on connect so UI populates
     // without delay.
-    for msg in [worker.latest_telemetry(), worker.latest_crafting_tree()].into_iter().flatten() {
+    for msg in [worker.latest_telemetry(), worker.latest_crafting_tree()]
+        .into_iter()
+        .flatten()
+    {
         if let Ok(text) = serde_json::to_string(&msg) {
             let _ = ws_tx.send(Message::Text(text.into())).await;
         }
@@ -844,8 +868,9 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,naga=warn,wgpu_core=warn,wgpu_hal=warn")),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("info,naga=warn,wgpu_core=warn,wgpu_hal=warn")
+            }),
         )
         .init();
 

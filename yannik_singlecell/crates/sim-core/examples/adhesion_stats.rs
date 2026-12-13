@@ -24,10 +24,13 @@ fn main() -> Result<()> {
     let size = cfg.grid_size as f32;
     let dc = cfg.cell_diameter_texels;
     let reach = cfg.adhesion_range;
-    let live: Vec<usize> =
-        (0..state.cells.len()).filter(|&i| state.cells[i].flags_color >> 24 & 1 == 1).collect();
+    let live: Vec<usize> = (0..state.cells.len())
+        .filter(|&i| state.cells[i].flags_color >> 24 & 1 == 1)
+        .collect();
     let show = |slot: usize| -> [f32; 4] {
-        state.adhesion[slot].to_le_bytes().map(|b| (b as i8 as f32 / 127.0).max(-1.0))
+        state.adhesion[slot]
+            .to_le_bytes()
+            .map(|b| (b as i8 as f32 / 127.0).max(-1.0))
     };
 
     // Buckets one reach wide.
@@ -65,8 +68,9 @@ fn main() -> Result<()> {
                     if s < reach {
                         count += 1;
                         let b = show(j);
-                        let affinity = (cfg.adhesion_base + a[0] * b[0] + a[1] * b[1] + a[2] * b[2])
-                            .clamp(-1.0, 1.0);
+                        let affinity =
+                            (cfg.adhesion_base + a[0] * b[0] + a[1] * b[1] + a[2] * b[2])
+                                .clamp(-1.0, 1.0);
                         affinity_sum += affinity as f64;
                         grip_sum += (cfg.adhesion_strength * affinity) as f64;
                         affinity_hist[(((affinity + 1.0) / 0.25) as usize).min(7)] += 1;
@@ -82,9 +86,17 @@ fn main() -> Result<()> {
 
     let n = live.len() as f32;
     let percent = |hist: &[u32]| -> String {
-        hist.iter().map(|&c| format!("{:4.1}", 100.0 * c as f32 / n)).collect::<Vec<_>>().join(" ")
+        hist.iter()
+            .map(|&c| format!("{:4.1}", 100.0 * c as f32 / n))
+            .collect::<Vec<_>>()
+            .join(" ")
     };
-    println!("{}: tick {} live {} dc {dc} reach {reach}", path.display(), meta.tick, live.len());
+    println!(
+        "{}: tick {} live {} dc {dc} reach {reach}",
+        path.display(),
+        meta.tick,
+        live.len()
+    );
     println!("nearest neighbour, % of cells, 0.1 dc steps from 0.4 (last = further):");
     println!("  {}", percent(&nearest_hist));
     println!("neighbours within reach, % of cells, 0 1 2 .. 9+:");

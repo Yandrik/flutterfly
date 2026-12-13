@@ -59,10 +59,19 @@ const COMPOSITE: usize = 5;
 /// `(file name, embedded source)`, indexed by the constants above.
 const EMBEDDED_SHADERS: [(&str, &str); 6] = [
     ("macro_lod.wgsl", include_str!("../shaders/macro_lod.wgsl")),
-    ("voronoi_splat.wgsl", include_str!("../shaders/voronoi_splat.wgsl")),
-    ("voronoi_shade.wgsl", include_str!("../shaders/voronoi_shade.wgsl")),
+    (
+        "voronoi_splat.wgsl",
+        include_str!("../shaders/voronoi_splat.wgsl"),
+    ),
+    (
+        "voronoi_shade.wgsl",
+        include_str!("../shaders/voronoi_shade.wgsl"),
+    ),
     ("bloom.wgsl", include_str!("../shaders/bloom.wgsl")),
-    ("field_contours.wgsl", include_str!("../shaders/field_contours.wgsl")),
+    (
+        "field_contours.wgsl",
+        include_str!("../shaders/field_contours.wgsl"),
+    ),
     ("composite.wgsl", include_str!("../shaders/composite.wgsl")),
 ];
 
@@ -153,9 +162,17 @@ impl Layouts {
             ),
             bright: layout(
                 "bloom bright",
-                &[uniform(S::FRAGMENT), sampler, texture(2, filtered), texture(3, filtered)],
+                &[
+                    uniform(S::FRAGMENT),
+                    sampler,
+                    texture(2, filtered),
+                    texture(3, filtered),
+                ],
             ),
-            blur: layout("bloom blur", &[uniform(S::FRAGMENT), sampler, texture(4, filtered)]),
+            blur: layout(
+                "bloom blur",
+                &[uniform(S::FRAGMENT), sampler, texture(4, filtered)],
+            ),
             contours: layout(
                 "field contours",
                 &[
@@ -281,7 +298,10 @@ impl Pipelines {
         };
         let additive = [Some(wgpu::ColorTargetState {
             format: HDR_FORMAT,
-            blend: Some(wgpu::BlendState { color: add, alpha: add }),
+            blend: Some(wgpu::BlendState {
+                color: add,
+                alpha: add,
+            }),
             write_mask: wgpu::ColorWrites::ALL,
         })];
         let nearest_wins = wgpu::DepthStencilState {
@@ -292,7 +312,11 @@ impl Pipelines {
             bias: Default::default(),
         };
         // *Srgb attachments encode in hardware; everything else is encoded in the shader.
-        let target_entry = if target_format.is_srgb() { "fs_linear" } else { "fs_srgb" };
+        let target_entry = if target_format.is_srgb() {
+            "fs_linear"
+        } else {
+            "fs_srgb"
+        };
         let offscreen = [opaque(OFFSCREEN_FORMAT)];
 
         Self {
@@ -361,15 +385,27 @@ struct Targets {
 impl Targets {
     fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let texture = |label, w, h, format, extra| {
-            create_target(device, label, w, h, format, wgpu::TextureUsages::TEXTURE_BINDING | extra)
+            create_target(
+                device,
+                label,
+                w,
+                h,
+                format,
+                wgpu::TextureUsages::TEXTURE_BINDING | extra,
+            )
         };
         let view = |label, w, h, format| {
             texture(label, w, h, format, wgpu::TextureUsages::empty())
                 .create_view(&Default::default())
         };
         let (half_w, half_h) = (width.div_ceil(2), height.div_ceil(2));
-        let voronoi_id_texture =
-            texture("voronoi_id", width, height, ID_FORMAT, wgpu::TextureUsages::COPY_SRC);
+        let voronoi_id_texture = texture(
+            "voronoi_id",
+            width,
+            height,
+            ID_FORMAT,
+            wgpu::TextureUsages::COPY_SRC,
+        );
         Self {
             width,
             height,
@@ -548,12 +584,18 @@ impl SimRenderer {
                     rows_per_image: None,
                 },
             },
-            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
         );
         self.queue.submit([encoder.finish()]);
 
         let id = self
-            .read_buffer(&staging, |bytes| bytemuck::pod_read_unaligned::<u32>(&bytes[..4]))
+            .read_buffer(&staging, |bytes| {
+                bytemuck::pod_read_unaligned::<u32>(&bytes[..4])
+            })
             .inspect_err(|err| tracing::warn!("cell pick readback failed: {err}"))
             .ok()?;
         id.checked_sub(1)
@@ -572,7 +614,10 @@ impl SimRenderer {
         }
         let n = RANGE_SAMPLES;
         let camera = CameraState::centered(resources.config.grid_size);
-        let cfg = RenderConfig { field_view: field, ..RenderConfig::default() };
+        let cfg = RenderConfig {
+            field_view: field,
+            ..RenderConfig::default()
+        };
         let uniforms = self.upload_uniforms(&frame_uniforms(resources, &camera, &cfg, (n, n), 1));
         let usage = wgpu::TextureUsages::COPY_SRC;
         let target = create_target(&self.device, "field range", n, n, RANGE_FORMAT, usage);
@@ -696,7 +741,11 @@ impl SimRenderer {
             &mut encoder,
             &offscreen.targets,
             &offscreen.output.create_view(&Default::default()),
-            if supersample == 2 { Output::OffscreenBox2x } else { Output::Offscreen },
+            if supersample == 2 {
+                Output::OffscreenBox2x
+            } else {
+                Output::Offscreen
+            },
             resources,
             camera,
             render_cfg,
@@ -760,9 +809,11 @@ impl SimRenderer {
         read: impl FnOnce(&[u8]) -> T,
     ) -> Result<T, RenderError> {
         let (tx, rx) = std::sync::mpsc::channel();
-        buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
         self.device.poll(wgpu::Maintain::Wait);
         rx.recv()
             .map_err(|err| RenderError::Other(format!("buffer map callback lost: {err}")))?
@@ -775,11 +826,12 @@ impl SimRenderer {
     /// A fresh buffer per frame: several frames/picks can be recorded before any is submitted
     /// without overwriting each other's uniforms.
     fn upload_uniforms(&self, frame: &FrameUniforms) -> wgpu::Buffer {
-        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("frame uniforms"),
-            contents: bytemuck::bytes_of(frame),
-            usage: wgpu::BufferUsages::UNIFORM,
-        })
+        self.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("frame uniforms"),
+                contents: bytemuck::bytes_of(frame),
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
     }
 
     fn bind_group(
@@ -841,7 +893,11 @@ impl SimRenderer {
     ) {
         use wgpu::BindingResource::{Sampler, TextureView};
 
-        let px_scale = if matches!(output, Output::OffscreenBox2x) { 2 } else { 1 };
+        let px_scale = if matches!(output, Output::OffscreenBox2x) {
+            2
+        } else {
+            1
+        };
         let size = (targets.width, targets.height);
         let frame = frame_uniforms(resources, camera, render_cfg, size, px_scale);
         let uniforms = self.upload_uniforms(&frame);
@@ -869,7 +925,13 @@ impl SimRenderer {
                 ],
             );
             let view = &targets.voronoi_hdr;
-            fullscreen(encoder, "voronoi_shade", view, &self.pipelines.voronoi_shade, &group);
+            fullscreen(
+                encoder,
+                "voronoi_shade",
+                view,
+                &self.pipelines.voronoi_shade,
+                &group,
+            );
         }
 
         if render_cfg.mode != RenderMode::Brightfield && render_cfg.bloom_strength > BLEND_EPS {
@@ -918,11 +980,18 @@ impl SimRenderer {
                 (4, TextureView(&targets.contour)),
                 (5, TextureView(&targets.bloom_a)),
                 // A single word tells composite to skip pellet sampling in baseline worlds.
-                (6, wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: resources.food_buffer,
-                    offset: 0,
-                    size: if resources.config.food_particles { None } else { wgpu::BufferSize::new(4) },
-                })),
+                (
+                    6,
+                    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: resources.food_buffer,
+                        offset: 0,
+                        size: if resources.config.food_particles {
+                            None
+                        } else {
+                            wgpu::BufferSize::new(4)
+                        },
+                    }),
+                ),
             ],
         );
         let pipeline = match output {
@@ -1061,7 +1130,9 @@ fn draw_cells(
     let period_px = u.world_size * pixels_per_world(frame);
     let images_x = images_along_axis(u.viewport_w, splat_half_px, period_px);
     let images_y = images_along_axis(u.viewport_h, splat_half_px, period_px);
-    let slots = u.max_cells.min((resources.cells_buffer.size() / size_of::<Cell>() as u64) as u32);
+    let slots = u
+        .max_cells
+        .min((resources.cells_buffer.size() / size_of::<Cell>() as u64) as u32);
     for y in 0..images_y {
         for x in 0..images_x {
             let first = (y * IMAGE_STRIDE + x) * u.max_cells;
@@ -1129,7 +1200,11 @@ fn create_target(
 ) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -1202,11 +1277,13 @@ mod tests {
             cells[CENTER_SLOT] = cell([32.0, 32.0], 0.0, 1.0);
             // Dead cells must be ignored even when they sit on top of a live one.
             cells[CENTER_SLOT + 1].pos = [32.0, 32.0];
-            let cells = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytemuck::cast_slice(&cells),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
+            let cells = gpu
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: None,
+                    contents: bytemuck::cast_slice(&cells),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
             let fields = [G, G, G / 2, G / 8].map(|n| {
                 create_target(
                     &gpu.device,
@@ -1217,14 +1294,23 @@ mod tests {
                     wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 )
             });
-            let views = fields.each_ref().map(|t| t.create_view(&Default::default()));
+            let views = fields
+                .each_ref()
+                .map(|t| t.create_view(&Default::default()));
             let food = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("test food"),
                 size: u64::from(G * G) * 4,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            Some(Self { gpu, config, cells, food, fields, views })
+            Some(Self {
+                gpu,
+                config,
+                cells,
+                food,
+                fields,
+                views,
+            })
         }
 
         fn resources(&self) -> SimResources<'_> {
@@ -1261,7 +1347,14 @@ mod tests {
         }
 
         fn renderer(&self, format: wgpu::TextureFormat, w: u32, h: u32) -> SimRenderer {
-            SimRenderer::new(self.gpu.device.clone(), self.gpu.queue.clone(), format, w, h).unwrap()
+            SimRenderer::new(
+                self.gpu.device.clone(),
+                self.gpu.queue.clone(),
+                format,
+                w,
+                h,
+            )
+            .unwrap()
         }
     }
 
@@ -1286,7 +1379,11 @@ mod tests {
         let camera = |s| block(s, "struct Cell {", "\nstruct VsOut");
         assert_eq!(
             camera(VORONOI_SPLAT).trim_end(),
-            camera(MACRO_LOD).split("// Smallest 1/e^2").next().unwrap().trim_end()
+            camera(MACRO_LOD)
+                .split("// Smallest 1/e^2")
+                .next()
+                .unwrap()
+                .trim_end()
         );
     }
 
@@ -1310,7 +1407,9 @@ mod tests {
         let mut renderer = world.renderer(wgpu::TextureFormat::Bgra8UnormSrgb, 960, 640);
         let camera = CameraState::centered(G);
         // Force a different internal size in between.
-        renderer.render_to_rgba8(&res, &camera, &cfg, 50, 70).unwrap();
+        renderer
+            .render_to_rgba8(&res, &camera, &cfg, 50, 70)
+            .unwrap();
         let mut pick = |x, y| renderer.pick_slot_at_pixel(&res, &camera, &cfg, x, y);
 
         assert_eq!(pick(480, 320), Some(CENTER_SLOT as u32));
@@ -1325,20 +1424,34 @@ mod tests {
 
     #[test]
     fn feeding_pellets_are_dim_grey_and_cross_texel_edges() {
-        let Some(mut world) = World::new() else { return };
+        let Some(mut world) = World::new() else {
+            return;
+        };
         world.config.food_particles = true;
         // Position the pellet just left of x=11. It must remain visible on both sides.
         let word = 512u32 | (15 << 10) | (127 << 16);
-        world.gpu.queue.write_buffer(&world.food, 4 * (10 * 64 + 10), &word.to_le_bytes());
+        world
+            .gpu
+            .queue
+            .write_buffer(&world.food, 4 * (10 * 64 + 10), &word.to_le_bytes());
         let mut renderer = world.renderer(wgpu::TextureFormat::Rgba8Unorm, 640, 640);
-        let image = renderer.render_to_rgba8(
-            &world.resources(), &CameraState::centered(G), &RenderConfig::default(), 640, 640,
-        ).unwrap();
+        let image = renderer
+            .render_to_rgba8(
+                &world.resources(),
+                &CameraState::centered(G),
+                &RenderConfig::default(),
+                640,
+                640,
+            )
+            .unwrap();
         for x in [109, 110] {
             let p = (105 * 640 + x) * 4;
             let rgb = &image[p..p + 3];
             assert!(rgb.iter().all(|v| (55..=100).contains(v)), "{rgb:?}");
-            assert!(rgb.iter().max().unwrap() - rgb.iter().min().unwrap() < 8, "{rgb:?}");
+            assert!(
+                rgb.iter().max().unwrap() - rgb.iter().min().unwrap() < 8,
+                "{rgb:?}"
+            );
         }
         let old_centre = (105 * 640 + 105) * 4;
         assert!(image[old_centre] < 40);
@@ -1351,10 +1464,20 @@ mod tests {
         let mut renderer = world.renderer(wgpu::TextureFormat::Rgba8Unorm, 64, 64);
         // 100 px rows are 400 B tight but 512 B padded.
         let (w, h) = (100, 60);
-        for mode in [RenderMode::StainedGlass, RenderMode::VoronoiDome, RenderMode::Brightfield] {
+        for mode in [
+            RenderMode::StainedGlass,
+            RenderMode::VoronoiDome,
+            RenderMode::Brightfield,
+        ] {
             for zoom in [1.0, 4.5, 8.0] {
-                let cfg = RenderConfig { mode, ..RenderConfig::default() };
-                let camera = CameraState { zoom, ..CameraState::centered(G) };
+                let cfg = RenderConfig {
+                    mode,
+                    ..RenderConfig::default()
+                };
+                let camera = CameraState {
+                    zoom,
+                    ..CameraState::centered(G)
+                };
                 for supersampled in [false, true] {
                     let image = if supersampled {
                         renderer.render_to_rgba8_supersampled(&res, &camera, &cfg, w, h)
@@ -1365,7 +1488,11 @@ mod tests {
                     let context = format!("{mode:?} zoom {zoom} ss {supersampled}");
                     assert_eq!(image.len(), (w * h * 4) as usize, "{context}");
                     let [r, g, b, a] = pixel(&image, w, 50, 30);
-                    assert!(g > r && g > b && a == 255, "{context}: centre {:?}", [r, g, b, a]);
+                    assert!(
+                        g > r && g > b && a == 255,
+                        "{context}: centre {:?}",
+                        [r, g, b, a]
+                    );
                     let background = pixel(&image, w, 50, 8);
                     if mode == RenderMode::Brightfield {
                         assert_eq!(background, [240, 242, 237, 255], "{context}");
@@ -1375,7 +1502,17 @@ mod tests {
                 }
             }
         }
-        assert!(renderer.render_to_rgba8(&res, &CameraState::default(), &RenderConfig::default(), 0, 8).is_err());
+        assert!(
+            renderer
+                .render_to_rgba8(
+                    &res,
+                    &CameraState::default(),
+                    &RenderConfig::default(),
+                    0,
+                    8
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -1384,7 +1521,11 @@ mod tests {
         let res = world.resources();
         let renderer = world.renderer(wgpu::TextureFormat::Rgba8Unorm, 64, 64);
         for field in FieldView::ALL {
-            assert_eq!(renderer.measure_field_range(&res, field).unwrap(), None, "{field:?}");
+            assert_eq!(
+                renderer.measure_field_range(&res, field).unwrap(),
+                None,
+                "{field:?}"
+            );
         }
         world.fill(0, |_, _| [1.0, 2.0, 91.0, 92.0]); // E, D_fine, momentum
         world.fill(1, |_, _| [3.0, -4.0, 5.0, 6.0]); // M0, M1, M2, corpses
@@ -1392,8 +1533,17 @@ mod tests {
         world.fill(3, |_, _| [10.0, -11.0, 94.0, 95.0]); // M6, M7, momentum
         use FieldView::*;
         for (field, expected) in [
-            (Energy, 1.0), (Density, 2.0), (M0, 3.0), (M1, 4.0), (M2, 5.0), (Corpse, 6.0),
-            (M3, 7.0), (M4, 8.0), (M5, 9.0), (M6, 10.0), (M7, 11.0),
+            (Energy, 1.0),
+            (Density, 2.0),
+            (M0, 3.0),
+            (M1, 4.0),
+            (M2, 5.0),
+            (Corpse, 6.0),
+            (M3, 7.0),
+            (M4, 8.0),
+            (M5, 9.0),
+            (M6, 10.0),
+            (M7, 11.0),
         ] {
             let range = renderer.measure_field_range(&res, field).unwrap().unwrap();
             assert!((range - expected).abs() < 1e-4, "{field:?}: {range}");
@@ -1401,7 +1551,9 @@ mod tests {
         assert_eq!(renderer.measure_field_range(&res, Off).unwrap(), None);
 
         // A lone spot covering under 1 % of the world still sets the scale.
-        world.fill(1, |x, y| [if x < 5 && y < 5 { 10.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
+        world.fill(1, |x, y| {
+            [if x < 5 && y < 5 { 10.0 } else { 0.0 }, 0.0, 0.0, 0.0]
+        });
         let range = renderer.measure_field_range(&res, M0).unwrap().unwrap();
         assert!((0.9..1.1).contains(&range), "{range}");
     }
@@ -1417,7 +1569,9 @@ mod tests {
             .unwrap();
 
         // M0: positive in the left half, negative in the right half.
-        world.fill(1, |x, _| [if x < G / 2 { 2.0 } else { -2.0 }, 0.0, 0.0, 0.0]);
+        world.fill(1, |x, _| {
+            [if x < G / 2 { 2.0 } else { -2.0 }, 0.0, 0.0, 0.0]
+        });
         let cfg = |field_view, field_opacity| RenderConfig {
             field_view,
             field_opacity,
@@ -1432,59 +1586,82 @@ mod tests {
         assert_eq!(pixel(&image, 64, 16, 8), [255, 217, 142, 255]);
         assert_eq!(pixel(&image, 64, 48, 8), [165, 220, 255, 255]);
         // Centred on the seam, the halves swap sides.
-        let seam = CameraState { cx: 0.0, cy: 32.0, zoom: 1.0 };
+        let seam = CameraState {
+            cx: 0.0,
+            cy: 32.0,
+            zoom: 1.0,
+        };
         let wrapped = render(&cfg(FieldView::M0, 1.0), &seam);
         assert_eq!(pixel(&wrapped, 64, 16, 8), [165, 220, 255, 255]);
         assert_eq!(pixel(&wrapped, 64, 48, 8), [255, 217, 142, 255]);
         // Contour settings do not matter while a field is shown.
-        let with_contours = RenderConfig { contours_enabled: true, ..cfg(FieldView::M0, 1.0) };
+        let with_contours = RenderConfig {
+            contours_enabled: true,
+            ..cfg(FieldView::M0, 1.0)
+        };
         assert_eq!(render(&with_contours, &camera), image);
 
         // At zero opacity only the desaturated green cell is left.
         let [r0, g0, b0, _] = pixel(&off, 64, 32, 32);
         let [r, g, b, _] = pixel(&render(&cfg(FieldView::M0, 0.0), &camera), 64, 32, 32);
         assert!(g > r && g > b, "keeps its hue: {:?}", [r, g, b]);
-        assert!(g - r.max(b) < g0 - r0.max(b0), "{:?} vs {:?}", [r, g, b], [r0, g0, b0]);
+        assert!(
+            g - r.max(b) < g0 - r0.max(b0),
+            "{:?} vs {:?}",
+            [r, g, b],
+            [r0, g0, b0]
+        );
     }
 
     #[test]
     fn srgb_and_unorm_targets_store_the_same_bytes() {
         let Some(world) = World::new() else { return };
         let res = world.resources();
-        let camera = CameraState { zoom: 8.0, ..CameraState::centered(G) };
-        let images = [wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::TextureFormat::Rgba8Unorm].map(
-            |format| {
-                let mut renderer = world.renderer(format, 64, 64);
-                let device = &world.gpu.device;
-                let usage = wgpu::TextureUsages::COPY_SRC;
-                let target = create_target(device, "target", 64, 64, format, usage);
-                let staging = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: None,
-                    size: 256 * 64,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                });
-                let mut encoder = renderer.create_encoder("test");
-                let view = target.create_view(&Default::default());
-                let cfg = RenderConfig::default();
-                renderer.render_to_view(&mut encoder, &view, &res, &camera, &cfg);
-                encoder.copy_texture_to_buffer(
-                    target.as_image_copy(),
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &staging,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(256),
-                            rows_per_image: None,
-                        },
+        let camera = CameraState {
+            zoom: 8.0,
+            ..CameraState::centered(G)
+        };
+        let images = [
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ]
+        .map(|format| {
+            let mut renderer = world.renderer(format, 64, 64);
+            let device = &world.gpu.device;
+            let usage = wgpu::TextureUsages::COPY_SRC;
+            let target = create_target(device, "target", 64, 64, format, usage);
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 256 * 64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = renderer.create_encoder("test");
+            let view = target.create_view(&Default::default());
+            let cfg = RenderConfig::default();
+            renderer.render_to_view(&mut encoder, &view, &res, &camera, &cfg);
+            encoder.copy_texture_to_buffer(
+                target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: None,
                     },
-                    target.size(),
-                );
-                renderer.queue.submit([encoder.finish()]);
-                renderer.read_buffer(&staging, |bytes| bytes.to_vec()).unwrap()
-            },
-        );
-        let max_diff = images[0].iter().zip(&images[1]).map(|(a, b)| a.abs_diff(*b)).max();
+                },
+                target.size(),
+            );
+            renderer.queue.submit([encoder.finish()]);
+            renderer
+                .read_buffer(&staging, |bytes| bytes.to_vec())
+                .unwrap()
+        });
+        let max_diff = images[0]
+            .iter()
+            .zip(&images[1])
+            .map(|(a, b)| a.abs_diff(*b))
+            .max();
         assert!(max_diff.unwrap() <= 1, "max difference {max_diff:?}");
     }
 
@@ -1496,7 +1673,9 @@ mod tests {
         let camera = CameraState::centered(G);
         let cfg = RenderConfig::default();
         let hash = renderer.shader_hash();
-        let before = renderer.render_to_rgba8(&res, &camera, &cfg, 64, 64).unwrap();
+        let before = renderer
+            .render_to_rgba8(&res, &camera, &cfg, 64, 64)
+            .unwrap();
 
         let dir = std::env::temp_dir().join(format!("sim-renderer-reload-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1511,15 +1690,32 @@ mod tests {
         for source in broken {
             std::fs::write(dir.join("composite.wgsl"), source).unwrap();
             let err = renderer.reload_shaders_from_dir(&dir).unwrap_err();
-            assert!(matches!(err.downcast_ref(), Some(RenderError::ShaderValidation(_))), "{err}");
+            assert!(
+                matches!(err.downcast_ref(), Some(RenderError::ShaderValidation(_))),
+                "{err}"
+            );
             assert_eq!(renderer.shader_hash(), hash);
-            assert_eq!(renderer.render_to_rgba8(&res, &camera, &cfg, 64, 64).unwrap(), before);
+            assert_eq!(
+                renderer
+                    .render_to_rgba8(&res, &camera, &cfg, 64, 64)
+                    .unwrap(),
+                before
+            );
         }
 
-        std::fs::write(dir.join("composite.wgsl"), format!("{composite}\n// edited\n")).unwrap();
+        std::fs::write(
+            dir.join("composite.wgsl"),
+            format!("{composite}\n// edited\n"),
+        )
+        .unwrap();
         renderer.reload_shaders_from_dir(&dir).unwrap();
         assert_ne!(renderer.shader_hash(), hash);
-        assert_eq!(renderer.render_to_rgba8(&res, &camera, &cfg, 64, 64).unwrap(), before);
+        assert_eq!(
+            renderer
+                .render_to_rgba8(&res, &camera, &cfg, 64, 64)
+                .unwrap(),
+            before
+        );
 
         std::fs::remove_file(dir.join("bloom.wgsl")).unwrap();
         assert!(renderer.reload_shaders_from_dir(&dir).is_err());

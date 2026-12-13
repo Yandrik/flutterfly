@@ -17,9 +17,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::config::SimConfig;
+use crate::crafting::{CraftingTree, MAX_ITEMS, MaterialCounter, MaterialStats};
 use crate::engine::{EngineState, SimEngine};
 use crate::layout::{
-    ALIVE_BIT, CELL_HIDDEN, Cell, SimStats, fresh_cell_id, hsv_to_rgb, pack_flags_color, pack2x16snorm, pcg4d,
+    ALIVE_BIT, CELL_HIDDEN, Cell, SimStats, fresh_cell_id, hsv_to_rgb, pack_flags_color,
+    pack2x16snorm, pcg4d,
 };
 use crate::rnn::RnnShape;
 
@@ -57,6 +59,9 @@ pub struct RnnMeta {
     /// so banks without materials are written exactly as before.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub enzymes: bool,
+    /// Phase-2 inputs and outputs. Missing means the phase-1 enzyme-only layout.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub materials_io: bool,
 }
 
 impl Default for RnnMeta {
@@ -71,13 +76,16 @@ impl From<RnnShape> for RnnMeta {
             rnn_hidden: shape.hidden(),
             rnn_fan_in: shape.fan_in(),
             enzymes: shape.enzymes(),
+            materials_io: shape.materials_io(),
         }
     }
 }
 
 impl RnnMeta {
     fn shape(self) -> Result<RnnShape> {
-        Ok(RnnShape::new(self.rnn_hidden, self.rnn_fan_in)?.with_enzymes(self.enzymes))
+        Ok(RnnShape::new(self.rnn_hidden, self.rnn_fan_in)?
+            .with_enzymes(self.enzymes)
+            .with_materials(self.materials_io))
     }
 }
 
@@ -97,6 +105,9 @@ pub struct CheckpointMeta {
     pub render_shader_hash: String,
     pub state_hash: String,
     pub created_unix_ms: u64,
+    /// Full records keep a world's generated tree stable across generator changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<CraftingTree>,
     /// Always names the fan-in explicitly, so that files outlive changes of the default.
     #[serde(deserialize_with = "config_with_fan_in")]
     pub config: SimConfig,
@@ -236,7 +247,11 @@ fn read_header<M: DeserializeOwned>(reader: &mut impl Read, magic: [u8; 4]) -> R
     reader.read_exact(&mut json).context("truncated metadata")?;
     let Version { format_version } =
         serde_json::from_slice(&json).context("corrupt metadata JSON")?;
-    let latest = if magic == CHECKPOINT_MAGIC { CHECKPOINT_VERSION } else { GENOME_VERSION };
+    let latest = if magic == CHECKPOINT_MAGIC {
+        CHECKPOINT_VERSION
+    } else {
+        GENOME_VERSION
+    };
     ensure!(
         (1..=latest).contains(&format_version),
         "unsupported format version {format_version} (expected 1..={latest})"
@@ -306,6 +321,7 @@ pub fn capture_checkpoint(
     let compute_shader_hash = engine.shader_hash();
     let adapter_name = adapter_name.to_owned();
     let render_shader_hash = render_shader_hash.to_owned();
+    let tree = engine.crafting_tree().cloned();
     let created = SystemTime::now();
     move |path| {
         let format_version = CHECKPOINT_VERSION;
@@ -321,11 +337,12 @@ pub fn capture_checkpoint(
             adapter_name,
             compute_shader_hash,
             render_shader_hash,
-            state_hash: state_hash(&state, format_version, food),
+            state_hash: state_hash_with_tree(&state, format_version, food, tree.as_ref()),
             created_unix_ms: created
                 .duration_since(UNIX_EPOCH)
                 .context("system clock is before 1970")?
                 .as_millis() as u64,
+            tree: tree.clone(),
             config: SimConfig {
                 rnn_fan_in: state.shape.fan_in(),
                 ..config
@@ -353,6 +370,23 @@ pub fn capture_checkpoint(
             if food {
                 body.write_all(bytemuck::cast_slice(&state.food))?;
             }
+            if meta.tree.is_some() {
+                let lengths = [
+                    state.cell_items.len(),
+                    state.items.len(),
+                    state.material_outputs.len(),
+                    1,
+                    state.material_counters.len(),
+                ];
+                for len in lengths {
+                    body.write_all(&(len as u32).to_le_bytes())?;
+                }
+                body.write_all(bytemuck::cast_slice(&state.cell_items))?;
+                body.write_all(bytemuck::cast_slice(&state.items))?;
+                body.write_all(bytemuck::cast_slice(&state.material_outputs))?;
+                body.write_all(bytemuck::bytes_of(&state.material_stats))?;
+                body.write_all(bytemuck::cast_slice(&state.material_counters))?;
+            }
             Ok(())
         })?;
         Ok(meta)
@@ -374,11 +408,16 @@ pub fn read_checkpoint_meta(path: &Path) -> Result<CheckpointMeta> {
 pub fn load_checkpoint(engine: &mut SimEngine, path: &Path) -> Result<CheckpointMeta> {
     let (meta, mut state) = read_container(path, CHECKPOINT_MAGIC, read_state)?;
     ensure!(
-        state_hash(&state, meta.format_version, stores_food(&meta)) == meta.state_hash,
+        state_hash_with_tree(
+            &state,
+            meta.format_version,
+            stores_food(&meta),
+            meta.tree.as_ref()
+        ) == meta.state_hash,
         "cannot read {}: state does not match its recorded hash",
         path.display()
     );
-    upgrade_state(&mut state);
+    upgrade_state(&mut state, meta.config.rnn_shape()?)?;
 
     let current = engine.config();
     if (current.grid_size, current.max_cells) != (meta.grid_size, meta.max_cells)
@@ -388,6 +427,9 @@ pub fn load_checkpoint(engine: &mut SimEngine, path: &Path) -> Result<Checkpoint
         engine.reset(meta.config.clone())?;
     } else {
         engine.update_config(meta.config.clone());
+    }
+    if let Some(tree) = meta.tree.clone() {
+        engine.restore_crafting_tree(tree)?;
     }
     // Only now is the engine running the shaders for the checkpoint's network size.
     if meta.compute_shader_hash != engine.shader_hash() {
@@ -413,13 +455,35 @@ fn stores_food(meta: &CheckpointMeta) -> bool {
 /// Brings a state read from a file older than [`CHECKPOINT_VERSION`] up to the current layout: the
 /// contact and adhesion weights are appended as zeros, with which every network computes exactly
 /// what it did, and no cell shows any adhesion yet. Does nothing to a current state.
-fn upgrade_state(state: &mut EngineState) {
+fn upgrade_state(state: &mut EngineState, target: RnnShape) -> Result<()> {
     let slots = state.cells.len();
     let lo = slots.div_ceil(2);
-    let words = state.shape.weight_words() as usize;
-    state.weights_lo.resize(lo * words, 0);
-    state.weights_hi.resize((slots - lo) * words, 0);
+    let target_words = target.weight_words() as usize;
+    for (shard, rows) in [
+        (&mut state.weights_lo, lo),
+        (&mut state.weights_hi, slots - lo),
+    ] {
+        ensure!(
+            rows > 0 && shard.len() % rows == 0,
+            "checkpoint genome rows are malformed"
+        );
+        let old_words = shard.len() / rows;
+        ensure!(
+            old_words <= target_words,
+            "checkpoint genome has more words than {target}"
+        );
+        if old_words != target_words {
+            let mut extended = vec![0; rows * target_words];
+            for word in 0..old_words {
+                extended[word * rows..(word + 1) * rows]
+                    .copy_from_slice(&shard[word * rows..(word + 1) * rows]);
+            }
+            *shard = extended;
+        }
+    }
+    state.shape = target;
     state.adhesion.resize(slots, 0);
+    Ok(())
 }
 
 /// Reads the state as the file stores it; see [`upgrade_state`].
@@ -443,8 +507,20 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
     body.read_exact(&mut bytemuck::bytes_of_mut(&mut stats)[..len])?;
 
     // Check every length before allocating anything.
-    let shape = config.rnn_shape()?;
-    let words = if current { shape.weight_words() } else { shape.core_weight_words() } as usize;
+    let target_shape = config.rnn_shape()?;
+    let legacy_phase1 = meta.format_version == CHECKPOINT_VERSION
+        && config.materials.enabled
+        && meta.tree.is_none();
+    let shape = if legacy_phase1 {
+        RnnShape::new(config.rnn_hidden, config.rnn_fan_in)?.with_enzymes(true)
+    } else {
+        target_shape
+    };
+    let words = if current {
+        shape.weight_words()
+    } else {
+        shape.core_weight_words()
+    } as usize;
     let slots = config.max_cells as usize;
     let lo = slots.div_ceil(2);
     let texels = |n: u32| n as usize * n as usize;
@@ -465,12 +541,34 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
         1 => {
             let [cells, lo, hi, grids @ ..] = read_pod::<[u32; 7]>(body)?;
             let [fine_a, fine_b, med, coarse] = grids;
-            [cells, lo, hi, 0, fine_a, fine_b, med, coarse, config.max_cells, 0]
+            [
+                cells,
+                lo,
+                hi,
+                0,
+                fine_a,
+                fine_b,
+                med,
+                coarse,
+                config.max_cells,
+                0,
+            ]
         }
         2 => {
             let [cells, lo, hi, ext, grids @ ..] = read_pod::<[u32; 8]>(body)?;
             let [fine_a, fine_b, med, coarse] = grids;
-            [cells, lo, hi, ext, fine_a, fine_b, med, coarse, config.max_cells, 0]
+            [
+                cells,
+                lo,
+                hi,
+                ext,
+                fine_a,
+                fine_b,
+                med,
+                coarse,
+                config.max_cells,
+                0,
+            ]
         }
         3..CHECKPOINT_VERSION => {
             let [sections @ .., cell_ids] = read_pod::<[u32; 9]>(body)?;
@@ -484,10 +582,23 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
         lengths == expected,
         "section lengths {lengths:?} do not match the config (expected {expected:?})"
     );
-    let [cells, weights_lo, weights_hi, hidden_ext, fine_a, fine_b, med, coarse, cell_ids, adhesion] =
-        lengths;
-    ensure!(config.food_particles == stores_food(meta), "inconsistent food plane");
-    Ok(EngineState {
+    let [
+        cells,
+        weights_lo,
+        weights_hi,
+        hidden_ext,
+        fine_a,
+        fine_b,
+        med,
+        coarse,
+        cell_ids,
+        adhesion,
+    ] = lengths;
+    ensure!(
+        config.food_particles == stores_food(meta),
+        "inconsistent food plane"
+    );
+    let mut state = EngineState {
         shape,
         tick,
         stats,
@@ -500,15 +611,40 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
         med: read_pods(body, med)?,
         coarse: read_pods(body, coarse)?,
         cell_ids: if meta.format_version < 3 {
-            (0..config.max_cells).map(|slot| fresh_cell_id(tick, slot)).collect()
+            (0..config.max_cells)
+                .map(|slot| fresh_cell_id(tick, slot))
+                .collect()
         } else {
             read_pods(body, cell_ids)?
         },
         adhesion: read_pods(body, adhesion)?,
-        food: if config.food_particles { read_pods(body, fine)? } else { vec![0; fine] },
-        // TODO(materials phase 3): format v6 stores the inventories, ground items and counters.
+        food: if config.food_particles {
+            read_pods(body, fine)?
+        } else {
+            vec![0; fine]
+        },
         ..EngineState::default()
-    })
+    };
+    if meta.tree.is_some() {
+        ensure!(
+            meta.format_version >= CHECKPOINT_VERSION && config.materials.enabled,
+            "material tree is only valid in a version 6 materials checkpoint"
+        );
+        let [cell_items, items, outputs, material_stats, counters] =
+            read_pod::<[u32; 5]>(body)?.map(|n| n as usize);
+        let expected = [slots, fine, slots, 1, MAX_ITEMS as usize];
+        let lengths = [cell_items, items, outputs, material_stats, counters];
+        ensure!(
+            lengths == expected,
+            "material section lengths {lengths:?} do not match {expected:?}"
+        );
+        state.cell_items = read_pods(body, cell_items)?;
+        state.items = read_pods(body, items)?;
+        state.material_outputs = read_pods(body, outputs)?;
+        state.material_stats = read_pod(body)?;
+        state.material_counters = read_pods(body, counters)?;
+    }
+    Ok(state)
 }
 
 /// Element count and raw bytes of every state array, in file and hash order.
@@ -533,7 +669,17 @@ fn state_sections(state: &EngineState) -> [(usize, &[u8]); 10] {
 /// Hex [`SimEngine::compute_state_hash`] of a downloaded state, without a second GPU readback.
 /// For older format versions this covers only what their files store, i.e. not the cell ids or
 /// the adhesion values. `food` says whether the state has a food plane, see [`stores_food`].
+#[cfg(test)]
 fn state_hash(state: &EngineState, format_version: u32, food: bool) -> String {
+    state_hash_with_tree(state, format_version, food, None)
+}
+
+fn state_hash_with_tree(
+    state: &EngineState,
+    format_version: u32,
+    food: bool,
+    tree: Option<&CraftingTree>,
+) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&state.tick.to_le_bytes());
     hasher.update(state.stats.checkpoint_bytes(food));
@@ -548,6 +694,22 @@ fn state_hash(state: &EngineState, format_version: u32, food: bool) -> String {
     }
     if food {
         hasher.update(bytemuck::cast_slice(&state.food));
+    }
+    if let Some(tree) = tree {
+        hasher.update(bytemuck::cast_slice(&state.cell_items));
+        hasher.update(bytemuck::cast_slice(&state.items));
+        hasher.update(bytemuck::cast_slice(&state.material_outputs));
+        let mut material_bytes = bytemuck::bytes_of(&state.material_stats).to_vec();
+        material_bytes.extend_from_slice(bytemuck::cast_slice(&state.material_counters));
+        for item in 0..MAX_ITEMS as usize {
+            let at = std::mem::size_of::<MaterialStats>()
+                + item * std::mem::size_of::<MaterialCounter>();
+            for field in [0usize, 4, 20] {
+                material_bytes[at + field..at + field + 4].fill(0);
+            }
+        }
+        hasher.update(&material_bytes);
+        hasher.update(&serde_json::to_vec(tree).expect("crafting tree serializes"));
     }
     hasher.finalize().to_hex().to_string()
 }
@@ -573,13 +735,21 @@ fn weight_column(state: &EngineState, slot: usize) -> (bool, usize, usize) {
 
 fn genome_of(state: &EngineState, slot: usize) -> Vec<u32> {
     let (second, column, row) = weight_column(state, slot);
-    let shard = if second { &state.weights_hi } else { &state.weights_lo };
+    let shard = if second {
+        &state.weights_hi
+    } else {
+        &state.weights_lo
+    };
     shard[column..].iter().step_by(row).copied().collect()
 }
 
 fn set_genome(state: &mut EngineState, slot: usize, genome: &[u32]) {
     let (second, column, row) = weight_column(state, slot);
-    let shard = if second { &mut state.weights_hi } else { &mut state.weights_lo };
+    let shard = if second {
+        &mut state.weights_hi
+    } else {
+        &mut state.weights_lo
+    };
     for (stored, &value) in shard[column..].iter_mut().step_by(row).zip(genome) {
         *stored = value;
     }
@@ -724,7 +894,10 @@ pub fn seed_engine_from_genome_bank(
 ) -> Result<usize> {
     ensure!(!genomes.is_empty(), "the genome bank is empty");
     let shape = engine.rnn_shape();
-    if let Some(other) = genomes.iter().find(|genome| genome.shape != shape) {
+    if let Some(other) = genomes
+        .iter()
+        .find(|genome| !genome.shape.can_zero_pad_to(shape))
+    {
         bail!(
             "the genome bank was bred with {}, but this world uses {shape}",
             other.shape
@@ -732,6 +905,21 @@ pub fn seed_engine_from_genome_bank(
     }
     // Start from the engine's own tick-0 fields and stats; only the population is replaced.
     engine.reset(engine.config().clone())?;
+    let converted_genomes: Vec<Vec<u32>> = genomes
+        .iter()
+        .enumerate()
+        .map(|(index, genome)| {
+            let mut weights = genome.shape.zero_pad_genome(shape, &genome.weights)?;
+            if !genome.shape.enzymes() {
+                if let Some(word) = shape.enzyme_word() {
+                    // Legacy genomes start with the target world's founder-density distribution;
+                    // repeated cells from one bank entry still share the same enzyme word.
+                    weights[word as usize] = engine.founder_enzymes_for(index as u32);
+                }
+            }
+            Ok(weights)
+        })
+        .collect::<Result<_>>()?;
     let mut state = engine.download_state();
     let config = engine.config();
     let count = config.initial_pop as usize;
@@ -762,7 +950,7 @@ pub fn seed_engine_from_genome_bank(
         for (word, row) in shard.chunks_exact_mut(row_len).enumerate() {
             for (slot, value) in (first..).zip(row) {
                 *value = if slot < count {
-                    genome_at(slot).weights[word]
+                    converted_genomes[(slot / POCKET_CELLS) % genomes.len()][word]
                 } else {
                     0
                 };
@@ -941,11 +1129,13 @@ pub fn transplant_specimen(
         "target centre {target_center:?} is not finite"
     );
     let (meta, specimen) = load_specimen(path)?;
+    let source_shape = meta.rnn.shape()?;
+    let target_shape = engine.rnn_shape();
     ensure!(
-        meta.rnn.shape()? == engine.rnn_shape(),
-        "the specimen has {}, but this world uses {}",
-        meta.rnn.shape()?,
-        engine.rnn_shape()
+        source_shape.can_zero_pad_to(target_shape),
+        "the specimen has {}, and cannot be zero-padded to {}",
+        source_shape,
+        target_shape
     );
     let config = engine.config();
     let g = config.grid_size as f32;
@@ -979,7 +1169,17 @@ pub fn transplant_specimen(
             ..entry.cell
         };
         set_hidden_ext(&mut state, slot, &entry.hidden_ext);
-        set_genome(&mut state, slot, &entry.weights);
+        let mut genome = source_shape.zero_pad_genome(target_shape, &entry.weights)?;
+        if !source_shape.enzymes() {
+            if let Some(word) = target_shape.enzyme_word() {
+                // Cells of one source lineage share the target world's founder-density genes.
+                genome[word as usize] = engine.founder_enzymes_for(entry.cell.lineage_id);
+            }
+        }
+        set_genome(&mut state, slot, &genome);
+        if slot < state.material_outputs.len() {
+            state.material_outputs[slot] = 0;
+        }
         // Shown again after the cell's first tick here.
         state.adhesion[slot] = 0;
         state.cell_ids[slot] = fresh_cell_id(state.tick, slot as u32);
@@ -995,7 +1195,7 @@ pub fn transplant_specimen(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::InitMode;
+    use crate::config::{InitMode, MaterialsConfig};
     use crate::gpu::GpuContext;
 
     /// Every hardware GPU of this machine (empty on GPU-less CI, where GPU tests pass vacuously).
@@ -1020,6 +1220,17 @@ mod tests {
             oasis_radius: 14.1,
             chirality_scale: 1.0 / 3.0,
             ..SimConfig::search_default()
+        }
+    }
+
+    fn tiny() -> SimConfig {
+        SimConfig {
+            seed: 812,
+            grid_size: 64,
+            max_cells: 1_024,
+            initial_pop: 32,
+            target_pop: 64,
+            ..small()
         }
     }
 
@@ -1064,7 +1275,9 @@ mod tests {
             body.write_all(state.stats.checkpoint_bytes(version >= FOOD_VERSION))?;
             let sections = state_sections(state);
             let stored = || {
-                (0..9).filter(|&i| version >= 3 || (i != 8 && (version == 2 || i != 3))).map(|i| sections[i])
+                (0..9)
+                    .filter(|&i| version >= 3 || (i != 8 && (version == 2 || i != 3)))
+                    .map(|i| sections[i])
             };
             for (len, _) in stored() {
                 body.write_all(&(len as u32).to_le_bytes())?;
@@ -1198,6 +1411,114 @@ mod tests {
                 fresh.step(80);
                 assert_eq!(fresh.compute_state_hash(), reference, "{}", gpu.info.name);
             }
+        }
+    }
+
+    #[test]
+    fn materials_checkpoint_v6_keeps_tree_and_continues_exactly() {
+        let dir = TempDir::new("materials-v6");
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                materials: MaterialsConfig {
+                    enabled: true,
+                    auto: true,
+                    num_minerals: 3,
+                    num_materials: 4,
+                    enzyme_founder_density: 1.0,
+                    mineral_spawn_rate: 0.04,
+                    deposit_radius: 20.0,
+                    ..MaterialsConfig::default()
+                },
+                ..tiny()
+            };
+            let mut sim = engine(&gpu, cfg.clone());
+            sim.step(24);
+            let mut stored_tree = sim.crafting_tree().unwrap().clone();
+            stored_tree.items[0].name = "checkpoint-tree-record".into();
+            sim.restore_crafting_tree(stored_tree.clone()).unwrap();
+            let at_save = sim.compute_state_hash();
+            let path = dir.file("materials.flf");
+            let meta = save_checkpoint(&sim, &gpu.info.name, "", &path).unwrap();
+            assert_eq!(meta.format_version, CHECKPOINT_VERSION);
+            assert_eq!(meta.tree.as_ref(), Some(&stored_tree));
+            assert_eq!(meta.state_hash, hex(at_save));
+
+            let mut loaded = engine(&gpu, small());
+            load_checkpoint(&mut loaded, &path).unwrap();
+            assert_eq!(loaded.crafting_tree(), Some(&stored_tree));
+            assert_eq!(loaded.compute_state_hash(), at_save);
+            sim.step(12);
+            loaded.step(12);
+            assert_eq!(loaded.compute_state_hash(), sim.compute_state_hash());
+        }
+    }
+
+    #[test]
+    fn legacy_genomes_gain_material_rows_and_founder_enzymes() {
+        let dir = TempDir::new("materials-bank-convert");
+        for gpu in gpus() {
+            let source = engine(&gpu, tiny());
+            let bank = dir.file("old.flgb");
+            export_genome_bank(&source, 4, &bank).unwrap();
+            let (_, genomes) = load_genome_bank(&bank).unwrap();
+            let source_shape = genomes[0].shape;
+
+            let target_cfg = SimConfig {
+                init_mode: InitMode::GenomeBank,
+                materials: MaterialsConfig {
+                    enabled: true,
+                    auto: false,
+                    enzyme_founder_density: 0.5,
+                    ..MaterialsConfig::default()
+                },
+                ..tiny()
+            };
+            let mut target = engine(&gpu, target_cfg);
+            seed_engine_from_genome_bank(&mut target, &genomes).unwrap();
+            let state = target.download_state();
+            let shape = target.rnn_shape();
+            let converted = genome_of(&state, 0);
+            assert_eq!(
+                converted[..source_shape.weight_words() as usize],
+                genomes[0].weights
+            );
+            assert_eq!(
+                converted[shape.enzyme_word().unwrap() as usize],
+                target.founder_enzymes_for(0)
+            );
+            assert!(
+                converted[shape.offsets().m_in as usize..]
+                    .iter()
+                    .all(|&w| w == 0)
+            );
+
+            let specimen = dir.file("old.flsp");
+            export_specimen(&source, [0.0, 0.0], [64.0, 64.0], &specimen).unwrap();
+            let (meta, entries) = load_specimen(&specimen).unwrap();
+            assert!(meta.rnn.shape().unwrap().can_zero_pad_to(shape));
+            let mut target = engine(&gpu, target.config().clone());
+            let target_initial_pop = target.config().initial_pop as usize;
+            let placed = transplant_specimen(&mut target, &specimen, [32.0, 32.0]).unwrap();
+            assert_eq!(placed, entries.len());
+            let state = target.download_state();
+            let first_slot = (target_initial_pop..state.cells.len())
+                .find(|&slot| is_alive(&state.cells[slot]))
+                .unwrap();
+            let genome = genome_of(&state, first_slot);
+            assert_eq!(
+                genome[..source_shape.weight_words() as usize],
+                entries[0].weights
+            );
+            assert_eq!(
+                genome[shape.enzyme_word().unwrap() as usize],
+                target.founder_enzymes_for(entries[0].cell.lineage_id)
+            );
+            assert!(
+                genome[shape.offsets().m_in as usize..]
+                    .iter()
+                    .all(|&w| w == 0)
+            );
+            assert_eq!(state.material_outputs[first_slot], 0);
         }
     }
 
@@ -1498,9 +1819,12 @@ mod tests {
         let dir = TempDir::new("fan-in");
         let gpu = &gpus()[0];
         for (rnn_fan_in, resolved) in [(0, 32), (40, 40)] {
-            let config = SimConfig { rnn_hidden: 40, rnn_fan_in, ..small() };
-            let saved =
-                save_checkpoint(&engine(gpu, config), "", "", &dir.file("c.flf")).unwrap();
+            let config = SimConfig {
+                rnn_hidden: 40,
+                rnn_fan_in,
+                ..small()
+            };
+            let saved = save_checkpoint(&engine(gpu, config), "", "", &dir.file("c.flf")).unwrap();
             assert_eq!(saved.config.rnn_fan_in, resolved);
             // Older files say 0, which used to mean fully connected.
             let mut json = serde_json::to_value(&saved).unwrap();
@@ -1519,7 +1843,11 @@ mod tests {
             let mut meta = meta;
             meta["format_version"] = 1.into();
             for fields in ["", "config"] {
-                let object = if fields.is_empty() { &mut meta } else { &mut meta[fields] };
+                let object = if fields.is_empty() {
+                    &mut meta
+                } else {
+                    &mut meta[fields]
+                };
                 if let Some(object) = object.as_object_mut() {
                     object.remove("rnn_hidden");
                     object.remove("rnn_fan_in");
@@ -1533,7 +1861,13 @@ mod tests {
             let state = core_only(&source.download_state());
             let mut meta = save_checkpoint(&source, "", "", &dir.file("new.flf")).unwrap();
             meta.state_hash = state_hash(&state, 2, false);
-            let mut sim = engine(&gpu, SimConfig { rnn_hidden: 16, ..small() });
+            let mut sim = engine(
+                &gpu,
+                SimConfig {
+                    rnn_hidden: 16,
+                    ..small()
+                },
+            );
 
             for version in [1, 2] {
                 meta.format_version = version;
@@ -1568,7 +1902,10 @@ mod tests {
             })
             .unwrap();
             let (_, loaded) = load_genome_bank(&old_bank).unwrap();
-            assert_eq!(seed_engine_from_genome_bank(&mut sim, &loaded).unwrap(), 9_000);
+            assert_eq!(
+                seed_engine_from_genome_bank(&mut sim, &loaded).unwrap(),
+                9_000
+            );
         }
     }
 
@@ -1581,7 +1918,12 @@ mod tests {
         let dir = TempDir::new("pre-adhesion");
         for gpu in gpus() {
             for (food_particles, rnn_hidden) in [(false, 8), (true, 8), (false, 16)] {
-                let cfg = SimConfig { food_particles, rnn_hidden, mutations_per_genome: 1.0, ..small() };
+                let cfg = SimConfig {
+                    food_particles,
+                    rnn_hidden,
+                    mutations_per_genome: 1.0,
+                    ..small()
+                };
                 let shape = cfg.rnn_shape().unwrap();
                 let core = shape.core_weight_words() as usize;
                 let mut continuous = engine(&gpu, cfg.clone());
@@ -1592,9 +1934,10 @@ mod tests {
                 meta.state_hash = state_hash(&state, meta.format_version, food_particles);
                 // Configs of that time knew nothing about adhesion.
                 let mut json = serde_json::to_value(&meta).unwrap();
-                json["config"].as_object_mut().unwrap().retain(|key, _| {
-                    !key.contains("adhesion") && key != "contact_inhibition"
-                });
+                json["config"]
+                    .as_object_mut()
+                    .unwrap()
+                    .retain(|key, _| !key.contains("adhesion") && key != "contact_inhibition");
                 let old = dir.file("old.flf");
                 write_old_checkpoint(&old, &meta, &serde_json::to_vec(&json).unwrap(), &state);
 
@@ -1603,15 +1946,26 @@ mod tests {
                 assert!(!loaded.config().adhesion);
                 let upgraded = loaded.download_state();
                 let lo = upgraded.cells.len().div_ceil(2);
-                assert_eq!(upgraded.weights_lo.len(), lo * shape.weight_words() as usize);
+                assert_eq!(
+                    upgraded.weights_lo.len(),
+                    lo * shape.weight_words() as usize
+                );
                 assert!(upgraded.weights_lo[lo * core..].iter().all(|&w| w == 0));
                 assert!(upgraded.adhesion.iter().all(|&a| a == 0));
-                assert_eq!(state_hash(&core_only(&upgraded), meta.format_version, food_particles), meta.state_hash);
+                assert_eq!(
+                    state_hash(&core_only(&upgraded), meta.format_version, food_particles),
+                    meta.state_hash
+                );
 
                 continuous.step(40);
                 loaded.step(40);
                 assert!(loaded.read_stats().births_accepted > 0);
-                assert_eq!(loaded.core_state_hash(), continuous.core_state_hash(), "{}", gpu.info.name);
+                assert_eq!(
+                    loaded.core_state_hash(),
+                    continuous.core_state_hash(),
+                    "{}",
+                    gpu.info.name
+                );
 
                 // Saved again, it is a current file.
                 let again = dir.file("again.flf");
@@ -1630,14 +1984,19 @@ mod tests {
             let (mut meta, cells) = load_specimen(&new).unwrap();
             meta.format_version = 3;
             let core = RnnShape::default().core_weight_words() as usize;
-            write_container(&old, SPECIMEN_MAGIC, &serde_json::to_vec(&meta).unwrap(), |body| {
-                for entry in &cells {
-                    body.write_all(bytemuck::bytes_of(&entry.cell))?;
-                    body.write_all(bytemuck::cast_slice(&entry.hidden_ext))?;
-                    body.write_all(bytemuck::cast_slice(&entry.weights[..core]))?;
-                }
-                Ok(())
-            })
+            write_container(
+                &old,
+                SPECIMEN_MAGIC,
+                &serde_json::to_vec(&meta).unwrap(),
+                |body| {
+                    for entry in &cells {
+                        body.write_all(bytemuck::bytes_of(&entry.cell))?;
+                        body.write_all(bytemuck::cast_slice(&entry.hidden_ext))?;
+                        body.write_all(bytemuck::cast_slice(&entry.weights[..core]))?;
+                    }
+                    Ok(())
+                },
+            )
             .unwrap();
             let (_, loaded) = load_specimen(&old).unwrap();
             for (old, new) in loaded.iter().zip(&cells) {
@@ -1645,7 +2004,10 @@ mod tests {
                 assert!(old.weights[core..].iter().all(|&w| w == 0));
             }
             let mut target = engine(&gpu, small());
-            assert_eq!(transplant_specimen(&mut target, &old, [68.0, 68.0]).unwrap(), count);
+            assert_eq!(
+                transplant_specimen(&mut target, &old, [68.0, 68.0]).unwrap(),
+                count
+            );
         }
     }
 

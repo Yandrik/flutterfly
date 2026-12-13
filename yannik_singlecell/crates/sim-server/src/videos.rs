@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use sim_core::config::{CameraState, RenderConfig, SimConfig};
 use sim_core::{
     CheckpointMeta, EvalMapExtractor, FieldAutoRange, GpuContext, SimEngine, SimRenderer,
-    load_checkpoint, load_genome_bank, read_checkpoint_meta, seed_engine_from_genome_bank,
+    load_checkpoint, load_genome_bank, read_checkpoint_meta, save_checkpoint,
+    seed_engine_from_genome_bank,
 };
 use tracing::{info, warn};
 
@@ -72,7 +73,10 @@ impl VideoRequest {
             );
         }
         ensure!((10..=60).contains(&self.fps), "fps must be within 10..60");
-        ensure!((1..=600).contains(&self.seconds), "seconds must be within 1..600");
+        ensure!(
+            (1..=600).contains(&self.seconds),
+            "seconds must be within 1..600"
+        );
         ensure!(
             (1..=256).contains(&self.ticks_per_frame),
             "ticks_per_frame must be within 1..256"
@@ -92,7 +96,10 @@ impl TempFile {
     pub fn new(dir: &Path, extension: &str) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self(dir.join(format!("{TEMP_PREFIX}{}-{n}.{extension}", std::process::id())))
+        Self(dir.join(format!(
+            "{TEMP_PREFIX}{}-{n}.{extension}",
+            std::process::id()
+        )))
     }
 
     pub fn path(&self) -> &Path {
@@ -109,7 +116,10 @@ impl Drop for TempFile {
 /// How a run began, so that it can be replayed.
 #[derive(Clone)]
 pub enum RunStart {
-    Launch { config: Box<SimConfig>, genome_bank: Option<PathBuf> },
+    Launch {
+        config: Box<SimConfig>,
+        genome_bank: Option<PathBuf>,
+    },
     Checkpoint(PathBuf),
     State(Arc<TempFile>),
 }
@@ -232,7 +242,12 @@ impl VideoManager {
                     run_order(&thread_dir, &thread_jobs, order);
                 }
             })?;
-        Ok(Self { dir, jobs, next_id: AtomicU32::new(1), queue })
+        Ok(Self {
+            dir,
+            jobs,
+            next_id: AtomicU32::new(1),
+            queue,
+        })
     }
 
     /// Queues a video. Writes the snapshot to disk first, so call it off the async threads.
@@ -257,14 +272,24 @@ impl VideoManager {
             elapsed_s: 0.0,
             error: None,
         });
-        let order = Order { id, request, start, camera: scene.camera, style: scene.style };
-        self.queue.send(order).ok().context("The video renderer has stopped")
+        let order = Order {
+            id,
+            request,
+            start,
+            camera: scene.camera,
+            style: scene.style,
+        };
+        self.queue
+            .send(order)
+            .ok()
+            .context("The video renderer has stopped")
     }
 
     /// Cancels a waiting or running job, or dismisses a failed one.
     pub fn cancel(&self, id: u32) {
         self.jobs.lock().retain_mut(|job| {
-            let keep = job.id != id || matches!(job.state, JobState::Rendering | JobState::Cancelling);
+            let keep =
+                job.id != id || matches!(job.state, JobState::Rendering | JobState::Cancelling);
             if keep && job.id == id {
                 job.state = JobState::Cancelling;
             }
@@ -283,7 +308,10 @@ impl VideoManager {
     pub fn status(&self) -> VideoStatus {
         // Jobs first: a video finishing in between then shows up twice rather than not at all.
         let jobs = self.jobs.lock().clone();
-        VideoStatus { jobs, videos: list_videos(&self.dir) }
+        VideoStatus {
+            jobs,
+            videos: list_videos(&self.dir),
+        }
     }
 }
 
@@ -297,7 +325,11 @@ fn list_videos(dir: &Path) -> Vec<VideoEntry> {
         .flatten()
         .flatten()
         .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok().filter(|n| is_video_name(n))?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .ok()
+                .filter(|n| is_video_name(n))?;
             let meta = entry.metadata().ok()?;
             let info = std::fs::read(entry.path().with_extension("json")).ok();
             let created = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
@@ -326,7 +358,10 @@ fn remove_leftovers(dir: &Path) {
             let pid = rest.split('-').next().unwrap_or_default();
             pid == std::process::id().to_string() || !Path::new("/proc").join(pid).exists()
         } else {
-            entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < day_ago)
+            entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t < day_ago)
         };
         if abandoned {
             let _ = std::fs::remove_file(entry.path());
@@ -340,17 +375,22 @@ fn run_order(dir: &Path, jobs: &Jobs, order: Order) {
         return; // cancelled while it was waiting
     }
     // wgpu reports running out of GPU memory by panicking.
-    let result = catch_unwind(AssertUnwindSafe(|| render(dir, jobs, order))).unwrap_or_else(|panic| {
-        let text = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or("unknown reason");
-        Err(anyhow::anyhow!("The renderer crashed: {text}"))
-    });
+    let result =
+        catch_unwind(AssertUnwindSafe(|| render(dir, jobs, order))).unwrap_or_else(|panic| {
+            let text = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown reason");
+            Err(anyhow::anyhow!("The renderer crashed: {text}"))
+        });
     let mut jobs = jobs.lock();
     match result {
-        Err(e) if jobs.iter().any(|j| j.id == id && j.state != JobState::Cancelling) => {
+        Err(e)
+            if jobs
+                .iter()
+                .any(|j| j.id == id && j.state != JobState::Cancelling) =>
+        {
             warn!("Video {id} failed: {e:#}");
             if let Some(job) = jobs.iter_mut().find(|j| j.id == id) {
                 job.state = JobState::Failed;
@@ -364,7 +404,10 @@ fn run_order(dir: &Path, jobs: &Jobs, order: Order) {
 fn open_world(gpu: &GpuContext, start: &RunStart) -> Result<SimEngine> {
     let new_engine = |config| SimEngine::new(gpu.device.clone(), gpu.queue.clone(), config);
     let path = match start {
-        RunStart::Launch { config, genome_bank } => {
+        RunStart::Launch {
+            config,
+            genome_bank,
+        } => {
             let mut engine = new_engine((**config).clone())?;
             if let Some(path) = genome_bank {
                 seed_engine_from_genome_bank(&mut engine, &load_genome_bank(path)?.1)?;
@@ -381,7 +424,13 @@ fn open_world(gpu: &GpuContext, start: &RunStart) -> Result<SimEngine> {
 
 /// Returns early without a video when the job is cancelled.
 fn render(dir: &Path, jobs: &Jobs, order: Order) -> Result<()> {
-    let Order { id, request, start, mut camera, mut style } = order;
+    let Order {
+        id,
+        request,
+        start,
+        mut camera,
+        mut style,
+    } = order;
     let (width, height, frames) = (request.width, request.height, request.frames());
     let t0 = Instant::now();
 
@@ -444,7 +493,10 @@ fn render(dir: &Path, jobs: &Jobs, order: Order) -> Result<()> {
         end_tick: engine.tick(),
     };
     let path = free_path(dir, &info);
-    std::fs::write(path.with_extension("json"), serde_json::to_vec_pretty(&info)?)?;
+    std::fs::write(
+        path.with_extension("json"),
+        serde_json::to_vec_pretty(&info)?,
+    )?;
     std::fs::rename(file.path(), &path).with_context(|| format!("saving {path:?}"))?;
     info!(video = ?path, frames, elapsed_s = t0.elapsed().as_secs_f32(), "Rendered video");
     Ok(())
@@ -455,14 +507,26 @@ fn free_path(dir: &Path, info: &VideoInfo) -> PathBuf {
         .preset_name
         .chars()
         .take(60)
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let base = format!(
         "{preset}_s{}_t{}-{}_{}p{}",
         info.seed, info.start_tick, info.end_tick, info.height, info.fps
     );
     (1..)
-        .map(|n| dir.join(if n == 1 { format!("{base}.mp4") } else { format!("{base}_{n}.mp4") }))
+        .map(|n| {
+            dir.join(if n == 1 {
+                format!("{base}.mp4")
+            } else {
+                format!("{base}_{n}.mp4")
+            })
+        })
         .find(|path| !path.exists())
         .expect("some number is free")
 }
@@ -470,11 +534,20 @@ fn free_path(dir: &Path, info: &VideoInfo) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sim_core::MaterialsConfig;
 
     #[test]
     fn only_plain_video_names_are_accepted() {
         assert!(is_video_name("clonal_s42_t0-1800_2160p60.mp4"));
-        for name in ["../a.mp4", "a/b.mp4", r"..\a.mp4", ".tmp-1-2.mp4", "C:a.mp4", "a.json", ".mp4"] {
+        for name in [
+            "../a.mp4",
+            "a/b.mp4",
+            r"..\a.mp4",
+            ".tmp-1-2.mp4",
+            "C:a.mp4",
+            "a.json",
+            ".mp4",
+        ] {
             assert!(!is_video_name(name), "{name}");
         }
     }
@@ -485,7 +558,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let temp = TempFile::new(&dir, "mp4");
         std::fs::write(temp.path(), "x").unwrap();
-        assert!(list_videos(&dir).is_empty(), "unfinished videos are not listed");
+        assert!(
+            list_videos(&dir).is_empty(),
+            "unfinished videos are not listed"
+        );
         let path = temp.path().to_owned();
         drop(temp);
         assert!(!path.exists());
@@ -506,5 +582,40 @@ mod tests {
         assert_ne!(free_path(&dir, &info), first);
         assert_eq!(list_videos(&dir).len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn start_of_run_checkpoint_replays_material_world() {
+        for index in 0..GpuContext::list_adapters().len() {
+            let gpu = GpuContext::new_headless(index).unwrap();
+            let config = SimConfig {
+                grid_size: 64,
+                max_cells: 2048,
+                initial_pop: 1000,
+                target_pop: 1500,
+                materials: MaterialsConfig {
+                    enabled: true,
+                    auto: true,
+                    num_minerals: 3,
+                    num_materials: 4,
+                    enzyme_founder_density: 1.0,
+                    mineral_spawn_rate: 0.05,
+                    deposit_radius: 24.0,
+                    ..MaterialsConfig::default()
+                },
+                ..SimConfig::search_default()
+            };
+            let mut live = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), config).unwrap();
+            live.step(8);
+            let expected = live.compute_state_hash();
+            let dir =
+                std::env::temp_dir().join(format!("flutterfly-video-start-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = TempFile::new(&dir, "flf");
+            save_checkpoint(&live, &gpu.info.name, "", file.path()).unwrap();
+            let replay = open_world(&gpu, &RunStart::State(Arc::new(file))).unwrap();
+            assert_eq!(replay.compute_state_hash(), expected, "{}", gpu.info.name);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

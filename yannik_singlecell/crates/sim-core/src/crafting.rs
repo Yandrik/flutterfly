@@ -215,7 +215,11 @@ impl MaterialStats {
     /// `bonus_ema / (supply_ema + bonus_ema)`, 0 while both are 0.
     pub fn material_energy_share(&self) -> f32 {
         let total = self.supply_ema + self.bonus_ema;
-        if total > 0.0 { self.bonus_ema / total } else { 0.0 }
+        if total > 0.0 {
+            self.bonus_ema / total
+        } else {
+            0.0
+        }
     }
 }
 
@@ -230,7 +234,10 @@ pub struct MaterialSnapshot {
 impl MaterialSnapshot {
     /// Materials crafted at least once.
     pub fn discovered(&self) -> u32 {
-        self.counters.iter().filter(|c| c.first_tick != NEVER).count() as u32
+        self.counters
+            .iter()
+            .filter(|c| c.first_tick != NEVER)
+            .count() as u32
     }
 
     /// Deepest tier crafted so far, 0 if none.
@@ -316,7 +323,12 @@ impl MaterialMetrics {
             .counters
             .iter()
             .enumerate()
-            .map(|(i, c)| f64::from(c.crafted_total.wrapping_sub(crafted_before.get(i).copied().unwrap_or(0))))
+            .map(|(i, c)| {
+                f64::from(
+                    c.crafted_total
+                        .wrapping_sub(crafted_before.get(i).copied().unwrap_or(0)),
+                )
+            })
             .collect();
         let total: f64 = crafts.iter().sum();
         let craft_entropy = if total > 0.0 {

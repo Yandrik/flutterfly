@@ -12,8 +12,10 @@ fn run_bench_profile(
     warmup_ticks: u32,
     bench_ticks: u32,
 ) -> Result<(f64, sim_core::SimStats)> {
-    println!("\n=== Benchmark: {label} (G={}, max_cells={}, target_pop={}) ===",
-        cfg.grid_size, cfg.max_cells, cfg.target_pop);
+    println!(
+        "\n=== Benchmark: {label} (G={}, max_cells={}, target_pop={}) ===",
+        cfg.grid_size, cfg.max_cells, cfg.target_pop
+    );
     let mut engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), cfg)?;
 
     engine.step(warmup_ticks);
@@ -21,7 +23,12 @@ fn run_bench_profile(
     let s0 = engine.read_stats();
     println!(
         "  after {} warmup ticks: live={} births={} deaths={} non_finite={} oasis_eff={:.3}",
-        warmup_ticks, s0.live_count, s0.births_accepted, s0.deaths_this_tick, s0.non_finite_count, s0.oasis_power_eff
+        warmup_ticks,
+        s0.live_count,
+        s0.births_accepted,
+        s0.deaths_this_tick,
+        s0.non_finite_count,
+        s0.oasis_power_eff
     );
 
     let t0 = Instant::now();
@@ -71,7 +78,10 @@ fn run_bench_profile(
 }
 
 fn verify_determinism(gpu: &GpuContext, cfg: SimConfig, ticks: u32) -> Result<()> {
-    println!("\n=== Determinism Verification ({ticks} ticks, seed={}) ===", cfg.seed);
+    println!(
+        "\n=== Determinism Verification ({ticks} ticks, seed={}) ===",
+        cfg.seed
+    );
     let mut e1 = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), cfg.clone())?;
     e1.step(ticks);
     gpu.device.poll(wgpu::Maintain::Wait);
@@ -86,8 +96,14 @@ fn verify_determinism(gpu: &GpuContext, cfg: SimConfig, ticks: u32) -> Result<()
 
     let hex1: String = h1.iter().map(|b| format!("{b:02x}")).collect();
     let hex2: String = h2.iter().map(|b| format!("{b:02x}")).collect();
-    println!("  run 1: hash={hex1} live={} deaths={}", s1.live_count, s1.deaths_this_tick);
-    println!("  run 2: hash={hex2} live={} deaths={}", s2.live_count, s2.deaths_this_tick);
+    println!(
+        "  run 1: hash={hex1} live={} deaths={}",
+        s1.live_count, s1.deaths_this_tick
+    );
+    println!(
+        "  run 2: hash={hex2} live={} deaths={}",
+        s2.live_count, s2.deaths_this_tick
+    );
     anyhow::ensure!(h1 == h2, "DETERMINISM FAILURE: state hashes differed!");
     println!("  PASS: 100% bit-exact same-GPU replay verified!");
     Ok(())
@@ -205,7 +221,12 @@ fn render_verification_snaps(
         if let Some(info) = engine.inspect_cell(slot) {
             println!(
                 "  inspected slot {}: lineage={} E={:.2} age={:.0} pos=({:.1},{:.1})",
-                info.slot_id, info.cell.lineage_id, info.cell.energy, info.cell.age, info.cell.pos[0], info.cell.pos[1]
+                info.slot_id,
+                info.cell.lineage_id,
+                info.cell.energy,
+                info.cell.age,
+                info.cell.pos[0],
+                info.cell.pos[1]
             );
         }
     }
@@ -250,7 +271,11 @@ fn bench_network_sizes(gpu: &GpuContext, sizes: &str) -> Result<()> {
             let stats = engine.read_stats();
             let ms = start.elapsed().as_secs_f64() * 1000.0 / 400.0;
             anyhow::ensure!(stats.non_finite_count == 0, "non-finite values");
-            print!(" {ms:6.3} ms {:6.0}/s live {:6} |", 1000.0 / ms, stats.live_count);
+            print!(
+                " {ms:6.3} ms {:6.0}/s live {:6} |",
+                1000.0 / ms,
+                stats.live_count
+            );
         }
         println!();
     }
@@ -294,7 +319,11 @@ fn main() -> Result<()> {
 
     // `--materials` adds the search preset with materials on (see below).
     // `--rnn 8,32,64,64/64`: only compare network sizes (`neurons` or `neurons/fan-in`).
-    if let Some(sizes) = args.iter().position(|a| a == "--rnn").and_then(|i| args.get(i + 1)) {
+    if let Some(sizes) = args
+        .iter()
+        .position(|a| a == "--rnn")
+        .and_then(|i| args.get(i + 1))
+    {
         return bench_network_sizes(&gpu, sizes);
     }
 
@@ -302,10 +331,17 @@ fn main() -> Result<()> {
     verify_determinism(&gpu, SimConfig::search_default(), 200)?;
 
     // 2. Day-1 micro-benchmark gate: 250k @ 512^2
-    let (sps_250k, _) = run_bench_profile(&gpu, "Search 250k @ 512x512", SimConfig::search_default(), 100, 500)?;
+    let (sps_250k, _) = run_bench_profile(
+        &gpu,
+        "Search 250k @ 512x512",
+        SimConfig::search_default(),
+        100,
+        500,
+    )?;
 
     // 3. Hero benchmark: 1M @ 1024^2
-    let (sps_1m, _) = run_bench_profile(&gpu, "Hero 1M @ 1024x1024", SimConfig::hero_1m(), 50, 200)?;
+    let (sps_1m, _) =
+        run_bench_profile(&gpu, "Hero 1M @ 1024x1024", SimConfig::hero_1m(), 50, 200)?;
 
     // `--materials`: the search preset again with minerals, materials & crafting (automatic mode).
     let sps_materials = if args.iter().any(|a| a == "--materials") {
@@ -323,10 +359,16 @@ fn main() -> Result<()> {
     };
 
     println!("\n=== SUMMARY ===");
-    println!("  Search 250k @ 512^2: {:.1} steps/s (gate > 100 steps/s)", sps_250k);
+    println!(
+        "  Search 250k @ 512^2: {:.1} steps/s (gate > 100 steps/s)",
+        sps_250k
+    );
     println!("  Hero   1M   @ 1024^2: {:.1} steps/s", sps_1m);
     if let Some(sps) = sps_materials {
-        println!("  Search 250k @ 512^2 + materials: {sps:.1} steps/s ({:+.1}%)", (sps / sps_250k - 1.0) * 100.0);
+        println!(
+            "  Search 250k @ 512^2 + materials: {sps:.1} steps/s ({:+.1}%)",
+            (sps / sps_250k - 1.0) * 100.0
+        );
     }
 
     // 4. Optional visual snapshots for inspection

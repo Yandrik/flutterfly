@@ -254,6 +254,7 @@ impl History {
 mod tests {
     use super::*;
     use crate::GpuContext;
+    use crate::config::MaterialsConfig;
 
     fn drain(sim: &mut SimEngine) {
         for _ in 0..256 {
@@ -357,6 +358,44 @@ mod tests {
             assert!(sim.rewind_once());
             assert_eq!(sim.compute_state_hash(), second_boundary_hash);
             assert!(!sim.rewind_once());
+        }
+    }
+
+    #[test]
+    fn materials_rewind_restores_items_and_rnn_actions() {
+        for i in 0..GpuContext::list_adapters().len() {
+            let gpu = GpuContext::new_headless(i).unwrap();
+            let config = SimConfig {
+                grid_size: 64,
+                max_cells: 2048,
+                initial_pop: 1000,
+                target_pop: 1500,
+                materials: MaterialsConfig {
+                    enabled: true,
+                    auto: true,
+                    num_minerals: 3,
+                    num_materials: 4,
+                    enzyme_founder_density: 1.0,
+                    mineral_spawn_rate: 0.05,
+                    deposit_radius: 24.0,
+                    ..MaterialsConfig::default()
+                },
+                ..SimConfig::search_default()
+            };
+            let mut sim = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), config).unwrap();
+            sim.step_with_rewind(1);
+            drain(&mut sim);
+            sim.step_with_rewind(INTERVAL - 1);
+            drain(&mut sim);
+            let boundary = sim.compute_state_hash();
+            sim.step_with_rewind(1);
+            drain(&mut sim);
+            let replay = sim.compute_state_hash();
+            assert!(sim.download_state().items.iter().any(|&item| item != 0));
+            assert!(sim.rewind_once());
+            assert_eq!(sim.compute_state_hash(), boundary);
+            sim.step_with_rewind(1);
+            assert_eq!(sim.compute_state_hash(), replay);
         }
     }
 }

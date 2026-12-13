@@ -131,6 +131,11 @@ struct MatStats {
 @group(1) @binding(3) var<storage, read_write> mstats: MatStats;
 // Per tick, cleared before it: SCRATCH_WORDS per cell, then two words per texel (claim, offset).
 @group(1) @binding(4) var<storage, read_write> scratch: array<atomic<u32>>;
+@group(1) @binding(5) var items_med_raw_out: texture_storage_2d<rgba32float, write>;
+@group(1) @binding(6) var items_med_raw: texture_2d<f32>;
+@group(1) @binding(7) var items_med_out: texture_storage_2d<rgba32float, write>;
+@group(1) @binding(8) var items_med: texture_2d<f32>;
+@group(1) @binding(9) var<storage, read_write> material_outputs: array<u32>;
 
 const EMPTY_ITEM: u32 = 63u;
 // One unit in a slot (Q12.12) and on the ground (1/16).
@@ -144,7 +149,7 @@ const LEDGER_STEPS: f32 = 65536.0;
 const LEDGER_PER_FIXED: u32 = 64u;
 
 // Scratch words of a cell.
-const SCRATCH_WORDS: u32 = 8u;
+const SCRATCH_WORDS: u32 = 9u;
 const S_DECISION: u32 = 0u;  // see `Decision`
 const S_WANTS_LO: u32 = 1u;  // item ids 0..31 the cell takes
 const S_WANTS_HI: u32 = 2u;  // item ids 32..63
@@ -153,6 +158,7 @@ const S_GIFT_KEY: u32 = 4u;  // largest giver key offering to this cell
 const S_GIFT_FROM: u32 = 5u; // giver slot + 1 among those with that key
 const S_PICKUP: u32 = 6u;    // ground texel + 1 this cell takes from
 const S_MEAL: u32 = 7u;      // pellet and prey energy credited this tick (FIXED_SCALE)
+const S_ACCEPTING_NEIGHBOUR: u32 = 8u;
 const DROP: u32 = 0xFFFFFFFFu;
 
 fn slot_id(w: u32) -> u32 { return w & 63u; }
@@ -268,7 +274,9 @@ fn room_for(held: vec4<u32>, id: u32) -> vec2<u32> {
 
 // Whether `slot` accepts `id` this tick: it wants it and has room for it.
 fn accepts(slot: u32, id: u32) -> bool {
-    return decision_of(slot).exchange > 0.25 && wants(slot, id) && room_for(cell_items[slot], id).y > 0u;
+    let policy = decision_of(slot).exchange > 0.25;
+    let desired = mu.auto_policy == 0u || wants(slot, id);
+    return policy && desired && room_for(cell_items[slot], id).y > 0u;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -372,10 +380,10 @@ fn item_move(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Decisions
 // ---------------------------------------------------------------------------------------------
 
-// The automatic policy (`materials.auto`, and every world in phase 1): offer the first slot
+// The automatic policy (`materials.auto = true`): offer the first slot
 // holding something the cell can neither craft with nor burn, otherwise accept; always craft and
 // burn, burning the most valuable crafted material.
-// Phase 2 replaces this by the network outputs 20..23 of the previous tick when `auto` is off.
+// Manual mode uses the network outputs 20..23 of the previous tick when `auto` is off.
 fn auto_decision(held: vec4<u32>, wants_lo: u32, wants_hi: u32) -> Decision {
     var d = Decision(1.0, 1.0, 1.0, 0u, 0u);
     var best = 1.0;
@@ -420,8 +428,72 @@ fn intent(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     atomicStore(&scratch[cell_word(i, S_WANTS_LO)], wants_lo);
     atomicStore(&scratch[cell_word(i, S_WANTS_HI)], wants_hi);
-    let d = auto_decision(cell_items[i], wants_lo, wants_hi);
+    var d = auto_decision(cell_items[i], wants_lo, wants_hi);
+    if (mu.auto_policy == 0u) {
+        d = unpack_decision(material_outputs[i]);
+    }
     atomicStore(&scratch[cell_word(i, S_DECISION)], pack_decision(d));
+}
+
+// Every intent is written before this pass, so the neighbour signal is independent of dispatch
+// order. In manual mode these are the previous tick's persistent RNN outputs.
+@compute @workgroup_size(128)
+fn neighbour_sense(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= u.max_cells || !alive(i)) { return; }
+    let n = i32(u.grid_size);
+    let g = f32(n);
+    let radius = TOUCH * u.cell_diameter_texels;
+    let pos = cells[i].pos;
+    let lo = vec2<i32>(floor(pos - radius));
+    let hi = vec2<i32>(floor(pos + radius));
+    var found = false;
+    for (var y = lo.y; y <= hi.y && !found; y++) {
+        for (var x = lo.x; x <= hi.x && !found; x++) {
+            var cursor = heads[u32(wrap1(y, n) * n + wrap1(x, n))];
+            while (cursor != 0u && !found) {
+                let j = cursor - 1u;
+                cursor = links[j].link;
+                if (j == i || !alive(j) || decision_of(j).exchange <= 0.25) { continue; }
+                let delta = abs(cells[j].pos - pos);
+                let wrapped = min(delta, g - delta);
+                found = dot(wrapped, wrapped) <= radius * radius;
+            }
+        }
+    }
+    atomicStore(&scratch[cell_word(i, S_ACCEPTING_NEIGHBOUR)], u32(found));
+}
+
+fn raw_item_field(c: vec2<i32>) -> vec4<f32> {
+    let n = i32(u.grid_size);
+    var field = vec3<f32>(0.0);
+    let origin = 2 * c;
+    for (var y = -1; y <= 2; y++) {
+        for (var x = -1; x <= 2; x++) {
+            let fine = vec2<i32>(wrap1(origin.x + x, n), wrap1(origin.y + y, n));
+            let word = ground[u32(fine.y) * u.grid_size + u32(fine.x)];
+            if (word == 0u) { continue; }
+            let id = ground_id(word);
+            let amount = f32(ground_amount(word)) / 16.0;
+            let q = (vec2<f32>(fine) + 0.5 + ground_offset(word)) * 0.5 - 0.5;
+            let delta = abs(q - vec2<f32>(c));
+            let weight = max(1.0 - delta.x, 0.0) * max(1.0 - delta.y, 0.0);
+            if (id < mu.num_minerals) {
+                field.x += amount * weight;
+            } else {
+                field.y += amount * weight;
+                field.z += max(mu.recipes[id].a - 1.0, 0.0) * amount * weight;
+            }
+        }
+    }
+    return vec4<f32>(field, 0.0);
+}
+
+@compute @workgroup_size(8, 8)
+fn item_field_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let size = textureDimensions(items_med_raw_out);
+    if (any(gid.xy >= size)) { return; }
+    textureStore(items_med_raw_out, vec2<i32>(gid.xy), raw_item_field(vec2<i32>(gid.xy)));
 }
 
 // ---------------------------------------------------------------------------------------------

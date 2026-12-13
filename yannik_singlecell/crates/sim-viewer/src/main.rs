@@ -2,8 +2,8 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -25,7 +25,10 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 #[derive(Parser, Debug)]
-#[command(name = "sim-viewer", about = "Flutterfly interactive WebGPU ALife viewer")]
+#[command(
+    name = "sim-viewer",
+    about = "Flutterfly interactive WebGPU ALife viewer"
+)]
 struct Cli {
     /// Optional `.flf` checkpoint, JSON `SimConfig`, or built-in preset name.
     /// Supports dragging a `.flf` file directly onto the executable.
@@ -146,7 +149,9 @@ fn resolve_config_arg(spec: &str, seed_override: Option<u64>) -> Result<SimConfi
         "membrane" | "vesicles" | "membrane_vesicles_512" => SimConfig::membrane_vesicles_512(),
         "search" | "default" | "butterfly_search_512" => SimConfig::search_default(),
         "clonal" | "clonal_butterfly_512" => SimConfig::clonal_butterfly_512(),
-        "adhesion" | "adhesion_tissues" | "adhesion_tissues_512" => SimConfig::adhesion_tissues_512(),
+        "adhesion" | "adhesion_tissues" | "adhesion_tissues_512" => {
+            SimConfig::adhesion_tissues_512()
+        }
         "adhesion_colonies" | "adhesion_colonies_512" => SimConfig::adhesion_colonies_512(),
         "hero" | "hero_1m" | "hero_1m_1024" => SimConfig::hero_1m(),
         "dense" | "dense_2m" | "dense_hero_2m_1024" => SimConfig::dense_hero_2m(),
@@ -363,8 +368,7 @@ impl ViewerState {
             None,
             None,
         );
-        let egui_renderer =
-            egui_wgpu::Renderer::new(&gpu.device, surface_format, None, 1, false);
+        let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, surface_format, None, 1, false);
 
         let shaders_dir = detect_shaders_dir(cli.shaders_dir.clone());
         let (watcher, reload_rx) = match &shaders_dir {
@@ -424,9 +428,7 @@ impl ViewerState {
         self.window.set_title(&title);
     }
 
-    fn start_shader_watcher(
-        dir: &PathBuf,
-    ) -> (Option<RecommendedWatcher>, Option<Receiver<()>>) {
+    fn start_shader_watcher(dir: &PathBuf) -> (Option<RecommendedWatcher>, Option<Receiver<()>>) {
         let (tx, rx) = mpsc::channel();
         let watcher_res = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(event) = res {
@@ -487,7 +489,10 @@ impl ViewerState {
         if errs.is_empty() {
             self.set_banner("Hot-reloaded WGSL shaders cleanly", false);
         } else {
-            self.set_banner(format!("WGSL reload failed (kept previous): {}", errs.join(" | ")), true);
+            self.set_banner(
+                format!("WGSL reload failed (kept previous): {}", errs.join(" | ")),
+                true,
+            );
         }
     }
 
@@ -509,12 +514,17 @@ impl ViewerState {
         }
         self.surface_config.width = new_size.width;
         self.surface_config.height = new_size.height;
-        self.surface.configure(&self.gpu.device, &self.surface_config);
+        self.surface
+            .configure(&self.gpu.device, &self.surface_config);
         self.renderer.resize(new_size.width, new_size.height);
     }
 
     fn screen_to_world_delta(&self, dx: f64, dy: f64) -> (f32, f32) {
-        let min_dim = self.surface_config.width.min(self.surface_config.height).max(1) as f32;
+        let min_dim = self
+            .surface_config
+            .width
+            .min(self.surface_config.height)
+            .max(1) as f32;
         let world_per_px = self.config.grid_size as f32 / (min_dim * self.camera.zoom);
         (dx as f32 * world_per_px, dy as f32 * world_per_px)
     }
@@ -539,8 +549,10 @@ impl ViewerState {
     }
 
     fn inspect_at_cursor(&mut self) {
-        let px = (self.last_cursor[0].round() as u32).min(self.surface_config.width.saturating_sub(1));
-        let py = (self.last_cursor[1].round() as u32).min(self.surface_config.height.saturating_sub(1));
+        let px =
+            (self.last_cursor[0].round() as u32).min(self.surface_config.width.saturating_sub(1));
+        let py =
+            (self.last_cursor[1].round() as u32).min(self.surface_config.height.saturating_sub(1));
         let res = self.engine.resources();
         let slot = self
             .renderer
@@ -570,7 +582,10 @@ impl ViewerState {
     }
 
     fn save_preset_json(&mut self) {
-        let filename = format!("{}_preset.json", sanitize_filename_stem(&self.config.preset_name));
+        let filename = format!(
+            "{}_preset.json",
+            sanitize_filename_stem(&self.config.preset_name)
+        );
         match serde_json::to_string_pretty(&self.config)
             .map_err(anyhow::Error::from)
             .and_then(|s| std::fs::write(&filename, s).map_err(anyhow::Error::from))
@@ -597,7 +612,10 @@ impl ViewerState {
                 self.loaded_checkpoint = Some(path);
                 self.update_window_title();
                 self.set_banner(
-                    format!("Loaded {} (tick {}, pop {})", name, meta.tick, meta.live_count),
+                    format!(
+                        "Loaded {} (tick {}, pop {})",
+                        name, meta.tick, meta.live_count
+                    ),
                     false,
                 );
             }
@@ -622,7 +640,10 @@ impl ViewerState {
                 self.loaded_checkpoint = Some(path);
                 self.update_window_title();
                 self.set_banner(
-                    format!("Saved {} (tick {}, pop {})", name, meta.tick, meta.live_count),
+                    format!(
+                        "Saved {} (tick {}, pop {})",
+                        name, meta.tick, meta.live_count
+                    ),
                     false,
                 );
             }
@@ -725,7 +746,10 @@ impl ViewerState {
                 self.loaded_checkpoint = None;
                 self.update_window_title();
                 self.set_banner(
-                    format!("Reset '{}' (seed {})", self.config.preset_name, self.config.seed),
+                    format!(
+                        "Reset '{}' (seed {})",
+                        self.config.preset_name, self.config.seed
+                    ),
                     false,
                 );
             }
@@ -840,7 +864,10 @@ impl ViewerState {
                 .show(ctx, |ui| {
                     egui::Frame::new()
                         .fill(egui::Color32::from_rgba_unmultiplied(12, 24, 38, 235))
-                        .stroke(egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(100, 195, 255)))
+                        .stroke(egui::Stroke::new(
+                            2.0_f32,
+                            egui::Color32::from_rgb(100, 195, 255),
+                        ))
                         .corner_radius(10.0)
                         .inner_margin(egui::Margin::symmetric(24, 16))
                         .show(ui, |ui| {
@@ -889,15 +916,17 @@ impl ViewerState {
                     ui.monospace(format!("Target U: {:.3}", info.target_density));
                     ui.separator();
                     ui.label(format!("Hidden state ({} neurons):", info.hidden.len()));
-                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                        for (i, h) in info.hidden.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.monospace(format!("h{i:<2}: {:+.2}", h));
-                                let frac = (h * 0.5 + 0.5).clamp(0.0, 1.0);
-                                ui.add(egui::ProgressBar::new(frac).desired_width(110.0));
-                            });
-                        }
-                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            for (i, h) in info.hidden.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.monospace(format!("h{i:<2}: {:+.2}", h));
+                                    let frac = (h * 0.5 + 0.5).clamp(0.0, 1.0);
+                                    ui.add(egui::ProgressBar::new(frac).desired_width(110.0));
+                                });
+                            }
+                        });
                 });
             if !open {
                 self.inspected = None;
@@ -1466,7 +1495,8 @@ impl ViewerState {
         let surface_tex = match self.surface.get_current_texture() {
             Ok(t) => t,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(&self.gpu.device, &self.surface_config);
+                self.surface
+                    .configure(&self.gpu.device, &self.surface_config);
                 return;
             }
             Err(wgpu::SurfaceError::OutOfMemory) => {
@@ -1498,12 +1528,12 @@ impl ViewerState {
             pixels_per_point: full_output.pixels_per_point,
         };
 
-        let mut encoder =
-            self.gpu
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("viewer-frame"),
-                });
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("viewer-frame"),
+            });
 
         // Zero-copy render of simulation directly to swapchain
         {
@@ -1578,7 +1608,8 @@ impl ApplicationHandler for ViewerApp {
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
-                self.startup_error = Some(anyhow::Error::from(e).context("Failed to create viewer window"));
+                self.startup_error =
+                    Some(anyhow::Error::from(e).context("Failed to create viewer window"));
                 event_loop.exit();
                 return;
             }
@@ -1660,9 +1691,7 @@ impl ApplicationHandler for ViewerApp {
                     state.zoom_at_cursor(factor);
                 }
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed =>
-            {
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match code {
                         KeyCode::Escape => event_loop.exit(),
@@ -1673,10 +1702,12 @@ impl ApplicationHandler for ViewerApp {
                             state.step_once = true;
                         }
                         KeyCode::BracketRight => {
-                            state.target_steps_per_sec = (state.target_steps_per_sec * 2.0).min(512.0);
+                            state.target_steps_per_sec =
+                                (state.target_steps_per_sec * 2.0).min(512.0);
                         }
                         KeyCode::BracketLeft => {
-                            state.target_steps_per_sec = (state.target_steps_per_sec * 0.5).max(1.0);
+                            state.target_steps_per_sec =
+                                (state.target_steps_per_sec * 0.5).max(1.0);
                         }
                         KeyCode::KeyR => {
                             state.camera = CameraState::centered(state.config.grid_size);
@@ -1692,7 +1723,11 @@ impl ApplicationHandler for ViewerApp {
                         }
                         KeyCode::KeyB => {
                             state.render_cfg.bloom_strength =
-                                if state.render_cfg.bloom_strength > 0.01 { 0.0 } else { 0.32 };
+                                if state.render_cfg.bloom_strength > 0.01 {
+                                    0.0
+                                } else {
+                                    0.32
+                                };
                         }
                         KeyCode::KeyM => {
                             state.render_cfg.mode = match state.render_cfg.mode {
@@ -1727,8 +1762,9 @@ impl ApplicationHandler for ViewerApp {
 fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,naga=warn,wgpu_core=warn,wgpu_hal=warn")),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("info,naga=warn,wgpu_core=warn,wgpu_hal=warn")
+            }),
         )
         .init();
 
@@ -1811,10 +1847,8 @@ mod tests {
         assert!(is_flf_path(Path::new("FOO.FLF")));
         assert!(!is_flf_path(Path::new("foo.json")));
 
-        let tmp = std::env::temp_dir().join(format!(
-            "sim_viewer_magic_test_{}.bin",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("sim_viewer_magic_test_{}.bin", std::process::id()));
         std::fs::write(&tmp, b"FLF1rest").unwrap();
         assert!(is_flf_path(&tmp));
         std::fs::write(&tmp, b"NOPErest").unwrap();

@@ -229,8 +229,8 @@ fn append_synthetic_butterfly(
         let theta = u[0] * std::f32::consts::PI; // 0..pi on right half
         let r_frac = u[1].sqrt();
         // Butterfly wing envelope: wider near upper-outer tip, pinched near waist
-        let lobe_r = wing_span
-            * (0.55 + 0.48 * theta.sin() + 0.22 * (2.0 * theta - 0.4).sin().max(0.0));
+        let lobe_r =
+            wing_span * (0.55 + 0.48 * theta.sin() + 0.22 * (2.0 * theta - 0.4).sin().max(0.0));
         let rad = r_frac * lobe_r;
         let lx = 1.6 * scale + rad * theta.sin().max(0.08);
         let ly = rad * theta.cos() * 0.72 + wing_sweep * lx + 1.8 * scale;
@@ -297,7 +297,14 @@ fn append_circle_distractor(
         let wx = (center[0] + r * ang.cos()).rem_euclid(grid_size);
         let wy = (center[1] + r * ang.sin()).rem_euclid(grid_size);
         let rgb = if r < radius * 0.55 { rgb_core } else { rgb_rim };
-        out.push(make_cell([wx, wy], [0.0, 0.0], [1.0, 0.0], 1.8, lineage_id, rgb));
+        out.push(make_cell(
+            [wx, wy],
+            [0.0, 0.0],
+            [1.0, 0.0],
+            1.8,
+            lineage_id,
+            rgb,
+        ));
     }
 }
 
@@ -314,7 +321,8 @@ fn append_noise_distractor(
         let u = rand01(seed, 501, i, 13);
         let ang = u[0] * std::f32::consts::TAU;
         // Strongly asymmetric distorted radius
-        let asym = 0.45 + 0.75 * (ang + 0.8).sin().max(0.0) + 0.55 * (3.0 * ang - 0.5).cos().max(0.0);
+        let asym =
+            0.45 + 0.75 * (ang + 0.8).sin().max(0.0) + 0.55 * (3.0 * ang - 0.5).cos().max(0.0);
         let r = radius * u[1].sqrt() * asym;
         let wx = (center[0] + r * ang.cos()).rem_euclid(grid_size);
         let wy = (center[1] + r * ang.sin()).rem_euclid(grid_size);
@@ -364,7 +372,9 @@ fn upload_synthetic_cells(engine: &mut SimEngine, live_cells: &[Cell], tick: u32
         med: vec![[0.0; 4]; m * m],
         coarse: vec![[0.0; 4]; c * c],
         food: vec![0; g * g],
-        cell_ids: (0..cfg.max_cells).map(|slot| fresh_cell_id(tick, slot)).collect(),
+        cell_ids: (0..cfg.max_cells)
+            .map(|slot| fresh_cell_id(tick, slot))
+            .collect(),
         adhesion: vec![0; slots],
         ..EngineState::default()
     };
@@ -441,7 +451,14 @@ pub fn generate_synthetic_suite(
         upload_synthetic_cells(&mut engine, &cells, 0)?;
         let fname = format!("butterflies/butterfly_{i:02}.png");
         let res = engine.resources();
-        renderer.save_png(&res, &cam_center, &rcfg, crop_size, crop_size, &out_dir.join(&fname))?;
+        renderer.save_png(
+            &res,
+            &cam_center,
+            &rcfg,
+            crop_size,
+            crop_size,
+            &out_dir.join(&fname),
+        )?;
         butterfly_targets.push(fname);
     }
 
@@ -460,7 +477,14 @@ pub fn generate_synthetic_suite(
         upload_synthetic_cells(&mut engine, &cells, 0)?;
         let fname = format!("distractors/circle_{i:02}.png");
         let res = engine.resources();
-        renderer.save_png(&res, &cam_center, &rcfg, crop_size, crop_size, &out_dir.join(&fname))?;
+        renderer.save_png(
+            &res,
+            &cam_center,
+            &rcfg,
+            crop_size,
+            crop_size,
+            &out_dir.join(&fname),
+        )?;
         circle_distractors.push(fname);
     }
 
@@ -478,7 +502,14 @@ pub fn generate_synthetic_suite(
         upload_synthetic_cells(&mut engine, &cells, 0)?;
         let fname = format!("distractors/noise_{i:02}.png");
         let res = engine.resources();
-        renderer.save_png(&res, &cam_center, &rcfg, crop_size, crop_size, &out_dir.join(&fname))?;
+        renderer.save_png(
+            &res,
+            &cam_center,
+            &rcfg,
+            crop_size,
+            crop_size,
+            &out_dir.join(&fname),
+        )?;
         noise_distractors.push(fname);
     }
 

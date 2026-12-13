@@ -90,8 +90,7 @@ impl Storyboard {
         let mut cam = CameraState {
             cx: a.cx + dx * s,
             cy: a.cy + dy * s,
-            zoom: (a.zoom.max(0.5).ln() + (b.zoom.max(0.5).ln() - a.zoom.max(0.5).ln()) * s)
-                .exp(),
+            zoom: (a.zoom.max(0.5).ln() + (b.zoom.max(0.5).ln() - a.zoom.max(0.5).ln()) * s).exp(),
         };
         cam.wrap(grid_size as u32);
 
@@ -152,12 +151,36 @@ impl Mp4Encoder {
         let mut child = Command::new("ffmpeg")
             .args(["-y", "-nostdin", "-loglevel", "error"])
             .args(["-f", "rawvideo", "-pix_fmt", "rgba"])
-            .args(["-s", &format!("{width}x{height}"), "-r", &fps.to_string(), "-i", "-"])
+            .args([
+                "-s",
+                &format!("{width}x{height}"),
+                "-r",
+                &fps.to_string(),
+                "-i",
+                "-",
+            ])
             // Without the explicit matrix, ffmpeg converts with BT.601 and players show shifted colours.
-            .args(["-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int"])
+            .args([
+                "-vf",
+                "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int",
+            ])
             .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
-            .args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"])
-            .args(["-color_range", "tv", "-crf", &crf.to_string(), "-preset", x264_preset])
+            .args([
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+            ])
+            .args([
+                "-color_range",
+                "tv",
+                "-crf",
+                &crf.to_string(),
+                "-preset",
+                x264_preset,
+            ])
             .args(["-movflags", "+faststart", "-f", "mp4"])
             .arg(output)
             .stdin(Stdio::piped())
@@ -185,7 +208,11 @@ impl Mp4Encoder {
             let _ = stderr.read_to_string(&mut errors);
         }
         let status = self.child.wait().context("Failed waiting for ffmpeg")?;
-        anyhow::ensure!(status.success(), "ffmpeg failed ({status}): {}", errors.trim());
+        anyhow::ensure!(
+            status.success(),
+            "ffmpeg failed ({status}): {}",
+            errors.trim()
+        );
         Ok(())
     }
 }
@@ -267,7 +294,10 @@ pub fn follow_organism(
     dx -= g * (dx / g).round();
     let mut dy = ny - cy;
     dy -= g * (dy / g).round();
-    ((cx + 0.25 * dx).rem_euclid(g), (cy + 0.25 * dy).rem_euclid(g))
+    (
+        (cx + 0.25 * dx).rem_euclid(g),
+        (cy + 0.25 * dy).rem_euclid(g),
+    )
 }
 
 /// Export an H.264 BT.709 MP4 video via `ffmpeg` using optional 2x supersampling,
@@ -277,7 +307,8 @@ pub fn export_video(args: RenderVideoArgs) -> Result<()> {
 
     let (mut engine, grid_size) = if args.input.ends_with(".flf") {
         let meta = read_checkpoint_meta(Path::new(&args.input))?;
-        let mut engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), meta.config.clone())?;
+        let mut engine =
+            SimEngine::new(gpu.device.clone(), gpu.queue.clone(), meta.config.clone())?;
         load_checkpoint(&mut engine, Path::new(&args.input))?;
         let g = engine.config().grid_size;
         (engine, g)
@@ -301,7 +332,10 @@ pub fn export_video(args: RenderVideoArgs) -> Result<()> {
     };
 
     if args.warmup_ticks > 0 {
-        info!(ticks = args.warmup_ticks, "Running warmup ticks before video capture");
+        info!(
+            ticks = args.warmup_ticks,
+            "Running warmup ticks before video capture"
+        );
         let mut rem = args.warmup_ticks;
         while rem > 0 {
             let chunk = rem.min(64);
@@ -319,7 +353,10 @@ pub fn export_video(args: RenderVideoArgs) -> Result<()> {
         args.height,
     )?;
     let mut eval_extractor = if args.follow_roi {
-        Some(EvalMapExtractor::new(gpu.device.clone(), gpu.queue.clone())?)
+        Some(EvalMapExtractor::new(
+            gpu.device.clone(),
+            gpu.queue.clone(),
+        )?)
     } else {
         None
     };
@@ -384,7 +421,13 @@ pub fn export_video(args: RenderVideoArgs) -> Result<()> {
 
         let res = engine.resources();
         let rgba = if args.supersample {
-            renderer.render_to_rgba8_supersampled(&res, &camera, &render_cfg, args.width, args.height)?
+            renderer.render_to_rgba8_supersampled(
+                &res,
+                &camera,
+                &render_cfg,
+                args.width,
+                args.height,
+            )?
         } else {
             renderer.render_to_rgba8(&res, &camera, &render_cfg, args.width, args.height)?
         };
@@ -451,12 +494,14 @@ pub struct BreedHeroArgs {
 
 /// Build a constant-density Hero SimConfig scaled from `base` onto `grid_size` & `target_pop`.
 pub fn scale_config_to_hero(mut base: SimConfig, grid_size: u32, target_pop: u32) -> SimConfig {
-    let old_density = (base.target_pop as f32) / ((base.grid_size as f32) * (base.grid_size as f32));
+    let old_density =
+        (base.target_pop as f32) / ((base.grid_size as f32) * (base.grid_size as f32));
     let new_density = (target_pop as f32) / ((grid_size as f32) * (grid_size as f32));
     let density_ratio = (new_density / old_density.max(1e-4)).clamp(0.25, 4.0);
     // Keep physical cell diameter scaled cleanly when moving from 1M to 2M-3M dense hero
     if density_ratio > 1.35 {
-        base.cell_diameter_texels = (base.cell_diameter_texels / density_ratio.sqrt()).clamp(0.5, 1.5);
+        base.cell_diameter_texels =
+            (base.cell_diameter_texels / density_ratio.sqrt()).clamp(0.5, 1.5);
     }
     base.preset_name = format!("{}_hero_{}", base.preset_name, grid_size);
     base.grid_size = grid_size;
@@ -553,7 +598,12 @@ pub fn breed_hero_cli(args: BreedHeroArgs) -> Result<usize> {
         renderer.save_png(&res, &cam, &rcfg, 1024, 1024, png_path)?;
     }
 
-    save_checkpoint(&engine, &gpu.info.name, &render_hash, &args.output_checkpoint)?;
+    save_checkpoint(
+        &engine,
+        &gpu.info.name,
+        &render_hash,
+        &args.output_checkpoint,
+    )?;
     info!(
         specimen = ?args.specimen,
         output = ?args.output_checkpoint,
@@ -620,7 +670,9 @@ fn checkpoint_tail_counts_final_partial_interval() {
 
 fn finish_snapshot(writer: &mut Option<std::thread::JoinHandle<Result<()>>>) -> Result<()> {
     if let Some(handle) = writer.take() {
-        handle.join().map_err(|_| anyhow::anyhow!("checkpoint writer panicked"))??;
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("checkpoint writer panicked"))??;
     }
     Ok(())
 }
@@ -639,7 +691,9 @@ struct MetricsLine<'a> {
 /// + periodic macro PNGs + rolling checkpoints + optional genome bank I/O (for Milestone 3).
 pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
     std::fs::create_dir_all(&args.out_dir)?;
-    let cfg = args.network.apply(resolve_preset(&args.preset, args.seed)?)?;
+    let cfg = args
+        .network
+        .apply(resolve_preset(&args.preset, args.seed)?)?;
     let gpu = GpuContext::new_headless(args.gpu)?;
     let mut engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), cfg.clone())?;
 
@@ -653,7 +707,9 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
     if args.keep_last_checkpoints > 0 {
         std::fs::write(
             args.out_dir.join("initial_state_hash.txt"),
-            blake3::Hash::from_bytes(engine.compute_state_hash()).to_hex().as_str(),
+            blake3::Hash::from_bytes(engine.compute_state_hash())
+                .to_hex()
+                .as_str(),
         )?;
     }
 
@@ -731,15 +787,27 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
             let eval_map = eval_extractor.extract(&engine)?;
             let flm_path = args.out_dir.join(format!("eval_t{tick:06}.flm"));
             eval_map.save_binary(&flm_path)?;
-            let materials = engine.crafting_tree().zip(engine.read_materials()).map(|(tree, snapshot)| {
-                let metrics =
-                    MaterialMetrics::new(tree, &snapshot, &engine.live_enzymes(), &crafted_before);
-                crafted_before = snapshot.counters.iter().map(|c| c.crafted_total).collect();
-                metrics
-            });
+            let materials =
+                engine
+                    .crafting_tree()
+                    .zip(engine.read_materials())
+                    .map(|(tree, snapshot)| {
+                        let metrics = MaterialMetrics::new(
+                            tree,
+                            &snapshot,
+                            &engine.live_enzymes(),
+                            &crafted_before,
+                        );
+                        crafted_before =
+                            snapshot.counters.iter().map(|c| c.crafted_total).collect();
+                        metrics
+                    });
             serde_json::to_writer(
                 &mut metrics_file,
-                &MetricsLine { tier0: &eval_map.metrics, materials },
+                &MetricsLine {
+                    tier0: &eval_map.metrics,
+                    materials,
+                },
             )?;
             writeln!(metrics_file)?;
             metrics_file.flush()?;
@@ -753,7 +821,10 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
                 break;
             }
             let min_pop = ((cfg.target_pop as f32) * args.early_stop_pop_frac).round() as u32;
-            if tick >= 500 && args.early_stop_pop_frac > 0.0 && eval_map.metrics.live_count < min_pop {
+            if tick >= 500
+                && args.early_stop_pop_frac > 0.0
+                && eval_map.metrics.live_count < min_pop
+            {
                 early_stopped_reason = Some(format!(
                     "extinction live={} < min_pop={} at tick={tick}",
                     eval_map.metrics.live_count, min_pop
@@ -767,7 +838,9 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
                     finish_snapshot(&mut writer)?;
                     let path = args.out_dir.join(format!("ckpt_t{tick:06}.flf"));
                     let write = sim_core::checkpoint::capture_checkpoint(
-                        &engine, &gpu.info.name, &render_hash,
+                        &engine,
+                        &gpu.info.name,
+                        &render_hash,
                     );
                     writer = Some(std::thread::spawn(move || write(&path).map(|_| ())));
                 }
@@ -815,7 +888,9 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
 
     if args.save_preview_png {
         if let Some(ren) = renderer.as_mut() {
-            let final_macro = args.out_dir.join(format!("macro_t{:06}.png", engine.tick()));
+            let final_macro = args
+                .out_dir
+                .join(format!("macro_t{:06}.png", engine.tick()));
             if !final_macro.exists() {
                 let res = engine.resources();
                 ren.save_png(&res, &macro_cam, &macro_rcfg, 768, 768, &final_macro)?;
@@ -829,15 +904,19 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
             let size = args.final_image_size;
             let rgba = ren.render_to_rgba8(&res, &macro_cam, &macro_rcfg, size, size)?;
             // A JPEG: a 4K PNG of a busy world is near 40 MB, this a fifth of that.
-            let jpeg = crate::jpeg::encode_rgba(&rgba, size as u16, size as u16, FINAL_JPEG_QUALITY)?;
+            let jpeg =
+                crate::jpeg::encode_rgba(&rgba, size as u16, size as u16, FINAL_JPEG_QUALITY)?;
             std::fs::write(args.out_dir.join(FINAL_IMAGE), jpeg)?;
         }
     }
 
     if args.save_checkpoint && early_stopped_reason.is_none() {
-        let ckpt_path = args
-            .out_dir
-            .join(format!("{}_s{}_t{:06}.flf", cfg.preset_name, cfg.seed, engine.tick()));
+        let ckpt_path = args.out_dir.join(format!(
+            "{}_s{}_t{:06}.flf",
+            cfg.preset_name,
+            cfg.seed,
+            engine.tick()
+        ));
         save_checkpoint(&engine, &gpu.info.name, &render_hash, &ckpt_path)?;
     }
 

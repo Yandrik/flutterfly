@@ -17,7 +17,7 @@ use std::f32::consts::TAU;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use sim_core::layout::{pack2x16snorm, pack4xi8, pack_flags_color, pcg4d};
+use sim_core::layout::{pack_flags_color, pack2x16snorm, pack4xi8, pcg4d};
 use sim_core::{Cell, GpuContext, SimConfig, SimEngine, save_checkpoint};
 
 /// One kind of cell: adhesion values, polarity bias, forward thrust and hue.
@@ -100,7 +100,10 @@ fn main() -> Result<()> {
     let (Some(name), Some(out)) = (args.next(), args.next()) else {
         bail!("usage: adhesion_demo <sort|engulf|chains|sheets> <out-dir> [gpu]");
     };
-    let gpu_index = args.next().map_or(Ok(0), |s| s.parse()).context("gpu index")?;
+    let gpu_index = args
+        .next()
+        .map_or(Ok(0), |s| s.parse())
+        .context("gpu index")?;
     let out = PathBuf::from(out);
     let plan = scenario(&name)?;
 
@@ -133,8 +136,8 @@ fn main() -> Result<()> {
 
     // Everything in a disc at the scenario's density.
     let centre = cfg.grid_size as f32 * 0.5;
-    let radius =
-        (plan.cells as f32 / (std::f32::consts::PI * plan.density)).sqrt() * cfg.cell_diameter_texels;
+    let radius = (plan.cells as f32 / (std::f32::consts::PI * plan.density)).sqrt()
+        * cfg.cell_diameter_texels;
     state.cells.fill(Cell::default());
     state.weights_lo.fill(0);
     state.weights_hi.fill(0);
@@ -143,13 +146,17 @@ fn main() -> Result<()> {
     let thrust_word = shape.core_weight_words() as usize - 4; // biases of outputs 0..3
     let adhesion_word = shape.weight_words() as usize - 1; // biases of the adhesion outputs
     for slot in 0..plan.cells {
-        let r = pcg4d([cfg.seed as u32, 0xD3E0, slot as u32, 0]).map(|v| (v >> 8) as f32 / 16_777_216.0);
+        let r = pcg4d([cfg.seed as u32, 0xD3E0, slot as u32, 0])
+            .map(|v| (v >> 8) as f32 / 16_777_216.0);
         let kind = plan.kinds[slot % plan.kinds.len()];
         let (sin, cos) = (TAU * r[1]).sin_cos();
         let (psin, pcos) = (TAU * r[2]).sin_cos();
         let [red, green, blue] = sim_core::layout::hsv_to_rgb(kind.hue, 0.85, 0.8);
         state.cells[slot] = Cell {
-            pos: [centre + radius * r[0].sqrt() * cos, centre + radius * r[0].sqrt() * sin],
+            pos: [
+                centre + radius * r[0].sqrt() * cos,
+                centre + radius * r[0].sqrt() * sin,
+            ],
             polarity: [pcos, psin],
             energy: 1.0,
             lineage_id: (kind.hue * 4_294_967_296.0) as u32,
@@ -179,7 +186,12 @@ fn main() -> Result<()> {
         let path = out.join(format!("{name}_t{:06}.flf", sim.tick()));
         save_checkpoint(sim, &gpu.info.name, "", &path)?;
         let stats = sim.read_stats();
-        println!("{} live={} non_finite={}", path.display(), stats.live_count, stats.non_finite_count);
+        println!(
+            "{} live={} non_finite={}",
+            path.display(),
+            stats.live_count,
+            stats.non_finite_count
+        );
         Ok(())
     };
     save(&sim)?;

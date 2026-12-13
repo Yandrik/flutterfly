@@ -18,6 +18,10 @@ use crate::layout::{
     CELL_HIDDEN, RNN_ADHESION_OUTPUTS, RNN_CONTACT_INPUTS, RNN_INPUTS, RNN_OUTPUTS, WEIGHT_SCALE,
 };
 
+/// Extra sensor and action lanes present only in the phase-2 materials network.
+pub const RNN_MATERIAL_INPUTS: u32 = 8;
+pub const RNN_MATERIAL_OUTPUTS: u32 = 4;
+
 /// Largest network the single-pass shader supports.
 pub const MAX_RNN_HIDDEN: u32 = 256;
 /// Default fan-in; networks up to this size are fully connected.
@@ -28,7 +32,11 @@ const DEFAULT_FAN_IN: u32 = 32;
 /// the stream space, clear of the other streams (all below 0x8000_0000). Mirrored in
 /// `lifecycle_apply.wgsl`.
 pub(crate) fn weight_stream(word: u32) -> u32 {
-    if word < 0x1000 { word } else { word | 0x8000_0000 }
+    if word < 0x1000 {
+        word
+    } else {
+        word | 0x8000_0000
+    }
 }
 
 /// Word rows of one genome, in order.
@@ -48,6 +56,12 @@ pub(crate) struct Offsets {
     pub(crate) x_b: u32,
     /// The enzyme genes (one word of 32 bits), in worlds with materials only; otherwise `total`.
     pub(crate) enzymes: u32,
+    /// Weights of the eight materials inputs, two words per neuron.
+    pub(crate) m_in: u32,
+    /// Weights of the four materials outputs, one word per output and group.
+    pub(crate) m_out: u32,
+    /// Biases of the materials outputs.
+    pub(crate) m_b: u32,
     pub(crate) total: u32,
 }
 
@@ -58,6 +72,8 @@ pub struct RnnShape {
     fan_in: u32,
     /// Worlds with materials append one word of enzyme genes to every genome.
     enzymes: bool,
+    /// Phase-2 materials I/O block. Kept separate so phase-1 material genomes remain readable.
+    materials_io: bool,
 }
 
 impl Default for RnnShape {
@@ -67,6 +83,7 @@ impl Default for RnnShape {
             hidden: CELL_HIDDEN,
             fan_in: CELL_HIDDEN,
             enzymes: false,
+            materials_io: false,
         }
     }
 }
@@ -76,6 +93,9 @@ impl std::fmt::Display for RnnShape {
         write!(f, "{} neurons with fan-in {}", self.hidden, self.fan_in)?;
         if self.enzymes {
             write!(f, " and enzyme genes")?;
+        }
+        if self.materials_io {
+            write!(f, " and materials I/O")?;
         }
         Ok(())
     }
@@ -96,17 +116,67 @@ impl RnnShape {
             (4..=hidden).contains(&fan_in) && fan_in % 4 == 0,
             "rnn_fan_in ({fan_in}) must be 0 (automatic) or a multiple of 4 in [4, rnn_hidden = {hidden}]"
         );
-        Ok(Self { hidden, fan_in, enzymes: false })
+        Ok(Self {
+            hidden,
+            fan_in,
+            enzymes: false,
+            materials_io: false,
+        })
     }
 
     /// The same network with (or without) the enzyme word of worlds with materials.
     pub fn with_enzymes(self, enzymes: bool) -> Self {
-        Self { enzymes, ..self }
+        Self {
+            enzymes,
+            materials_io: false,
+            ..self
+        }
     }
 
-    /// Whether genomes end with the enzyme word; also selects the material code of the shaders.
+    /// Adds the phase-2 materials sensors and actions after the enzyme word.
+    pub fn with_materials(self, enabled: bool) -> Self {
+        Self {
+            enzymes: enabled || self.enzymes,
+            materials_io: enabled,
+            ..self
+        }
+    }
+
+    /// Whether genomes include the enzyme gene word.
     pub fn enzymes(self) -> bool {
         self.enzymes
+    }
+
+    /// Whether this shape has the phase-2 eight-input/four-output materials block.
+    pub fn materials_io(self) -> bool {
+        self.materials_io
+    }
+
+    /// Whether an older or narrower genome can be extended by appending zero weights.
+    pub fn can_zero_pad_to(self, target: Self) -> bool {
+        self.hidden == target.hidden
+            && self.fan_in == target.fan_in
+            && self.weight_words() <= target.weight_words()
+            && (!self.enzymes || target.enzymes)
+            && (!self.materials_io || target.materials_io)
+    }
+
+    /// Extends a compatible older genome with zero weights. Existing words stay in place; the
+    /// phase-2 block follows the phase-1 enzyme word.
+    pub fn zero_pad_genome(self, target: Self, genome: &[u32]) -> Result<Vec<u32>> {
+        ensure!(
+            self.can_zero_pad_to(target),
+            "cannot zero-pad a genome from {self} to {target}"
+        );
+        ensure!(
+            genome.len() == self.weight_words() as usize,
+            "genome has {} words, expected {} for {self}",
+            genome.len(),
+            self.weight_words()
+        );
+        let mut converted = vec![0; target.weight_words() as usize];
+        converted[..genome.len()].copy_from_slice(genome);
+        Ok(converted)
     }
 
     /// Genome word that holds the enzyme genes, if there is one.
@@ -155,6 +225,19 @@ impl RnnShape {
         let x_out = core + self.hidden * (RNN_CONTACT_INPUTS / 4);
         let x_b = x_out + RNN_ADHESION_OUTPUTS * self.groups();
         let enzymes = x_b + RNN_ADHESION_OUTPUTS / 4;
+        let m_in = enzymes + u32::from(self.enzymes);
+        let m_out = m_in
+            + if self.materials_io {
+                self.hidden * (RNN_MATERIAL_INPUTS / 4)
+            } else {
+                0
+            };
+        let m_b = m_out
+            + if self.materials_io {
+                RNN_MATERIAL_OUTPUTS * self.groups()
+            } else {
+                0
+            };
         Offsets {
             w_rec,
             b_h,
@@ -166,7 +249,10 @@ impl RnnShape {
             x_out,
             x_b,
             enzymes,
-            total: enzymes + u32::from(self.enzymes),
+            m_in,
+            m_out,
+            m_b,
+            total: m_b + u32::from(self.materials_io),
         }
     }
 
@@ -192,7 +278,7 @@ impl RnnShape {
 /// keeps the material code only in worlds with materials (see [`select_materials`]).
 pub(crate) fn specialize(name: &str, source: &str, shape: RnnShape) -> Result<String> {
     let source = replace_rnn_block(name, source, shape)?;
-    select_materials(name, &source, shape.enzymes)
+    select_materials(name, &source, shape.materials_io)
 }
 
 /// Replaces the `RNN` block of `source`, if the shader has one, by code for `shape`.
@@ -248,7 +334,10 @@ pub(crate) fn select_materials(name: &str, source: &str, materials: bool) -> Res
             }
         }
     }
-    ensure!(region == Region::Outside, "{name}: `{MATERIALS_BEGIN}` without `{MATERIALS_END}`");
+    ensure!(
+        region == Region::Outside,
+        "{name}: `{MATERIALS_BEGIN}` without `{MATERIALS_END}`"
+    );
     Ok(out)
 }
 
@@ -298,8 +387,18 @@ fn sense_block(shape: RnnShape) -> String {
         s.push_str(&text);
         s.push('\n');
     };
+    let input_layout = if shape.materials_io {
+        "24 + 8 contact + 8 materials inputs"
+    } else {
+        "24 + 8 inputs"
+    };
+    let output_layout = if shape.materials_io {
+        "16 + 4 adhesion + 4 materials outputs"
+    } else {
+        "16 + 4 outputs"
+    };
     line(format!(
-        "// 24 + 8 inputs -> {hidden} leaky tanh (fan-in {}) -> 16 + 4 outputs, {} words per genome.",
+        "// {input_layout} -> {hidden} leaky tanh (fan-in {}) -> {output_layout}, {} words per genome.",
         shape.fan_in, at.total
     ));
     for (name, value) in [
@@ -319,13 +418,22 @@ fn sense_block(shape: RnnShape) -> String {
     if !enzymes.is_empty() {
         line(enzymes.trim_end().to_owned());
     }
+    if shape.materials_io {
+        line(format!(
+            "const M_IN: u32 = {}u;\nconst M_OUT: u32 = {}u;\nconst M_B: u32 = {}u;",
+            at.m_in, at.m_out, at.m_b
+        ));
+    }
     line(format!("const GAIN_REC: f32 = {:?};", gain(shape.fan_in)));
     line(format!("const GAIN_OUT: f32 = {:?};\n", gain(hidden)));
 
     // Unpacking dominates larger networks: converting the raw integers and scaling each finished sum
     // once is about 25% faster than normalizing every weight. The results differ in the last bit, so
     // the smallest network keeps the original arithmetic and with it bit-exact replays of old runs.
-    line("// Four weights; one word of all genomes is contiguous, so neighbouring threads share".into());
+    line(
+        "// Four weights; one word of all genomes is contiguous, so neighbouring threads share"
+            .into(),
+    );
     line("// cache lines.".into());
     line("fn w4(word: u32, local: u32) -> vec4<f32> {".into());
     let (open, close) = if hidden == CELL_HIDDEN {
@@ -397,7 +505,10 @@ fn sense_block(shape: RnnShape) -> String {
     ));
     line(format!("    let i = W_IN + n * {}u;", RNN_INPUTS / 4));
     line(format!("    let r = W_REC + n * {taps}u;"));
-    line(format!("    let c = X_IN + n * {}u;", RNN_CONTACT_INPUTS / 4));
+    line(format!(
+        "    let c = X_IN + n * {}u;",
+        RNN_CONTACT_INPUTS / 4
+    ));
     let inputs = (0u32..)
         .zip(["a", "b", "c", "d", "e", "f"])
         .map(|(i, c)| format!("dot(w4({}, local), x.{c})", word("i", i)));
@@ -406,9 +517,20 @@ fn sense_block(shape: RnnShape) -> String {
     let contact = (0u32..)
         .zip(["g", "h"])
         .map(|(i, c)| format!("dot(w4({}, local), x.{c})", word("c", i)));
+    let material = if shape.materials_io {
+        (0u32..)
+            .zip(["i", "j"])
+            .map(|(i, c)| format!("dot(w4({}, local), x.{c})", word("M_IN + n * 2u", i)))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     line(format!(
         "    return {};",
-        join(inputs.chain(recurrent).chain(contact), "\n        + ")
+        join(
+            inputs.chain(recurrent).chain(contact).chain(material),
+            "\n        + "
+        )
     ));
     line("}\n".into());
 
@@ -420,6 +542,17 @@ fn sense_block(shape: RnnShape) -> String {
     let terms = (0..groups).map(|g| format!("dot(w4({}, local), h{g})", word("i", g)));
     line(format!("    return {};", join(terms, "\n        + ")));
     line("}\n".into());
+
+    if shape.materials_io {
+        line(format!(
+            "fn material_output(o: u32, local: u32, {}) -> f32 {{",
+            args(groups, "h")
+        ));
+        line(format!("    let i = M_OUT + o * {groups}u;"));
+        let terms = (0..groups).map(|g| format!("dot(w4({}, local), h{g})", word("i", g)));
+        line(format!("    return {};", join(terms, "\n        + ")));
+        line("}\n".into());
+    }
 
     line(format!(
         "fn adhesion_output(o: u32, local: u32, {}) -> f32 {{",
@@ -444,6 +577,9 @@ fn sense_block(shape: RnnShape) -> String {
     .enumerate()
     {
         line(format!("    y{i}: vec4<f32>,  // {what}"));
+    }
+    if shape.materials_io {
+        line("    y5: vec4<f32>,  // exchange, craft, burn, slot".into());
     }
     line("}\n".into());
 
@@ -476,7 +612,8 @@ fn sense_block(shape: RnnShape) -> String {
     (0..groups).for_each(|g| line(format!("    let h{g} = t.h.v{g} * GAIN_OUT;")));
     let state = join((0..groups).map(|g| format!("h{g}")), ", ");
     for y in 0..RNN_OUTPUTS / 4 {
-        let outputs = (y * 4..y * 4 + 4).map(|o| format!("        output({o}u, local, {state}),\n"));
+        let outputs =
+            (y * 4..y * 4 + 4).map(|o| format!("        output({o}u, local, {state}),\n"));
         line(format!(
             "    t.y{y} = {open}w4({}, local) + vec4<f32>(\n{}    ){close};",
             word("B_OUT", y),
@@ -490,6 +627,14 @@ fn sense_block(shape: RnnShape) -> String {
         RNN_OUTPUTS / 4,
         join(outputs, "")
     ));
+    if shape.materials_io {
+        let outputs = (0..RNN_MATERIAL_OUTPUTS)
+            .map(|o| format!("        material_output({o}u, local, {state}),\n"));
+        line(format!(
+            "    t.y5 = {open}w4(M_B, local) + vec4<f32>(\n{}    ){close};",
+            join(outputs, "")
+        ));
+    }
     line("    return t;\n}".into());
     s
 }
@@ -506,24 +651,53 @@ mod tests {
     fn shape_limits_and_defaults() {
         let default = RnnShape::default();
         assert_eq!(RnnShape::new(8, 0).unwrap(), default);
-        assert_eq!((default.weight_words(), default.hidden_ext_words()), (129, 0));
+        assert_eq!(
+            (default.weight_words(), default.hidden_ext_words()),
+            (129, 0)
+        );
         assert_eq!(default.core_weight_words(), 104);
         for (hidden, fan_in) in [(32, 32), (40, 32), (64, 32)] {
             assert_eq!(RnnShape::new(hidden, 0).unwrap().fan_in(), fan_in);
         }
         let dense = RnnShape::new(64, 64).unwrap();
-        assert_eq!((dense.fan_in(), dense.core_weight_words(), dense.weight_words()), (64, 1700, 1893));
+        assert_eq!(
+            (
+                dense.fan_in(),
+                dense.core_weight_words(),
+                dense.weight_words()
+            ),
+            (64, 1700, 1893)
+        );
         assert_eq!(dense.hidden_ext_words(), 28);
         assert_eq!(RnnShape::new(64, 32).unwrap().core_weight_words(), 1188);
-        for (hidden, fan_in) in [(0, 0), (4, 0), (12, 0), (264, 0), (16, 2), (16, 6), (16, 20)] {
+        let material = default.with_materials(true);
+        assert_eq!(material.enzyme_word(), Some(129));
+        assert_eq!(material.offsets().m_in, 130);
+        assert_eq!(material.offsets().m_out, 146);
+        assert_eq!(material.offsets().m_b, 154);
+        assert_eq!(material.weight_words(), 155);
+        for (hidden, fan_in) in [
+            (0, 0),
+            (4, 0),
+            (12, 0),
+            (264, 0),
+            (16, 2),
+            (16, 6),
+            (16, 20),
+        ] {
             assert!(RnnShape::new(hidden, fan_in).is_err(), "{hidden} {fan_in}");
         }
         // Genome words double as random streams in lifecycle_apply.wgsl and engine.rs, whose other
         // streams start at 0x1000; `weight_stream` moves larger genomes out of their way.
         assert!(dense.weight_words() <= 0x1000);
-        let largest = RnnShape::new(MAX_RNN_HIDDEN, MAX_RNN_HIDDEN).unwrap().weight_words();
+        let largest = RnnShape::new(MAX_RNN_HIDDEN, MAX_RNN_HIDDEN)
+            .unwrap()
+            .weight_words();
         assert!(largest > 0x1000 && largest < 0x8000_0000);
-        assert_eq!((weight_stream(0xfff), weight_stream(0x1000)), (0xfff, 0x8000_1000));
+        assert_eq!(
+            (weight_stream(0xfff), weight_stream(0x1000)),
+            (0xfff, 0x8000_1000)
+        );
     }
 
     #[test]
@@ -551,7 +725,10 @@ mod tests {
 
     #[test]
     fn shader_files_contain_the_default_network() {
-        for (name, source) in [("cell_sense_rnn.wgsl", SENSE), ("lifecycle_apply.wgsl", APPLY)] {
+        for (name, source) in [
+            ("cell_sense_rnn.wgsl", SENSE),
+            ("lifecycle_apply.wgsl", APPLY),
+        ] {
             let generated = replace_rnn_block(name, source, RnnShape::default()).unwrap();
             if std::env::var_os("UPDATE_SHADERS").is_some() {
                 let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders");
@@ -571,24 +748,59 @@ mod tests {
         let source = "a\n  // BEGIN MATERIALS\nb\n  // ELSE MATERIALS\nc\n// END MATERIALS\nd\n// BEGIN MATERIALS\ne\n// END MATERIALS\n";
         assert_eq!(select_materials("x", source, true).unwrap(), "a\nb\nd\ne\n");
         assert_eq!(select_materials("x", source, false).unwrap(), "a\nc\nd\n");
-        for bad in ["// BEGIN MATERIALS\n", "// ELSE MATERIALS\n", "// END MATERIALS\n",
-                    "// BEGIN MATERIALS\n// BEGIN MATERIALS\n// END MATERIALS\n"] {
+        for bad in [
+            "// BEGIN MATERIALS\n",
+            "// ELSE MATERIALS\n",
+            "// END MATERIALS\n",
+            "// BEGIN MATERIALS\n// BEGIN MATERIALS\n// END MATERIALS\n",
+        ] {
             assert!(select_materials("x", bad, true).is_err(), "{bad}");
         }
-        let shape = RnnShape::default().with_enzymes(true);
-        assert_eq!(shape.weight_words(), RnnShape::default().weight_words() + 1);
-        assert_eq!(shape.enzyme_word(), Some(RnnShape::default().weight_words()));
+        let legacy = RnnShape::default().with_enzymes(true);
+        assert_eq!(
+            legacy.weight_words(),
+            RnnShape::default().weight_words() + 1
+        );
+        assert_eq!(
+            legacy.enzyme_word(),
+            Some(RnnShape::default().weight_words())
+        );
+        let shape = RnnShape::default().with_materials(true);
+        assert!(shape.materials_io());
         assert_eq!(RnnShape::default().enzyme_word(), None);
+
+        let old_genome = vec![0x1234_5678; RnnShape::default().weight_words() as usize];
+        let converted = RnnShape::default()
+            .zero_pad_genome(shape, &old_genome)
+            .unwrap();
+        assert_eq!(&converted[..old_genome.len()], old_genome.as_slice());
+        assert!(converted[old_genome.len()..].iter().all(|&word| word == 0));
+        let legacy_genome = vec![0x8765_4321; legacy.weight_words() as usize];
+        let converted = legacy.zero_pad_genome(shape, &legacy_genome).unwrap();
+        assert_eq!(&converted[..legacy_genome.len()], legacy_genome.as_slice());
+        assert!(
+            converted[legacy_genome.len()..]
+                .iter()
+                .all(|&word| word == 0)
+        );
     }
 
     #[test]
     fn every_size_generates_valid_wgsl() {
         for hidden in (8..=MAX_RNN_HIDDEN).step_by(8) {
-            for (fan_in, enzymes) in [(4, false), (8, true), (hidden / 2, false), (hidden, hidden % 64 == 0)] {
-                let shape = RnnShape::new(hidden, fan_in).unwrap().with_enzymes(enzymes);
-                for (name, source) in
-                    [("cell_sense_rnn.wgsl", SENSE), ("lifecycle_apply.wgsl", APPLY)]
-                {
+            for (fan_in, materials) in [
+                (4, false),
+                (8, true),
+                (hidden / 2, false),
+                (hidden, hidden % 64 == 0),
+            ] {
+                let shape = RnnShape::new(hidden, fan_in)
+                    .unwrap()
+                    .with_materials(materials);
+                for (name, source) in [
+                    ("cell_sense_rnn.wgsl", SENSE),
+                    ("lifecycle_apply.wgsl", APPLY),
+                ] {
                     let source = specialize(name, source, shape).unwrap();
                     let module = naga::front::wgsl::parse_str(&source)
                         .unwrap_or_else(|e| panic!("{shape}: {}", e.emit_to_string(&source)));

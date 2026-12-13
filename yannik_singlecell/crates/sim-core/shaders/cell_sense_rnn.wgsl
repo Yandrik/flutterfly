@@ -184,6 +184,11 @@ struct MatStats {
 @group(1) @binding(3) var<storage, read_write> mstats: MatStats;
 // Per tick, cleared before it: SCRATCH_WORDS per cell, then two words per texel (claim, offset).
 @group(1) @binding(4) var<storage, read_write> scratch: array<atomic<u32>>;
+@group(1) @binding(5) var items_med_raw_out: texture_storage_2d<rgba32float, write>;
+@group(1) @binding(6) var items_med_raw: texture_2d<f32>;
+@group(1) @binding(7) var items_med_out: texture_storage_2d<rgba32float, write>;
+@group(1) @binding(8) var items_med: texture_2d<f32>;
+@group(1) @binding(9) var<storage, read_write> material_outputs: array<u32>;
 
 const EMPTY_ITEM: u32 = 63u;
 // One unit in a slot (Q12.12) and on the ground (1/16).
@@ -197,7 +202,7 @@ const LEDGER_STEPS: f32 = 65536.0;
 const LEDGER_PER_FIXED: u32 = 64u;
 
 // Scratch words of a cell.
-const SCRATCH_WORDS: u32 = 8u;
+const SCRATCH_WORDS: u32 = 9u;
 const S_DECISION: u32 = 0u;  // see `Decision`
 const S_WANTS_LO: u32 = 1u;  // item ids 0..31 the cell takes
 const S_WANTS_HI: u32 = 2u;  // item ids 32..63
@@ -206,6 +211,7 @@ const S_GIFT_KEY: u32 = 4u;  // largest giver key offering to this cell
 const S_GIFT_FROM: u32 = 5u; // giver slot + 1 among those with that key
 const S_PICKUP: u32 = 6u;    // ground texel + 1 this cell takes from
 const S_MEAL: u32 = 7u;      // pellet and prey energy credited this tick (FIXED_SCALE)
+const S_ACCEPTING_NEIGHBOUR: u32 = 8u;
 const DROP: u32 = 0xFFFFFFFFu;
 
 fn slot_id(w: u32) -> u32 { return w & 63u; }
@@ -252,6 +258,28 @@ fn can_craft(enzymes: u32, r: Recipe) -> bool {
     return (enzymes & r.require) == r.require && (enzymes & r.forbid) == 0u;
 }
 // END MATBIND
+
+fn craftable(held: vec4<u32>, enzymes: u32) -> bool {
+    for (var m = mu.num_items; m > mu.num_minerals; m--) {
+        let r = mu.recipes[m - 1u];
+        if (!can_craft(enzymes, r)) { continue; }
+        var complete = true;
+        for (var k = 0u; k < 4u; k++) {
+            let input = extractBits(r.inputs, 8u * k, 8u);
+            if (input == 0xFFu) { break; }
+            var found = false;
+            for (var s = 0u; s < 4u; s++) {
+                if (slot_id(held[s]) == input && slot_amount(held[s]) >= SLOT_UNIT) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) { complete = false; break; }
+        }
+        if (complete) { return true; }
+    }
+    return false;
+}
 
 // Ledger words this pass sums per workgroup (see `flush_ledger`).
 const L_UPTAKE: u32 = 0u;
@@ -607,6 +635,9 @@ fn pack_color(rgb: vec3<f32>) -> u32 {
 struct Inputs {
     a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, d: vec4<f32>, e: vec4<f32>, f: vec4<f32>,
     g: vec4<f32>, h: vec4<f32>,
+    // BEGIN MATERIALS
+    i: vec4<f32>, j: vec4<f32>,
+    // END MATERIALS
 }
 
 // BEGIN RNN
@@ -882,6 +913,39 @@ fn update_cell(slot: u32, local: u32) {
         x.g = vec4<f32>(touch.count, touch.bond, grad_feature(unpack2x16snorm(touch.toward), p));
         x.h = unpack4x8snorm(touch.neighbours);
     }
+    // BEGIN MATERIALS
+    let item_sample = bicubic(items_med, cell.pos, 0.5, i32(u.med_size));
+    let item_value_gradient = weber(
+        vec2<f32>(item_sample.dx.z, item_sample.dy.z), item_sample.v.z, LEN_MED
+    );
+    let item_value_features = grad_feature(item_value_gradient, p);
+    let held = cell_items[slot];
+    var filled_slots = 0u;
+    var best_a = 1.0;
+    for (var k = 0u; k < 4u; k++) {
+        let id = slot_id(held[k]);
+        if (id != EMPTY_ITEM) {
+            filled_slots++;
+            best_a = max(best_a, mu.recipes[id].a);
+        }
+    }
+    let normalised_best_a = clamp((best_a - 1.0) / max(mu.a_max - 1.0, EPS), 0.0, 1.0);
+    let accepting_neighbour = select(
+        0.0, 1.0, atomicLoad(&scratch[cell_word(slot, S_ACCEPTING_NEIGHBOUR)]) != 0u
+    );
+    x.i = vec4<f32>(
+        tanh(clamp(item_sample.v.x, 0.0, 10.0)),
+        item_value_features.x,
+        item_value_features.y,
+        tanh(clamp(item_sample.v.y, 0.0, 10.0)),
+    );
+    x.j = vec4<f32>(
+        normalised_best_a,
+        f32(filled_slots) * 0.25,
+        select(0.0, 1.0, craftable(held, enzymes)),
+        accepting_neighbour,
+    );
+    // END MATERIALS
 
     let thought = think(x, load_hidden(cell.hidden, slot), local);
     var h = thought.h;
@@ -892,6 +956,14 @@ fn update_cell(slot: u32, local: u32) {
     let y3 = thought.y3;
     let a0 = act(y0);
     let a1 = act(y1);
+    // BEGIN MATERIALS
+    let material_action = act(thought.y5);
+    let selected_slot = min(u32(floor((material_action.w + 1.0) * 2.0)), 3u);
+    let material_decision = Decision(
+        material_action.x, material_action.y, material_action.z, selected_slot, selected_slot
+    );
+    material_outputs[slot] = pack_decision(material_decision);
+    // END MATERIALS
     // Adhesion values 0..2 and polarity bias, for the cells that touch this one next tick. What a
     // cell shows follows what its network asks for slowly, like proteins on a membrane: a tissue
     // keeps its identity through a flicker of the network, and bonds do not snap on and off.
@@ -902,6 +974,9 @@ fn update_cell(slot: u32, local: u32) {
     // runaway Vicsek streaming bands.
     let motor = u.motor_strength * (
         0.45 * a0.x * p + a0.y * ge + a0.z * gu + a0.w * g0 + a1.x * g3 + a1.y * g6
+        // BEGIN MATERIALS
+        + a1.y * item_value_gradient
+        // END MATERIALS
         + u.chirality_scale * a1.z * vec2<f32>(-p.y, p.x)
     );
 

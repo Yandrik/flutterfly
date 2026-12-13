@@ -2,8 +2,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sim_core::config::{
-    CameraState, CellColor, FieldView, FoodSpawn, MaterialsConfig, RenderConfig, RenderMode, SensorFrame,
-    SimConfig,
+    CameraState, CellColor, FieldView, FoodSpawn, MaterialsConfig, RenderConfig, RenderMode,
+    SensorFrame, SimConfig,
 };
 use sim_core::{CellInspectInfo, CheckpointMeta, CraftingTree, read_checkpoint_meta};
 
@@ -107,7 +107,9 @@ pub fn resolve_preset(name_or_path: &str, seed_override: Option<u64>) -> anyhow:
         "membrane" | "vesicles" | "membrane_vesicles_512" => SimConfig::membrane_vesicles_512(),
         "search" | "default" | "butterfly_search_512" => SimConfig::search_default(),
         "clonal" | "clonal_butterfly_512" => SimConfig::clonal_butterfly_512(),
-        "adhesion" | "adhesion_tissues" | "adhesion_tissues_512" => SimConfig::adhesion_tissues_512(),
+        "adhesion" | "adhesion_tissues" | "adhesion_tissues_512" => {
+            SimConfig::adhesion_tissues_512()
+        }
         "adhesion_colonies" | "adhesion_colonies_512" => SimConfig::adhesion_colonies_512(),
         "hero" | "hero_1m" | "hero_1m_1024" => SimConfig::hero_1m(),
         "dense" | "dense_2m" | "dense_hero_2m_1024" => SimConfig::dense_hero_2m(),
@@ -394,7 +396,6 @@ pub struct EnergyLedger {
 }
 
 /// Materials part of a cell inspection (materials_plan.md 8.10); absent in worlds without materials
-/// and in worlds without materials.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CellMaterialsInspect {
     /// The 4 inventory slots in order; `None` = empty (id 63).
@@ -421,7 +422,11 @@ pub struct MaterialsViewUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_color: Option<CellColor>,
     /// Absent = unchanged, `null` = clear the selection.
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub selected_material: Option<Option<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_items: Option<bool>,
@@ -736,27 +741,48 @@ mod tests {
             r#"{"type":"render_style","field_view":"single_material","cell_color":"tier_held","selected_material":9}"#,
         )
         .unwrap();
-        let ClientMessage::RenderStyle { field_view, materials_view, .. } = msg else { panic!() };
+        let ClientMessage::RenderStyle {
+            field_view,
+            materials_view,
+            ..
+        } = msg
+        else {
+            panic!()
+        };
         assert_eq!(field_view, Some(FieldView::SingleMaterial));
         let mut r = RenderConfig::default();
         materials_view.apply_to(&mut r);
-        assert_eq!((r.cell_color, r.selected_material, r.show_items), (CellColor::TierHeld, Some(9), true));
+        assert_eq!(
+            (r.cell_color, r.selected_material, r.show_items),
+            (CellColor::TierHeld, Some(9), true)
+        );
 
         let msg: ClientMessage =
             serde_json::from_str(r#"{"type":"render_style","selected_material":null}"#).unwrap();
-        let ClientMessage::RenderStyle { materials_view, .. } = msg else { panic!() };
+        let ClientMessage::RenderStyle { materials_view, .. } = msg else {
+            panic!()
+        };
         materials_view.apply_to(&mut r);
         assert_eq!(r.selected_material, None);
 
-        let msg: ClientMessage = serde_json::from_str(r#"{"type":"render_style","exposure":1.0}"#).unwrap();
-        let ClientMessage::RenderStyle { materials_view, .. } = msg else { panic!() };
+        let msg: ClientMessage =
+            serde_json::from_str(r#"{"type":"render_style","exposure":1.0}"#).unwrap();
+        let ClientMessage::RenderStyle { materials_view, .. } = msg else {
+            panic!()
+        };
         materials_view.apply_to(&mut r);
         assert_eq!(r.cell_color, CellColor::TierHeld);
 
         // Snapshots from before the materials view still parse.
-        let old = serde_json::to_value(RenderStyleSnapshot::from(&RenderConfig::default())).unwrap();
+        let old =
+            serde_json::to_value(RenderStyleSnapshot::from(&RenderConfig::default())).unwrap();
         let mut old = old.as_object().unwrap().clone();
-        for key in ["cell_color", "selected_material", "show_items", "handover_flashes"] {
+        for key in [
+            "cell_color",
+            "selected_material",
+            "show_items",
+            "handover_flashes",
+        ] {
             old.remove(key);
         }
         let snap: RenderStyleSnapshot = serde_json::from_value(old.into()).unwrap();
@@ -765,10 +791,13 @@ mod tests {
 
     #[test]
     fn materials_messages_parse() {
-        let msg: ClientMessage =
-            serde_json::from_str(r#"{"type":"update_materials","mineral_spawn_rate":0.004,"share_enabled":false}"#)
-                .unwrap();
-        let ClientMessage::UpdateMaterials(update) = msg else { panic!() };
+        let msg: ClientMessage = serde_json::from_str(
+            r#"{"type":"update_materials","mineral_spawn_rate":0.004,"share_enabled":false}"#,
+        )
+        .unwrap();
+        let ClientMessage::UpdateMaterials(update) = msg else {
+            panic!()
+        };
         let mut m = MaterialsConfig::default();
         update.apply_to(&mut m);
         assert_eq!((m.mineral_spawn_rate, m.share_enabled), (0.004, false));
@@ -777,20 +806,40 @@ mod tests {
             r#"{"type":"preview_crafting_tree","materials":{"num_minerals":4,"recipe_seed":7},"seed":null}"#,
         )
         .unwrap();
-        let ClientMessage::PreviewCraftingTree { materials, seed } = msg else { panic!() };
-        assert_eq!((materials.num_minerals, materials.recipe_seed, seed), (4, Some(7), None));
+        let ClientMessage::PreviewCraftingTree { materials, seed } = msg else {
+            panic!()
+        };
+        assert_eq!(
+            (materials.num_minerals, materials.recipe_seed, seed),
+            (4, Some(7), None)
+        );
         assert_eq!(materials.num_materials, 16);
 
         // Load jobs from dashboards without materials still parse.
-        let msg: ClientMessage = serde_json::from_str(r#"{"type":"load_job","preset":"search"}"#).unwrap();
-        assert!(matches!(msg, ClientMessage::LoadJob { materials: None, .. }));
+        let msg: ClientMessage =
+            serde_json::from_str(r#"{"type":"load_job","preset":"search"}"#).unwrap();
+        assert!(matches!(
+            msg,
+            ClientMessage::LoadJob {
+                materials: None,
+                ..
+            }
+        ));
 
         let tree = CraftingTree::generate(7, &materials);
-        let json = serde_json::to_value(ServerMessage::CraftingTree { preview: true, tree: Some(tree) }).unwrap();
+        let json = serde_json::to_value(ServerMessage::CraftingTree {
+            preview: true,
+            tree: Some(tree),
+        })
+        .unwrap();
         assert_eq!(json["type"], "crafting_tree");
         assert_eq!(json["tree"]["items"][0]["kind"], "mineral");
         assert_eq!(json["tree"]["summary"]["num_minerals"], 4);
-        let json = serde_json::to_value(ServerMessage::CraftingTree { preview: false, tree: None }).unwrap();
+        let json = serde_json::to_value(ServerMessage::CraftingTree {
+            preview: false,
+            tree: None,
+        })
+        .unwrap();
         assert!(json["tree"].is_null());
     }
 }

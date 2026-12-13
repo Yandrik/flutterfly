@@ -664,7 +664,8 @@ impl SimConfig {
         );
         if self.food_particles || self.predation || self.adhesion {
             anyhow::ensure!(
-                self.cell_diameter_texels > 0.0 && self.cell_diameter_texels <= self.grid_size as f32 * 0.5,
+                self.cell_diameter_texels > 0.0
+                    && self.cell_diameter_texels <= self.grid_size as f32 * 0.5,
                 "feeding and adhesion require a positive cell diameter no larger than half the world"
             );
         }
@@ -685,7 +686,7 @@ impl SimConfig {
     /// Resolved network shape, or why the configured one is invalid.
     /// Network shape; worlds with materials carry the enzyme word behind the weights.
     pub fn rnn_shape(&self) -> anyhow::Result<RnnShape> {
-        Ok(RnnShape::new(self.rnn_hidden, self.rnn_fan_in)?.with_enzymes(self.materials.enabled))
+        Ok(RnnShape::new(self.rnn_hidden, self.rnn_fan_in)?.with_materials(self.materials.enabled))
     }
 }
 
@@ -710,7 +711,9 @@ fn expand_dotted_keys(value: &mut serde_json::Value) {
             if !next.is_object() {
                 *next = serde_json::Value::Object(Default::default());
             }
-            let serde_json::Value::Object(inner) = next else { unreachable!() };
+            let serde_json::Value::Object(inner) = next else {
+                unreachable!()
+            };
             slot = inner;
         }
     }

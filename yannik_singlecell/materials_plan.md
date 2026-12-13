@@ -1,6 +1,6 @@
 # Minerals, Materials & Crafting: Design and Implementation Plan
 
-Status: phase 0 (tree) and the engine side of phase 1 (automatic economy) are implemented; section 8 is the contract and records what was built.
+Status: phases 0–3 are implemented in the engine; phase 4 renderer work is tracked separately. Section 8 records the current contract.
 
 ## 1. The idea
 
@@ -216,6 +216,8 @@ Input 31 is computed in the neighbour pass from the previous tick's outputs, so 
 
 The genome currently has `24 inputs → H → 16 outputs`, and all 16 outputs are used (7 motor, 8 emission, 1 division). Make `inputs` and `outputs` part of `RnnShape`, like `hidden`. `rnn.rs` already generates the WGSL from the shape, so worlds with materials just use a wider shape:
 
+This initial numbering predates the merged contact-adhesion block. The implemented material lanes are 32..39 and 20..23; section 8.6 is authoritative for the final architecture and input scaling.
+
 **+8 inputs (24 → 32):**
 
 | # | Input |
@@ -239,7 +241,7 @@ The genome currently has `24 inputs → H → 16 outputs`, and all 16 outputs ar
 
 A gradient gain on the value field (as with `∇M₀`) is worth adding to the motor term so cells can steer straight to deposits. Folding it into an existing gain keeps the output count at 20.
 
-Genome cost at `H = 8`: `416 → 516` bytes (+24 %). At larger `H` the extra share shrinks. Genome banks and specimens from worlds without materials don't fit (the README already documents this for network shape), but they could be transplanted by zero-padding the new rows. That's a small converter in `rnn.rs`, and zero weights mean "never craft", which is a sensible default.
+For the core-only network at `H = 8`, the original estimate was `416 → 516` bytes (+24 %); the current contact-capable sizes are in 8.6. Compatible genome banks and specimens are now converted by zero-padding the new material rows, with deterministic founder enzyme bits when the source has none.
 
 ### 3.5 Crafting and burning in `cell_sense_rnn.wgsl`
 
@@ -397,13 +399,13 @@ Phase 1 alone answers the biggest question cheaply: is the economy tuned so that
 
 1. **Deep crafting may be too rare.** The step scaling gives diminishing returns per tier, so per mineral used, shallow materials are the better deal (1.2). Deep materials only win where food intake or the 4 slots are the limit. If evolution stops at tier 1–2, make the scaling less concave (`(1 + s)^γ − 1`, see 1.2) or lower `craft_cost_base` for deeper recipes.
 2. **Hand-over spam.** Cells offering and accepting at random could move items back and forth without purpose. That costs nothing at the moment. If it shows up, add a small energy cost per hand-over (`share_cost`).
-3. **Performance.** Expect +16 B/cell, +4 MiB at 1024² for `items`, one medium texture, and a neighbour hand-over pass that reuses the predation index. The recipe scan runs only for cells with `craft > 0`. Measure with `examples/bench.rs` before and after phase 1.
+3. **Performance.** The release bench on Radeon 890M measured 11.90 ms/tick with materials versus the phase-1 reference of about 7.0 ms/tick. Profile the new material sensing and RNN work before tuning; the run's materials-off search baseline was 6.61 ms/tick.
 4. **Locks too strict or too loose.** If deep locks are too large, nothing past tier 2 evolves; if `enzyme_cost` is too low, generalists win and branches never specialise. The capability counts per material (3.7) show both directly; tune `lock_max_bits`, `enzyme_founder_density` and `enzyme_cost` in a sweep.
 5. **Exploitation.** Cells might farm the bonus by crafting and immediately burning near a deposit, staying sessile. That's a legitimate strategy, but `deposit` relocation (the existing fade-and-relocate mode) keeps the pressure on movement. Since burning is limited to what a cell eats, hoarding alone doesn't help.
 
 ## 8. Implementation contract
 
-Single source of truth for the parallel work after phase 0. Where this section and sections 1–7 disagree, this section wins. Phase 0 (everything in 8.1–8.4 marked *done*) is implemented, and so is the engine side of phase 1 (8.5, 8.6 enzyme word, 8.7, 8.10, 8.11); the rest is the agreed interface.
+Single source of truth for the parallel work after phase 0. Where this section and sections 1–7 disagree, this section wins. Phases 0–3 are implemented; the renderer contract remains in 8.9.
 
 ### 8.1 Rust modules and types (done)
 
@@ -491,7 +493,7 @@ Rust: `crates/sim-server/src/protocol.rs`; TypeScript mirror: `dashboard/src/pro
 }}
 ```
 
-`require`/`forbid` are u32 bit masks (bit i = enzyme gene i). Without `recipe_seed`, `recipe_seed` in the tree is the world seed. The worker sends the engine's tree (`SimEngine::crafting_tree()`), which the engine generates from the config on every reset and whenever the resolved recipe seed changes; once checkpoints store the tree (phase 3), the engine keeps the loaded one.
+`require`/`forbid` are u32 bit masks (bit i = enzyme gene i). Without `recipe_seed`, `recipe_seed` in the tree is the world seed. The worker sends the engine's tree (`SimEngine::crafting_tree()`), which the engine generates from the config on reset and whenever the resolved recipe seed changes; on checkpoint load the full stored tree is restored and remains authoritative.
 
 **Server → client `telemetry`** gains two fields:
 
@@ -547,21 +549,25 @@ From `MaterialStats` and `MaterialCounter` (8.5), read back with the stats:
   - Offset: `supply_ema` and `bonus_ema` are EMAs (α = 0.02) of `I` and `B`. **Deviation from 1.3**: the factor is not computed from `Ī` but from `full_supply_ema`, the EMA of `I / f` (the supply as it would have been without the offset): `f = clamp(1 − material_offset · bonus_ema / full_supply_ema, offset_floor, 1)`. Dividing by an `Ī` that itself shrinks with `f` feeds back and oscillates. `material_energy_share = bonus_ema / (supply_ema + bonus_ema)` stays as defined.
 - **`MaterialCounter`** (32 B, `array<MaterialCounter, 64>`, indexed by item id): `held, ground` (1/16 units, rounded down per slot; recounted by the census), `crafted_total` (cumulative, state), `crafted_tick` (this tick), `first_tick` (`atomicMin`, `NEVER` = undiscovered, state), `capable` (census; 0 for minerals), `_pad × 2`. `held`, `ground` and `capable` are left out of the state hash because reading the stats recounts them.
 
+The common material bind group uses binding 0 `MatUniforms`, 1 `cell_items`, 2 ground `items`, 3 `MaterialStats` + counters, 4 per-tick scratch (9 words per cell, 2 per texel), 8 sampled `items_med`, and 9 persistent `material_outputs` (one packed `u32` per cell). The item-field passes use restricted bind groups to avoid binding the same texture as read and write in one usage scope: binding 5 is the raw storage target for item-field scatter; bindings 6 and 7 are the raw sampled texture and blurred storage target for `field_step.step_items`. `items_med` is rebuilt every tick after ground exchange, so it is derived state and is not checkpointed.
+
 ### 8.6 Genome and network I/O (deviation from 3.4)
 
-Contact adhesion (merged from origin/main) already took the slots that 3.4 planned: inputs 24..31 are the 8 contact senses (`Inputs.g`, `Inputs.h`, `RNN_CONTACT_INPUTS`) and outputs 16..19 are the adhesion readouts (`Thought.y4`, `RNN_ADHESION_OUTPUTS`). The material I/O therefore moves up by 8 inputs and 4 outputs and becomes a third block, appended to the genome the same way the contact block was (`rnn.rs`):
+Contact adhesion (merged from origin/main) already took the slots that 3.4 planned. The final architecture is 40 inputs → H → 24 outputs: core inputs 0..23 and outputs 0..15, contact inputs 24..31 and adhesion outputs 16..19, then materials inputs 32..39 and outputs 20..23. The material block is a third block, appended after the enzyme word (`rnn.rs`):
 
 | Index | Input (`Inputs.i`, `Inputs.j`) | | Index | Output (`Thought.y5`) |
 |---:|---|---|---:|---|
-| 32 | item field: mineral density | | 20 | `exchange` (> +0.25 accept, < −0.25 offer selected slot) |
-| 33–34 | value density gradient pair (`|∇|`, `p·∇`; Cartesian in that frame) | | 21 | `craft` (> 0) |
-| 35 | crafted-material density | | 22 | `burn` (> 0) |
-| 36 | best held `(a − 1)/(a_max − 1)` | | 23 | `slot` (tanh quantised to 4 bins) |
-| 37 | inventory fullness (slots used / 4) | | | |
-| 38 | craftable (held items complete a recipe the genes allow) | | | |
-| 39 | accepting neighbour touching (previous tick) | | | |
+| 32 | `tanh(clamp(mineral_density, 0, 10))` from `items_med.r` | | 20 | `exchange` (> +0.25 accept, < −0.25 offer selected slot) |
+| 33–34 | value gradient, `softsign(10 · ∇value / (0.2 + |value|))`, then `(|g|, p·g)` by default or Cartesian `g` when `sensor_frame != 0` | | 21 | `craft` (> 0) |
+| 35 | `tanh(clamp(crafted_density, 0, 10))` from `items_med.g` | | 22 | `burn` (> 0) |
+| 36 | `clamp((best_a − 1) / max(a_max − 1, ε), 0, 1)`; empty inventory gives 0 | | 23 | `slot` (tanh quantised to 4 bins; also selects the burn slot) |
+| 37 | filled inventory slots / 4 | | | |
+| 38 | 1 if held items complete a recipe allowed by this cell's enzyme word, else 0 | | | |
+| 39 | 1 if a touching neighbour accepted in this tick's intent pass, else 0 (the intent used the previous RNN action) | | | |
 
-Genome words, in order, only with `materials.enabled`: after the end of the adhesion block comes `Offsets.enzymes` (1 word, phase 1; implemented: `RnnShape::with_enzymes(true)` / `shape.enzyme_word()`, which `SimConfig::rnn_shape()` sets from `materials.enabled`, so toggling materials is a change of the network shape and needs a reset; genome banks and specimens record it as `"enzymes": true` in their `RnnMeta`, left out of the JSON otherwise), then phase 2 `m_in` (`H · 2` words: 8 inputs per neuron), `m_out` (`4 · H/4` words), `m_b` (1 word). So a phase-1 genome is a prefix of a phase-2 genome, and a genome from a world without materials is a prefix of both (zero padding = never craft, no enzymes). The enzyme word is excluded from the int8 weight mutation and gets its own bit-flip stream in `lifecycle_apply.wgsl`. Material input terms are added after the contact terms in `hidden_drive`, so existing sums are formed exactly as before.
+Genome words, in order, only with `materials.enabled`: the existing core and contact/adhesion blocks, then `Offsets.enzymes` (one word), `m_in` (`H · 2` words), `m_out` (`4 · H/4` words), and `m_b` (one word). `RnnMeta.materials_io` distinguishes phase-2 genomes; it is omitted when false, as is `enzymes` for worlds without materials. The enzyme word is excluded from int8 weight mutation and gets its own bit-flip stream. Material input terms are added after contact terms, preserving prior sums. At H=8, the current contact-capable shape grows from 129 to 155 words per genome (516 to 620 bytes).
+
+Compatible genome banks and specimens with the same hidden size and fan-in can be loaded into a materials world by appending zero rows; zero material weights leave the new actions neutral until evolution selects them. If the source has no enzyme word, the inserted enzyme word gets deterministic founder-density bits using the target world's seed and founder index (bank index, or source lineage id for a specimen). Existing enzyme words are preserved. Phase-1 genomes with enzymes but no material I/O keep that word and receive zero material rows.
 
 ### 8.7 Headless runner output (`sim-server run`, `video.rs`)
 
@@ -586,7 +592,7 @@ Genome words, in order, only with `materials.enabled`: after the end of the adhe
 
 ### 8.8 Invariants every agent keeps
 
-- `materials.enabled = false`: no buffer, binding or pass is created, the genome shape and `SimStats` are unchanged, and reference hashes, v3–v5 checkpoints and genome banks stay bit-identical. Config JSON is unchanged too (8.2).
+- `materials.enabled = false`: no material buffer, binding or pass is created, the genome shape and `SimStats` are unchanged, and reference hashes, v3–v6 checkpoints and genome banks stay bit-identical. Config JSON is unchanged too (8.2).
 - Item ids < 64; inventory id 63 = empty; ≤ 4 inputs per recipe; inputs distinct.
 - Burning uses `min(a, a_max)`; minerals (`a = 1`) give no bonus.
 - `can_craft(e, m) = (e & require) == require && (e & forbid) == 0`; crafting reads only the cell's own 4 slots.
@@ -607,18 +613,18 @@ The dashboard shows these controls (Visualization: "Cell colouring", "Draw miner
 
 ### 8.10 Inspector and ledger telemetry (dashboard done; engine done)
 
-Both are `Option` and left out of the JSON while `None`. The engine fills both in worlds with materials: `CellInspectInfo::materials` (`sim_core::CellMaterials { slots, enzymes, exchange, selected_slot }`, mapped in `ServerMessage::from_inspect`) and `MaterialsTelemetry::ledger` (in `worker.rs`). In phase 1 `exchange` is the automatic policy's +1 (accept) or −1 (offer), from the decision of the last tick.
+Both are `Option` and left out of the JSON while `None`. The engine fills both in worlds with materials: `CellInspectInfo::materials` (`sim_core::CellMaterials { slots, enzymes, exchange, selected_slot }`, mapped in `ServerMessage::from_inspect`) and `MaterialsTelemetry::ledger` (in `worker.rs`). `exchange` is the last intent decision: the automatic policy reports +1 (accept), −1 (offer), or 0; manual mode reports the network output from the selected slot.
 
 - **`cell_inspect.materials`** (`CellMaterialsInspect`, `protocol.rs`; set to `None` in `ServerMessage::from_inspect`, filled from a new field of `sim_core::CellInspectInfo`): `slots` (4 entries in slot order, each `null` for id 63 or `{"id": u32, "amount": f32}` in units = Q12.12 / 4096), `enzymes` (u32, the genome's enzyme word), `exchange` (f32, output 20 of the last tick; auto mode: +1 accept / −1 offer / 0), `selected_slot` (u32, 0..4, output 23 quantised). Absent without materials. The dashboard derives "Can craft → X", "Missing: Y for X", the craftable list and "1 gene away" from these and the tree.
 - **`telemetry.materials.ledger`** (`EnergyLedger`): the `ledger_*` words of `MaterialStats` for the sampled tick, converted to energy units (`/ MATERIAL_ENERGY_SCALE`): `field_injected, pellets_spawned, material_bonus` (= `material_energy_fixed`), `uptake, meals, predation, lysis` (transfers, not summed), `cost_basal, cost_enzyme, cost_motor, cost_emit, cost_adhesion, cost_divide, cost_craft, field_decay, pellet_decay`. The dashboard's energy-budget chart stacks the three inflows above zero and cell costs (sum of `cost_*`), `field_decay` and `pellet_decay` below; without `ledger` it says the server does not send it yet.
 
-### 8.11 Phase 1 engine (done)
+### 8.11 Engine phases 1–3 (done)
 
-Code: `crates/sim-core/shaders/materials.wgsl` (new), `MATERIALS` regions in `field_step`, `feeding`, `cell_sense_rnn`, `field_resolve` and `lifecycle_apply.wgsl`, `crates/sim-core/src/engine/materials.rs`, `rnn.rs` (enzyme word, `select_materials`).
+Code: `crates/sim-core/shaders/materials.wgsl` (new), `MATERIALS` regions in `field_step`, `feeding`, `cell_sense_rnn`, `field_resolve` and `lifecycle_apply.wgsl`, `crates/sim-core/src/engine/materials.rs`, `rnn.rs` (enzyme word, material I/O and `select_materials`), `checkpoint.rs`, `engine/rewind.rs`, and `sim-server/worker.rs`.
 
-- **Gating.** Shader code between `// BEGIN MATERIALS` and `// ELSE MATERIALS` / `// END MATERIALS` is kept only with materials on, the `ELSE` part only with them off (`rnn::select_materials`, driven by `RnnShape::enzymes()`). Without materials every shader is, line for line, what it was before, materials.wgsl is not compiled, and no buffer, binding or pass exists; state hashes of worlds without materials are bit-identical (checked against the pre-materials commit on this machine for six presets, including adhesion, pellets, predation, replace-energy and a 64-neuron network). With materials, every compute pipeline gets bind group 1 (`MATBIND` block, identical in every shader that has it, enforced by `shared_wgsl_blocks_are_identical`): material uniforms (live settings, the 64 recipe records, ≤ 128 deposit veins), `cell_items`, the ground `items`, the stats buffer and a scratch buffer cleared every tick (8 words per cell, 2 per texel).
-- **Pass order per tick.** `field_step` (supply × `supply_factor`, injection and decay measured) → feeding (`index_cells` now also runs for materials; pellet spawn chance × `supply_factor`; meals recorded per cell) → materials.wgsl `item_drift`, `item_move` (ground items drift like pellets, pushed by cells and each other; minerals spawn on empty texels with the oasis profile of their veins, one unit each) → `intent` → `offer`, `settle_gift`, `receive` (hand-over) → `pick`, `take` (pickup) → `drop_claim`, `drop_apply` → contact → demand → `cell_sense_rnn` (enzyme cost, craft, burn, ledger) → `death_claim`, `death_apply` → resolve and thermostat (offset) → lifecycle (inventory split, enzyme bit flips, divide ledger).
-- **Decisions** come from one place: `Decision { exchange, craft, burn, slot, burn_slot }`, packed into scratch word `S_DECISION` by the `intent` pass and read by the exchange passes and by `craft_and_burn` in `cell_sense_rnn` (`decision_of(slot)`). `intent` calls `auto_decision`. **Phase 1 uses the automatic policy in every world**, whatever `materials.auto` says (`MaterialUniforms::auto_policy = 1`; with `auto` the burn slot is re-picked after crafting). Phase 2: have `cell_sense_rnn` store outputs 20..23 in a persistent per-cell word and let `intent` use it when `auto` is off (the scratch is cleared every tick, so it cannot carry the outputs over).
+- **Gating.** Shader code between `// BEGIN MATERIALS` and `// ELSE MATERIALS` / `// END MATERIALS` is kept only with materials on, the `ELSE` part only with them off (`rnn::select_materials`, driven by `RnnShape::materials_io()`). Without materials every shader and genome stays byte-identical, `materials.wgsl` is not compiled, and no material buffer or pass exists. With materials, compute pipelines bind group 1 with the material resources; the RNN, scatter and blur pipelines use restricted texture layouts where needed. Scratch is cleared every tick (9 words per cell, 2 per texel).
+- **Pass order per tick.** `field_step` (supply × `supply_factor`, injection and decay measured) → feeding → materials.wgsl `item_drift`, `item_move` → `intent` → `neighbour_sense` → `offer`, `settle_gift`, `receive` (hand-over) → `pick`, `take` (pickup) → `drop_claim`, `drop_apply` → contact → bilinear-equivalent `item_field_scatter` and `field_step.step_items` blur → demand → `cell_sense_rnn` (enzyme cost, craft, burn, ledger) → `death_claim`, `death_apply` → resolve and thermostat (offset) → lifecycle (inventory split, enzyme bit flips, divide ledger).
+- **Decisions** use `Decision { exchange, craft, burn, slot, burn_slot }`. The `intent` pass reads the previous tick's persistent `material_outputs[i]` when `materials.auto = false`, or calls `auto_decision` when it is true; it packs the current intent into scratch `S_DECISION`. `cell_sense_rnn` stores outputs 20..23 as the next persistent action because scratch is cleared every tick. In manual mode exchange accepts above +0.25 and offers below −0.25, craft and burn activate above 0, and the tanh slot output selects both offer and burn slots. Automatic mode keeps the deepest-affordable craft and valuable-burn policy.
 - **Automatic policy (deviation from 3.5).** A cell *wants* the inputs of every recipe its genes allow plus every crafted material (it can burn them). It offers the first slot holding something it does not want, otherwise it accepts; it only accepts and picks up what it wants and has room for. Accepting everything would make useless minerals circulate forever. It always crafts (deepest recipe first: scanned from the highest id down, first complete one whose lock fits and whose cost the cell can pay) and always burns its most valuable crafted material.
 - **Hand-over**: an offering cell bids (`atomicMax` of its stable id) for the touching (centres within 1.25 diameters) accepting cell that wants the item, with the largest exchange value, then stable id, then slot; ties of the id are settled by the largest giver slot. The recipient moves up to one unit. Givers whose recipient took another gift keep the item and try again next tick. An offer with no accepting neighbour (or with `share_enabled = false`) is dropped on the cell's texel.
 - **Pickup**: each ground item picks the touching accepting cell with room (pellet `eater()` order: energy, id, slot) that got no gift this tick; each cell takes at most one item (largest texel index), as much as fits.
@@ -626,7 +632,15 @@ Code: `crates/sim-core/shaders/materials.wgsl` (new), `MATERIALS` regions in `fi
 - **Burning** happens only in `cell_sense_rnn`, with `intake = uptake gain + this tick's meal credit` (pellets and prey, recorded by `apply_meals`), so pellet meals are boosted without burning in `apply_meals` itself (location deviation from 3.5; same rule).
 - **Enzyme genes**: founders' bits from `enzyme_founder_density` (per founder, so clonal clusters share a word); daughters flip each bit with `enzyme_mutation_rate` (streams `0x1006..0x100D`); the word is skipped by the int8 mutation; `enzyme_cost · popcount · dt` adds to the basal cost (also in the network's net-rate input).
 - **API**: `SimEngine::crafting_tree()`, `read_materials()` (runs the census: `held`, `ground`, `capable`; blocking; call it on sampling ticks only), `live_enzymes()`, `inspect_cell(..).materials`, `EngineState::{cell_items, items, material_stats, material_counters}` (empty without materials; `upload_state` with empty material fields starts empty inventories), `freeze_supply()` also pins `supply_factor` (mineral spawning has no thermostat and is fixed anyway).
-- **Persistence (phase 3 TODO)**: rewind snapshots already include `cell_items`, the ground items and the stats buffer, and the state hash covers them. Checkpoints do not store them yet (format v6 TODO in `checkpoint.rs::read_state`; a loaded materials world restarts with empty inventories and fresh counters), nor the tree.
+- **Persistence**: rewind snapshots and hashes include `cell_items`, ground items, persistent outputs, material stats/counters and the stored tree. Materials checkpoints use version 6; see 8.12. The derived `items_med` textures rebuild after exchange each tick and are not saved.
 - **Renderer (phase 4 TODO)**: nothing draws ground items or inventories yet; `SimResources` does not expose the material buffers.
 - **Cost**: search preset (512², 100k slots) on a Radeon 890M: 5.9 → 7.0 ms per tick with materials on (about +18 %); unchanged with materials off.
+
+### 8.12 Checkpoint v6 layout and replay
+
+Materials checkpoints use the existing version 6 container. Their JSON header stores the full `CraftingTree` records (`items`, names, colours, recipes, and summary), so loading does not depend on the current tree generator. The compressed body keeps the existing v6 prefix unchanged: tick, `SimStats`, ten section lengths, the cell/network/field/id/adhesion sections, then the food plane when enabled. When the header has a tree, five more lengths and sections follow: `cell_items`, ground `items`, `material_outputs`, one `MaterialStats`, and 64 `MaterialCounter`s. Each length is an element count; the stats section length is 1. The raw and blurred `items_med` textures are derived and rebuilt after the next tick's exchange.
+
+The state hash covers those material sections, persistent outputs, the stateful stats/counter fields, and the full JSON tree. Recounted `held`, `ground`, and `capable` counters remain excluded. A loaded tree is restored into the engine uniforms and is the tree published by the worker, even if a future generator would produce different records. Rewind snapshots include the same material buffers and replay them with the same hash.
+
+Version 6 checkpoints without materials keep their existing version, header fields, payload lengths, and bytes. A phase-1 version 6 materials file has no tree or material sections: it is read with the enzyme-only genome shape, padded with zero material rows, and its material buffers start empty. New materials checkpoints always carry a tree and the full state sections.
 

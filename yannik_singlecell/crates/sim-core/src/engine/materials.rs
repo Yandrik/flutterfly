@@ -8,7 +8,7 @@
 
 use bytemuck::{Pod, Zeroable};
 
-use super::{SimEngine, Slot, compile_shader, lo_slots, texels, with_error_scope};
+use super::{Grid, SimEngine, Slot, compile_shader, lo_slots, texels, with_error_scope};
 use crate::config::SimConfig;
 use crate::crafting::{
     CraftingTree, EMPTY_ITEM, MAX_ITEMS, MaterialCounter, MaterialSnapshot, MaterialStats, NEVER,
@@ -19,7 +19,7 @@ use crate::rnn::RnnShape;
 /// Mineral veins the uniforms hold (15 minerals x 8 veins fit).
 const MAX_DEPOSITS: usize = 128;
 /// Scratch words per cell (`SCRATCH_WORDS` in the shaders) and per texel.
-const SCRATCH_CELL_WORDS: u64 = 8;
+const SCRATCH_CELL_WORDS: u64 = 9;
 const SCRATCH_TEXEL_WORDS: u64 = 2;
 /// Smoothing of the bonus and supply EMAs of the offset, about 50 ticks.
 const OFFSET_EMA_ALPHA: f32 = 0.02;
@@ -38,8 +38,7 @@ pub(super) const STREAM_ENZYMES: u32 = 0x2010;
 pub(crate) struct MaterialUniforms {
     pub num_items: u32,
     pub num_minerals: u32,
-    /// 1: decisions come from the automatic policy. Phase 1 has no network outputs for them, so
-    /// this is always 1; phase 2 sets it from `materials.auto`.
+    /// 1: decisions come from the automatic policy; 0: read persistent RNN actions.
     pub auto_policy: u32,
     pub share_enabled: u32,
     /// `max_stack` at `SLOT_AMOUNT_SCALE`.
@@ -83,7 +82,7 @@ impl MaterialUniforms {
         Self {
             num_items: tree.items.len() as u32,
             num_minerals: tree.num_minerals(),
-            auto_policy: 1,
+            auto_policy: u32::from(m.auto),
             share_enabled: u32::from(m.share_enabled),
             max_stack: m.max_stack * SLOT_AMOUNT_SCALE as u32,
             num_deposits: sites.len().min(MAX_DEPOSITS) as u32,
@@ -105,19 +104,71 @@ impl MaterialUniforms {
 
 /// Group 1 of every compute pipeline in a world with materials.
 pub(super) fn group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    make_layout(device, "materials", &[Slot::Uniform, Slot::Rw, Slot::Rw, Slot::Rw, Slot::Rw])
+    make_sparse_layout(
+        device,
+        "materials",
+        &[
+            (0, Slot::Uniform),
+            (1, Slot::Rw),
+            (2, Slot::Rw),
+            (3, Slot::Rw),
+            (4, Slot::Rw),
+            (8, Slot::Tex),
+            (9, Slot::Rw),
+        ],
+    )
+}
+
+pub(super) fn item_field_scatter_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    make_sparse_layout(
+        device,
+        "material item-field scatter",
+        &[(0, Slot::Uniform), (2, Slot::Rw), (5, Slot::Out)],
+    )
+}
+
+pub(super) fn item_field_blur_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    make_sparse_layout(
+        device,
+        "material item-field blur",
+        &[(6, Slot::Tex), (7, Slot::Out)],
+    )
 }
 
 /// Group 0 of the passes in materials.wgsl.
 pub(super) fn passes_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     use Slot::{Ro, Uniform};
-    make_layout(device, "material passes", &[Uniform, Ro, Ro, Ro, Ro, Ro, Ro])
+    make_layout(
+        device,
+        "material passes",
+        &[Uniform, Ro, Ro, Ro, Ro, Ro, Ro],
+    )
 }
 
 fn make_layout(device: &wgpu::Device, label: &str, slots: &[Slot]) -> wgpu::BindGroupLayout {
     let entries: Vec<_> = (0u32..)
         .zip(slots)
         .map(|(binding, slot)| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: slot.binding_type(),
+            count: None,
+        })
+        .collect();
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &entries,
+    })
+}
+
+fn make_sparse_layout(
+    device: &wgpu::Device,
+    label: &str,
+    slots: &[(u32, Slot)],
+) -> wgpu::BindGroupLayout {
+    let entries: Vec<_> = slots
+        .iter()
+        .map(|&(binding, slot)| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
             ty: slot.binding_type(),
@@ -147,6 +198,8 @@ pub(super) struct MaterialPipelines {
     census_clear: wgpu::ComputePipeline,
     census_cells: wgpu::ComputePipeline,
     census_ground: wgpu::ComputePipeline,
+    item_field_scatter: wgpu::ComputePipeline,
+    neighbour_sense: wgpu::ComputePipeline,
 }
 
 impl MaterialPipelines {
@@ -154,6 +207,7 @@ impl MaterialPipelines {
         device: &wgpu::Device,
         passes: &wgpu::BindGroupLayout,
         group: &wgpu::BindGroupLayout,
+        item_field_scatter_group: &wgpu::BindGroupLayout,
         source: &str,
     ) -> anyhow::Result<Self> {
         use anyhow::Context;
@@ -191,6 +245,23 @@ impl MaterialPipelines {
                 census_clear: make("census_clear"),
                 census_cells: make("census_cells"),
                 census_ground: make("census_ground"),
+                item_field_scatter: {
+                    let groups = [passes, item_field_scatter_group];
+                    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("item_field_scatter"),
+                        bind_group_layouts: &groups,
+                        push_constant_ranges: &[],
+                    });
+                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("item_field_scatter"),
+                        layout: Some(&layout),
+                        module: &module,
+                        entry_point: Some("item_field_scatter"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        cache: None,
+                    })
+                },
+                neighbour_sense: make("neighbour_sense"),
             }
         })
         .context("material pipeline creation failed")
@@ -204,12 +275,21 @@ pub(super) struct MaterialGpu {
     pub(super) cell_items: wgpu::Buffer,
     /// `array<u32, G * G>`: the item on each texel.
     pub(super) ground: wgpu::Buffer,
+    /// Persistent RNN output words, read by `intent` on the following tick.
+    pub(super) outputs: wgpu::Buffer,
     /// `MaterialStats`, then `MaterialCounter` x 64.
     pub(super) stats: wgpu::Buffer,
-    /// Cleared every tick: 8 words per cell, then 2 per texel.
+    /// Cleared every tick: 9 words per cell, then 2 per texel.
     scratch: wgpu::Buffer,
+    /// Raw and blurred medium-resolution ground item fields; rebuilt every tick.
+    _item_field_raw: Grid,
+    _item_field: Grid,
     /// Group 1 of every pipeline.
     pub(super) group: wgpu::BindGroup,
+    /// Restricted resources for item-field scatter.
+    item_field_scatter_group: wgpu::BindGroup,
+    /// Restricted texture bindings for `step_items`, avoiding read/write aliases in its pass.
+    item_field_blur_group: wgpu::BindGroup,
     /// Group 0 of the material passes.
     passes: wgpu::BindGroup,
 }
@@ -219,6 +299,8 @@ impl MaterialGpu {
     pub(super) fn allocate(
         device: &wgpu::Device,
         group_layout: &wgpu::BindGroupLayout,
+        item_field_scatter_layout: &wgpu::BindGroupLayout,
+        item_field_blur_layout: &wgpu::BindGroupLayout,
         passes_layout: &wgpu::BindGroupLayout,
         cfg: &SimConfig,
         sim_uniforms: &wgpu::Buffer,
@@ -246,12 +328,19 @@ impl MaterialGpu {
         );
         let cell_items = buffer("cell_items", slots * 16, state);
         let ground = buffer("ground items", texels(cfg.grid_size) * 4, state);
-        let stats = buffer("material stats", STATS_SIZE + u64::from(MAX_ITEMS) * COUNTER_SIZE, state);
+        let outputs = buffer("material outputs", slots * 4, state);
+        let stats = buffer(
+            "material stats",
+            STATS_SIZE + u64::from(MAX_ITEMS) * COUNTER_SIZE,
+            state,
+        );
         let scratch = buffer(
             "material scratch",
             (slots * SCRATCH_CELL_WORDS + texels(cfg.grid_size) * SCRATCH_TEXEL_WORDS) * 4,
             Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
         );
+        let item_field_raw = Grid::new(device, "items_med raw", cfg.grid_size / 2);
+        let item_field = Grid::new(device, "items_med", cfg.grid_size / 2);
         let bind = |label: &str, layout: &wgpu::BindGroupLayout, buffers: &[&wgpu::Buffer]| {
             let entries: Vec<_> = (0u32..)
                 .zip(buffers)
@@ -266,30 +355,104 @@ impl MaterialGpu {
                 entries: &entries,
             })
         };
-        let group = bind(
-            "materials",
-            group_layout,
-            &[&uniforms, &cell_items, &ground, &stats, &scratch],
-        );
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("materials"),
+            layout: group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: cell_items.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: ground.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: stats.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: scratch.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&item_field.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: outputs.as_entire_binding(),
+                },
+            ],
+        });
+        let item_field_scatter_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material item-field scatter"),
+            layout: item_field_scatter_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: ground.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&item_field_raw.view),
+                },
+            ],
+        });
+        let item_field_blur_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material item-field blur"),
+            layout: item_field_blur_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&item_field_raw.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&item_field.view),
+                },
+            ],
+        });
         let passes = bind(
             "material passes",
             passes_layout,
-            &[sim_uniforms, cells, cell_ids, heads, links, weights[0], weights[1]],
+            &[
+                sim_uniforms,
+                cells,
+                cell_ids,
+                heads,
+                links,
+                weights[0],
+                weights[1],
+            ],
         );
         Self {
             uniforms,
             cell_items,
             ground,
+            outputs,
             stats,
             scratch,
+            _item_field_raw: item_field_raw,
+            _item_field: item_field,
             group,
+            item_field_scatter_group,
+            item_field_blur_group,
             passes,
         }
     }
 
     /// Buffers that make up the material state (checkpoint, rewind, hash), in a fixed order.
-    pub(super) fn state_buffers(&self) -> [&wgpu::Buffer; 3] {
-        [&self.cell_items, &self.ground, &self.stats]
+    pub(super) fn state_buffers(&self) -> [&wgpu::Buffer; 4] {
+        [&self.cell_items, &self.ground, &self.outputs, &self.stats]
     }
 
     /// Zeroes the per-tick words and the scratch; the EMAs, the supply factor and the counters
@@ -315,6 +478,7 @@ impl MaterialGpu {
             (&pipes.item_drift, true),
             (&pipes.item_move, true),
             (&pipes.intent, false),
+            (&pipes.neighbour_sense, false),
             (&pipes.offer, false),
             (&pipes.settle_gift, false),
             (&pipes.receive, false),
@@ -330,6 +494,24 @@ impl MaterialGpu {
                 pass.dispatch_workgroups(cells, 1, 1);
             }
         }
+    }
+
+    /// Builds the raw item field after exchange, in its own pass so the later blur can sample it.
+    pub(super) fn encode_item_field_scatter(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        pipes: &MaterialPipelines,
+        cfg: &SimConfig,
+    ) {
+        pass.set_bind_group(0, &self.passes, &[]);
+        pass.set_bind_group(1, &self.item_field_scatter_group, &[]);
+        pass.set_pipeline(&pipes.item_field_scatter);
+        let side = cfg.grid_size.div_ceil(16);
+        pass.dispatch_workgroups(side, side, 1);
+    }
+
+    pub(super) fn bind_item_field_blur_group<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>) {
+        pass.set_bind_group(1, &self.item_field_blur_group, &[]);
     }
 
     /// After cell_sense_rnn: the inventories of this tick's dead go to the ground.
@@ -349,8 +531,14 @@ impl MaterialGpu {
 
 /// Tick-0 contents of the material state buffers.
 pub(super) fn initial_stats() -> (MaterialStats, [MaterialCounter; MAX_ITEMS as usize]) {
-    let stats = MaterialStats { supply_factor: 1.0, ..MaterialStats::zeroed() };
-    let counters = [MaterialCounter { first_tick: NEVER, ..MaterialCounter::zeroed() }; MAX_ITEMS as usize];
+    let stats = MaterialStats {
+        supply_factor: 1.0,
+        ..MaterialStats::zeroed()
+    };
+    let counters = [MaterialCounter {
+        first_tick: NEVER,
+        ..MaterialCounter::zeroed()
+    }; MAX_ITEMS as usize];
     (stats, counters)
 }
 
@@ -362,7 +550,9 @@ pub(super) fn founder_enzymes(cfg: &SimConfig, founder: u32) -> u32 {
     let density = cfg.materials.enzyme_founder_density;
     (0..8u32).fold(0, |word, k| {
         let r = super::init_unit(cfg, founder, STREAM_ENZYMES + k);
-        (0..4).fold(word, |word, lane| word | (u32::from(r[lane] < density) << (4 * k + lane as u32)))
+        (0..4).fold(word, |word, lane| {
+            word | (u32::from(r[lane] < density) << (4 * k + lane as u32))
+        })
     })
 }
 
@@ -389,11 +579,41 @@ impl SimEngine {
         self.tree.as_ref()
     }
 
+    /// Deterministic founder enzyme word used when an older genome enters a materials world.
+    pub(crate) fn founder_enzymes_for(&self, founder: u32) -> u32 {
+        founder_enzymes(&self.config, founder)
+    }
+
+    /// Installs the full tree saved by a checkpoint before any continuation tick is submitted.
+    pub(crate) fn restore_crafting_tree(&mut self, tree: CraftingTree) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.config.materials.enabled,
+            "checkpoint has a tree but materials are disabled"
+        );
+        anyhow::ensure!(
+            tree.items.len() <= MAX_ITEMS as usize
+                && tree.summary.num_minerals as usize <= tree.items.len(),
+            "checkpoint crafting tree has invalid item counts"
+        );
+        anyhow::ensure!(
+            tree.items
+                .iter()
+                .enumerate()
+                .all(|(id, item)| item.id as usize == id),
+            "checkpoint crafting tree item ids are not contiguous"
+        );
+        self.tree = Some(tree);
+        self.write_material_uniforms();
+        Ok(())
+    }
+
     /// Rewrites the material uniforms from the current config (live settings, supply freeze).
     pub(super) fn write_material_uniforms(&self) {
         if let (Some(gpu), Some(tree)) = (self.material_gpu(), &self.tree) {
-            let uniforms = MaterialUniforms::new(&self.config, tree, self.shape, self.supply_frozen);
-            self.queue.write_buffer(&gpu.uniforms, 0, bytemuck::bytes_of(&uniforms));
+            let uniforms =
+                MaterialUniforms::new(&self.config, tree, self.shape, self.supply_frozen);
+            self.queue
+                .write_buffer(&gpu.uniforms, 0, bytemuck::bytes_of(&uniforms));
         }
     }
 
@@ -401,7 +621,11 @@ impl SimEngine {
     /// counters (one per item of the tree). Blocks until every submitted tick is done. `None`
     /// without materials.
     pub fn read_materials(&self) -> Option<MaterialSnapshot> {
-        let (gpu, pipes, tree) = (self.material_gpu()?, self.pipelines.materials.as_ref()?, self.tree.as_ref()?);
+        let (gpu, pipes, tree) = (
+            self.material_gpu()?,
+            self.pipelines.materials.as_ref()?,
+            self.tree.as_ref()?,
+        );
         let mut encoder = self.encoder("material census");
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -439,17 +663,30 @@ impl SimEngine {
         });
         let lo = lo_slots(&self.config);
         let (buffer, index) = if slot < lo {
-            (&self.gpu.weights_lo, u64::from(word) * u64::from(lo) + u64::from(slot))
+            (
+                &self.gpu.weights_lo,
+                u64::from(word) * u64::from(lo) + u64::from(slot),
+            )
         } else {
             let hi = self.config.max_cells - lo;
-            (&self.gpu.weights_hi, u64::from(word) * u64::from(hi) + u64::from(slot - lo))
+            (
+                &self.gpu.weights_hi,
+                u64::from(word) * u64::from(hi) + u64::from(slot - lo),
+            )
         };
         let mut enzymes = 0u32;
-        self.read_buffer(buffer, index * 4, 4, |bytes| enzymes = bytemuck::pod_read_unaligned(bytes));
-        let mut decision = 0u32;
-        self.read_buffer(&gpu.scratch, u64::from(slot) * SCRATCH_CELL_WORDS * 4, 4, |bytes| {
-            decision = bytemuck::pod_read_unaligned(bytes);
+        self.read_buffer(buffer, index * 4, 4, |bytes| {
+            enzymes = bytemuck::pod_read_unaligned(bytes)
         });
+        let mut decision = 0u32;
+        self.read_buffer(
+            &gpu.scratch,
+            u64::from(slot) * SCRATCH_CELL_WORDS * 4,
+            4,
+            |bytes| {
+                decision = bytemuck::pod_read_unaligned(bytes);
+            },
+        );
         Some(super::CellMaterials {
             slots,
             enzymes,
@@ -535,8 +772,17 @@ mod tests {
 
     /// Item amount of a state at `SLOT_AMOUNT_SCALE`: every inventory slot and the ground.
     fn units(state: &EngineState) -> u64 {
-        let held: u64 = state.cell_items.iter().flatten().map(|&w| u64::from(w >> 8)).sum();
-        let ground: u64 = state.items.iter().map(|&w| u64::from((w >> 6) & 1023) * 256).sum();
+        let held: u64 = state
+            .cell_items
+            .iter()
+            .flatten()
+            .map(|&w| u64::from(w >> 8))
+            .sum();
+        let ground: u64 = state
+            .items
+            .iter()
+            .map(|&w| u64::from((w >> 6) & 1023) * 256)
+            .sum();
         held + ground
     }
 
@@ -545,8 +791,12 @@ mod tests {
         // materials.wgsl itself is not even compiled without materials.
         for (name, source) in &super::super::SHADERS[..super::super::SHADER_COUNT - 1] {
             let off = crate::rnn::specialize(name, source, RnnShape::default()).unwrap();
-            assert!(!off.contains("@group(1)") && !off.contains("MATERIALS"), "{name}");
-            let on = crate::rnn::specialize(name, source, RnnShape::default().with_enzymes(true)).unwrap();
+            assert!(
+                !off.contains("@group(1)") && !off.contains("MATERIALS"),
+                "{name}"
+            );
+            let on = crate::rnn::specialize(name, source, RnnShape::default().with_materials(true))
+                .unwrap();
             assert!(!on.contains("MATERIALS"), "{name}");
         }
         for gpu in gpus() {
@@ -560,7 +810,12 @@ mod tests {
             assert!(sim.gpu.materials.is_none() && sim.pipelines.materials.is_none());
             assert!(sim.crafting_tree().is_none() && sim.read_materials().is_none());
             sim.step(30);
-            assert_eq!(sim.compute_state_hash(), reference.compute_state_hash(), "{}", gpu.info.name);
+            assert_eq!(
+                sim.compute_state_hash(),
+                reference.compute_state_hash(),
+                "{}",
+                gpu.info.name
+            );
             assert!(sim.download_state().cell_items.is_empty());
         }
     }
@@ -581,11 +836,20 @@ mod tests {
             let tree = sim.crafting_tree().unwrap();
             let crafted: u32 = snapshot.counters.iter().map(|c| c.crafted_total).sum();
             let name = &gpu.info.name;
-            assert!(picked > 1_000 && crafted > 100, "{name}: picked {picked}, crafted {crafted}");
-            assert!(bonus > 10_000 && burned > 0, "{name}: bonus {bonus}, burned {burned}");
+            assert!(
+                picked > 1_000 && crafted > 100,
+                "{name}: picked {picked}, crafted {crafted}"
+            );
+            assert!(
+                bonus > 10_000 && burned > 0,
+                "{name}: bonus {bonus}, burned {burned}"
+            );
             assert!(snapshot.discovered() > 0 && snapshot.deepest_tier(tree) >= 1);
             for (item, counter) in tree.items.iter().zip(&snapshot.counters) {
-                assert_eq!(counter.crafted_total > 0, counter.first_tick != crate::crafting::NEVER);
+                assert_eq!(
+                    counter.crafted_total > 0,
+                    counter.first_tick != crate::crafting::NEVER
+                );
                 if item.is_mineral() {
                     assert_eq!((counter.crafted_total, counter.capable), (0, 0));
                 }
@@ -593,9 +857,103 @@ mod tests {
             // Everyone can craft everything but the few whose genes mutated.
             let live = sim.read_stats().live_count;
             let capable = snapshot.counters[tree.num_minerals() as usize].capable;
-            assert!(capable <= live && capable > live * 9 / 10, "{capable} of {live}");
+            assert!(
+                capable <= live && capable > live * 9 / 10,
+                "{capable} of {live}"
+            );
             assert!(snapshot.units_held() > 0.0 && snapshot.units_ground() > 0.0);
             assert_eq!(sim.read_stats().non_finite_count, 0);
+        }
+    }
+
+    #[test]
+    fn manual_rnn_outputs_reach_intent_and_gate_crafting() {
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                grid_size: 64,
+                max_cells: 2048,
+                initial_pop: 1000,
+                target_pop: 1500,
+                init_mode: InitMode::Clonal,
+                materials: MaterialsConfig {
+                    enabled: true,
+                    auto: false,
+                    num_minerals: 3,
+                    num_materials: 2,
+                    enzyme_founder_density: 1.0,
+                    mineral_spawn_rate: 0.0,
+                    craft_cost_base: 0.0,
+                    ..MaterialsConfig::default()
+                },
+                ..SimConfig::search_default()
+            };
+            let mut sim = engine(&gpu, &cfg);
+            let mut state = sim.download_state();
+            let shape = sim.rnn_shape();
+            let offsets = shape.offsets();
+            let lo = state.cells.len().div_ceil(2);
+            for row in state
+                .weights_lo
+                .chunks_exact_mut(lo)
+                .skip(offsets.m_in as usize)
+            {
+                row.fill(0);
+            }
+            let hi = state.cells.len() - lo;
+            for row in state
+                .weights_hi
+                .chunks_exact_mut(hi)
+                .skip(offsets.m_in as usize)
+            {
+                row.fill(0);
+            }
+            let tree = sim.crafting_tree().unwrap();
+            let out = tree.num_minerals() as usize;
+            for (slot, &id) in tree.items[out].inputs.iter().enumerate() {
+                state.cell_items[0][slot] = id | ((SLOT_AMOUNT_SCALE as u32) << 8);
+            }
+            sim.upload_state(&state).unwrap();
+            sim.step(3);
+            let snapshot = sim.read_materials().unwrap();
+            assert!(snapshot.counters.iter().all(|c| c.crafted_total == 0));
+
+            let mut state = sim.download_state();
+            let lo = state.cells.len().div_ceil(2);
+            state.weights_lo[offsets.m_b as usize * lo] = 64 << 8; // positive craft bias, output 21
+            sim.upload_state(&state).unwrap();
+            sim.step(1); // cell_sense stores the current RNN action for next tick's intent
+            let action = sim.download_state().material_outputs[0];
+            assert!(((action >> 8) as u8 as i8) > 0);
+            sim.step(1); // intent consumes that persistent word
+            let snapshot = sim.read_materials().unwrap();
+            assert_eq!(snapshot.counters[out].crafted_total, 1);
+        }
+    }
+
+    #[test]
+    fn materials_worlds_with_the_same_seed_hash_identically() {
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                seed: 0xA11C_E55,
+                grid_size: 64,
+                max_cells: 1_024,
+                initial_pop: 256,
+                target_pop: 512,
+                init_mode: InitMode::Clonal,
+                materials: MaterialsConfig {
+                    enabled: true,
+                    num_minerals: 3,
+                    num_materials: 4,
+                    mineral_spawn_rate: 0.04,
+                    ..MaterialsConfig::default()
+                },
+                ..SimConfig::search_default()
+            };
+            let mut first = engine(&gpu, &cfg);
+            let mut second = engine(&gpu, &cfg);
+            first.step(20);
+            second.step(20);
+            assert_eq!(first.compute_state_hash(), second.compute_state_hash());
         }
     }
 
@@ -607,7 +965,11 @@ mod tests {
         for gpu in gpus() {
             let cfg = SimConfig {
                 // Dying cells, divisions and offers of what the genes cannot use.
-                materials: MaterialsConfig { enzyme_founder_density: 0.5, lock_max_bits: 2, ..busy().materials },
+                materials: MaterialsConfig {
+                    enzyme_founder_density: 0.5,
+                    lock_max_bits: 2,
+                    ..busy().materials
+                },
                 predation: true,
                 ..busy()
             };
@@ -629,9 +991,17 @@ mod tests {
                 moved[1] += u64::from(s.items_picked);
                 moved[2] += u64::from(s.items_dropped);
                 deaths += sim.read_stats().deaths_this_tick;
-                assert_eq!(units(&sim.download_state()) as i64, expected, "{}", gpu.info.name);
+                assert_eq!(
+                    units(&sim.download_state()) as i64,
+                    expected,
+                    "{}",
+                    gpu.info.name
+                );
             }
-            assert!(moved.iter().all(|&n| n > 0) && deaths > 0, "{moved:?} {deaths}");
+            assert!(
+                moved.iter().all(|&n| n > 0) && deaths > 0,
+                "{moved:?} {deaths}"
+            );
             // Dead slots hold nothing.
             let state = sim.download_state();
             for (cell, slots) in state.cells.iter().zip(&state.cell_items) {
@@ -641,8 +1011,15 @@ mod tests {
             }
             // The census counts what is there, in 1/16 units rounded down per slot.
             let snapshot = sim.read_materials().unwrap();
-            let ground: u64 = state.items.iter().map(|&w| u64::from((w >> 6) & 1023)).sum();
-            assert_eq!(snapshot.units_ground(), ground as f32 / COUNTER_AMOUNT_SCALE);
+            let ground: u64 = state
+                .items
+                .iter()
+                .map(|&w| u64::from((w >> 6) & 1023))
+                .sum();
+            assert_eq!(
+                snapshot.units_ground(),
+                ground as f32 / COUNTER_AMOUNT_SCALE
+            );
         }
     }
 
@@ -650,7 +1027,10 @@ mod tests {
     #[test]
     fn energy_ledger_balances() {
         for gpu in gpus() {
-            let cfg = SimConfig { adhesion: true, ..busy() };
+            let cfg = SimConfig {
+                adhesion: true,
+                ..busy()
+            };
             let mut sim = engine(&gpu, &cfg);
             sim.step(150);
             let world = |state: &EngineState| {
@@ -670,7 +1050,8 @@ mod tests {
                 let s = sim.read_materials().unwrap().stats;
                 let stats = sim.read_stats();
                 let e = |v: u32| f64::from(v) / 1024.0;
-                let inflow = e(s.ledger_field_injected) + e(s.material_energy_fixed) + e(s.ledger_lysis);
+                let inflow =
+                    e(s.ledger_field_injected) + e(s.material_energy_fixed) + e(s.ledger_lysis);
                 let outflow = e(s.ledger_field_decay)
                     + (e(s.ledger_uptake_debit) - e(s.ledger_uptake))
                     + e(s.ledger_cost_basal)
@@ -690,15 +1071,24 @@ mod tests {
                 bonus += e(s.material_energy_fixed);
                 // Half a fixed-point step per workgroup and word (11 sense words, 3 field words),
                 // per birth, and two and a half per death (lysis is deposited on 4 texels).
-                let workgroups = (2 * cfg.max_cells.div_ceil(128) * 11 + texels(cfg.grid_size).div_ceil(64) as u32 * 3) as f64;
-                bound += (0.5 * workgroups + 0.5 * f64::from(stats.births_accepted)
-                    + 2.5 * f64::from(stats.deaths_this_tick)) / 1024.0;
+                let workgroups = (2 * cfg.max_cells.div_ceil(128) * 11
+                    + texels(cfg.grid_size).div_ceil(64) as u32 * 3)
+                    as f64;
+                bound += (0.5 * workgroups
+                    + 0.5 * f64::from(stats.births_accepted)
+                    + 2.5 * f64::from(stats.deaths_this_tick))
+                    / 1024.0;
             }
             let name = &gpu.info.name;
             assert!(bonus > 1.0, "{name}: no bonus to account for ({bonus})");
             // Floating-point sums of the field and the cells add a little on top of the bound.
-            assert!(drift.abs() < bound + 1e-5 * flows, "{name}: off by {drift}, bound {bound}, flows {flows}");
-            println!("{name}: ledger off by {drift:.4} over 40 ticks (bound {bound:.2}, flows {flows:.0})");
+            assert!(
+                drift.abs() < bound + 1e-5 * flows,
+                "{name}: off by {drift}, bound {bound}, flows {flows}"
+            );
+            println!(
+                "{name}: ledger off by {drift:.4} over 40 ticks (bound {bound:.2}, flows {flows:.0})"
+            );
         }
     }
 
@@ -737,13 +1127,23 @@ mod tests {
                 }
                 totals.push((injected, bonus));
             }
-            let [(supply, free_bonus), (injected, bonus)] = totals[..] else { unreachable!() };
+            let [(supply, free_bonus), (injected, bonus)] = totals[..] else {
+                unreachable!()
+            };
             let name = &gpu.info.name;
             // The bonus is substantial; without the offset it comes on top of the supply.
-            assert!(free_bonus > 0.2 * supply && bonus > 0.2 * supply, "{name}: {totals:?}");
+            assert!(
+                free_bonus > 0.2 * supply && bonus > 0.2 * supply,
+                "{name}: {totals:?}"
+            );
             let inflow = injected + bonus;
-            assert!((inflow / supply - 1.0).abs() < 0.05, "{name}: {inflow} vs {supply} ({totals:?})");
-            println!("{name}: supply {supply:.0}, offset 0: +{free_bonus:.0}, offset 1: {inflow:.0}");
+            assert!(
+                (inflow / supply - 1.0).abs() < 0.05,
+                "{name}: {inflow} vs {supply} ({totals:?})"
+            );
+            println!(
+                "{name}: supply {supply:.0}, offset 0: +{free_bonus:.0}, offset 1: {inflow:.0}"
+            );
         }
     }
 
@@ -767,10 +1167,18 @@ mod tests {
             let tree = sim.crafting_tree().unwrap().clone();
             let snapshot = sim.read_materials().unwrap();
             let name = &gpu.info.name;
-            assert!(tree.materials().iter().any(|m| m.forbid != 0), "{name}: no lock forbids anything");
+            assert!(
+                tree.materials().iter().any(|m| m.forbid != 0),
+                "{name}: no lock forbids anything"
+            );
             let live = sim.read_stats().live_count;
             let mut allowed = 0;
-            for (m, c) in tree.items.iter().zip(&snapshot.counters).skip(tree.num_minerals() as usize) {
+            for (m, c) in tree
+                .items
+                .iter()
+                .zip(&snapshot.counters)
+                .skip(tree.num_minerals() as usize)
+            {
                 if m.forbid != 0 {
                     assert_eq!((c.crafted_total, c.capable), (0, 0), "{name}: {}", m.name);
                 } else {
@@ -783,13 +1191,22 @@ mod tests {
 
             // No bits at all: nobody crafts, though the cells hold minerals.
             let cfg = SimConfig {
-                materials: MaterialsConfig { enzyme_founder_density: 0.0, ..cfg.materials.clone() },
+                materials: MaterialsConfig {
+                    enzyme_founder_density: 0.0,
+                    ..cfg.materials.clone()
+                },
                 ..cfg.clone()
             };
             sim.reset(cfg).unwrap();
             sim.step(300);
             let snapshot = sim.read_materials().unwrap();
-            assert!(snapshot.counters.iter().all(|c| c.crafted_total == 0 && c.capable == 0), "{name}");
+            assert!(
+                snapshot
+                    .counters
+                    .iter()
+                    .all(|c| c.crafted_total == 0 && c.capable == 0),
+                "{name}"
+            );
             assert!(sim.live_enzymes().iter().all(|&e| e == 0));
             assert_eq!(snapshot.stats.material_energy_fixed, 0);
         }
@@ -813,7 +1230,11 @@ mod tests {
             let bits: u32 = words.iter().map(|w| w.count_ones()).sum();
             // Each division flips about half a bit; the int8 mutation does not touch the word.
             let per_cell = bits as f32 / words.len() as f32;
-            assert!(per_cell > 0.05 && per_cell < 4.0, "{}: {per_cell}", gpu.info.name);
+            assert!(
+                per_cell > 0.05 && per_cell < 4.0,
+                "{}: {per_cell}",
+                gpu.info.name
+            );
             // Every other genome word is still that of a founder: without int8 mutations only the
             // enzyme word changes.
             let genomes = |state: &EngineState| -> Vec<Vec<u32>> {
@@ -823,21 +1244,37 @@ mod tests {
                     .filter(|&slot| state.cells[slot].flags_color & ALIVE_BIT != 0)
                     .map(|slot| {
                         (0..words)
-                            .map(|w| if slot < lo { state.weights_lo[w * lo + slot] } else { state.weights_hi[w * (slots - lo) + slot - lo] })
+                            .map(|w| {
+                                if slot < lo {
+                                    state.weights_lo[w * lo + slot]
+                                } else {
+                                    state.weights_hi[w * (slots - lo) + slot - lo]
+                                }
+                            })
                             .collect()
                     })
                     .collect()
             };
             let founders: std::collections::HashSet<Vec<u32>> =
-                genomes(&engine(&gpu, &cfg).download_state()).into_iter().collect();
-            assert!(genomes(&sim.download_state()).iter().all(|g| founders.contains(g)));
+                genomes(&engine(&gpu, &cfg).download_state())
+                    .into_iter()
+                    .collect();
+            assert!(
+                genomes(&sim.download_state())
+                    .iter()
+                    .all(|g| founders.contains(g))
+            );
         }
     }
 
     #[test]
     fn materials_replay_bit_exact() {
         for gpu in gpus() {
-            let cfg = SimConfig { food_particles: true, predation: true, ..busy() };
+            let cfg = SimConfig {
+                food_particles: true,
+                predation: true,
+                ..busy()
+            };
             let mut a = engine(&gpu, &cfg);
             a.step(120);
             let reference = a.compute_state_hash();
@@ -846,7 +1283,13 @@ mod tests {
             // Reading the stats (and running the census) changes nothing.
             b.read_materials().unwrap();
             let halfway = b.download_state();
-            let mut c = engine(&gpu, &SimConfig { seed: 7, ..cfg.clone() });
+            let mut c = engine(
+                &gpu,
+                &SimConfig {
+                    seed: 7,
+                    ..cfg.clone()
+                },
+            );
             c.step(3);
             c.upload_state(&halfway).unwrap();
             c.update_config(cfg.clone());

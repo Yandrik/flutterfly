@@ -142,6 +142,11 @@ struct MatStats {
 @group(1) @binding(3) var<storage, read_write> mstats: MatStats;
 // Per tick, cleared before it: SCRATCH_WORDS per cell, then two words per texel (claim, offset).
 @group(1) @binding(4) var<storage, read_write> scratch: array<atomic<u32>>;
+@group(1) @binding(5) var items_med_raw_out: texture_storage_2d<rgba32float, write>;
+@group(1) @binding(6) var items_med_raw: texture_2d<f32>;
+@group(1) @binding(7) var items_med_out: texture_storage_2d<rgba32float, write>;
+@group(1) @binding(8) var items_med: texture_2d<f32>;
+@group(1) @binding(9) var<storage, read_write> material_outputs: array<u32>;
 
 const EMPTY_ITEM: u32 = 63u;
 // One unit in a slot (Q12.12) and on the ground (1/16).
@@ -155,7 +160,7 @@ const LEDGER_STEPS: f32 = 65536.0;
 const LEDGER_PER_FIXED: u32 = 64u;
 
 // Scratch words of a cell.
-const SCRATCH_WORDS: u32 = 8u;
+const SCRATCH_WORDS: u32 = 9u;
 const S_DECISION: u32 = 0u;  // see `Decision`
 const S_WANTS_LO: u32 = 1u;  // item ids 0..31 the cell takes
 const S_WANTS_HI: u32 = 2u;  // item ids 32..63
@@ -164,6 +169,7 @@ const S_GIFT_KEY: u32 = 4u;  // largest giver key offering to this cell
 const S_GIFT_FROM: u32 = 5u; // giver slot + 1 among those with that key
 const S_PICKUP: u32 = 6u;    // ground texel + 1 this cell takes from
 const S_MEAL: u32 = 7u;      // pellet and prey energy credited this tick (FIXED_SCALE)
+const S_ACCEPTING_NEIGHBOUR: u32 = 8u;
 const DROP: u32 = 0xFFFFFFFFu;
 
 fn slot_id(w: u32) -> u32 { return w & 63u; }
@@ -350,6 +356,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     cells[dst] = cell;
     // A daughter sticks like her mother until she has thought for herself.
     adhesion[dst] = adhesion[parent];
+    // The daughter computes its first materials action next tick; never reuse a dead slot's word.
+    // BEGIN MATERIALS
+    material_outputs[dst] = 0u;
+    // END MATERIALS
 
     // Copy + mutate the genome: `mutations_per_genome` expected hits in the core words, and the
     // same rate per word in the contact and adhesion weights behind them.

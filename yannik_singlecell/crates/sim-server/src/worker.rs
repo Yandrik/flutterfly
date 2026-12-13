@@ -8,19 +8,18 @@ use anyhow::{Context, Result};
 use sim_core::checkpoint::capture_checkpoint;
 use sim_core::config::{CameraState, RenderConfig, SimConfig};
 use sim_core::{
-    CellInspectInfo, CraftingTree, EvalMapExtractor, FieldAutoRange, GpuContext, SimEngine, SimRenderer, SimStats,
-    export_specimen, load_checkpoint, load_genome_bank, save_checkpoint,
+    CellInspectInfo, CraftingTree, EvalMapExtractor, FieldAutoRange, GpuContext, SimEngine,
+    SimRenderer, SimStats, export_specimen, load_checkpoint, load_genome_bank, save_checkpoint,
     seed_engine_from_genome_bank, transplant_specimen,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{error, info, warn};
 
-use crate::protocol::{
-    NetworkArgs,
-    ClientMessage, EnergyLedger, GpuWorkerSummary, MaterialsTelemetry, PhysicsSnapshot, RenderStyleSnapshot, ServerMessage,
-    resolve_preset,
-};
 use crate::jpeg::encode_rgba;
+use crate::protocol::{
+    ClientMessage, EnergyLedger, GpuWorkerSummary, MaterialsTelemetry, NetworkArgs,
+    PhysicsSnapshot, RenderStyleSnapshot, ServerMessage, resolve_preset,
+};
 use crate::video::{scale_config_to_hero, specimen_ring_centers};
 use crate::videos::{RunStart, Scene, SceneSource, TempFile};
 
@@ -284,15 +283,16 @@ fn run_worker_thread(
                     force_render = true;
                 }
                 WorkerCommand::ExtractEvalMap { reply_tx } => {
-                    let res = eval_extractor
-                        .extract(&engine)
-                        .map(|em| {
-                            last_field_gini = em.metrics.field_gini;
-                            em.to_bytes()
-                        });
+                    let res = eval_extractor.extract(&engine).map(|em| {
+                        last_field_gini = em.metrics.field_gini;
+                        em.to_bytes()
+                    });
                     let _ = reply_tx.send(res);
                 }
-                WorkerCommand::CaptureScene { from_start, reply_tx } => {
+                WorkerCommand::CaptureScene {
+                    from_start,
+                    reply_tx,
+                } => {
                     let source = if from_start {
                         SceneSource::Start(run_start.clone())
                     } else {
@@ -543,10 +543,12 @@ fn publish_crafting_tree(
     latest: &RwLock<Option<ServerMessage>>,
     telemetry_tx: &broadcast::Sender<ServerMessage>,
 ) {
-    // The engine generates the tree from the config. TODO(materials phase 3): once checkpoints
-    // store the tree (format v6), the engine keeps the loaded one, and this shows it unchanged.
+    // The engine retains the tree loaded from a checkpoint, so this publishes the stored records.
     let tree = engine.crafting_tree().cloned();
-    let msg = ServerMessage::CraftingTree { preview: false, tree: tree.clone() };
+    let msg = ServerMessage::CraftingTree {
+        preview: false,
+        tree: tree.clone(),
+    };
     *latest.write().unwrap() = tree.is_some().then(|| msg.clone());
     let _ = telemetry_tx.send(msg);
 }
@@ -890,19 +892,21 @@ fn handle_client_command(
             engine.update_config(config.clone());
             None
         }
-        ClientMessage::PreviewCraftingTree { materials, seed } => Some(match materials.validate() {
-            Ok(()) => ServerMessage::CraftingTree {
-                preview: true,
-                tree: Some(CraftingTree::generate(
-                    materials.resolved_seed(seed.unwrap_or(config.seed)),
-                    &materials,
-                )),
-            },
-            Err(e) => ServerMessage::Status {
-                ok: false,
-                message: format!("Invalid materials settings: {e}"),
-            },
-        }),
+        ClientMessage::PreviewCraftingTree { materials, seed } => {
+            Some(match materials.validate() {
+                Ok(()) => ServerMessage::CraftingTree {
+                    preview: true,
+                    tree: Some(CraftingTree::generate(
+                        materials.resolved_seed(seed.unwrap_or(config.seed)),
+                        &materials,
+                    )),
+                },
+                Err(e) => ServerMessage::Status {
+                    ok: false,
+                    message: format!("Invalid materials settings: {e}"),
+                },
+            })
+        }
         ClientMessage::LoadJob {
             preset,
             seed,
@@ -983,13 +987,16 @@ fn handle_client_command(
                         let shape = cfg.rnn_shape()?;
                         anyhow::ensure!(!genomes.is_empty(), "Empty genome bank {id}");
                         anyhow::ensure!(
-                            genomes.iter().all(|g| g.shape == shape),
-                            "Genome bank {id} does not match {shape}"
+                            genomes.iter().all(|g| g.shape.can_zero_pad_to(shape)),
+                            "Genome bank {id} cannot be zero-padded to {shape}"
                         );
                         genome_bank = Some(path);
                     }
                     engine.reset(cfg.clone())?;
-                    *run_start = RunStart::Launch { config: Box::new(cfg.clone()), genome_bank };
+                    *run_start = RunStart::Launch {
+                        config: Box::new(cfg.clone()),
+                        genome_bank,
+                    };
                     *config = cfg;
                     *camera = CameraState::centered(config.grid_size);
                     *force_render = true;
@@ -1050,11 +1057,14 @@ fn handle_client_command(
                 let bbox_max = [(cx + r).rem_euclid(g), (cy + r).rem_euclid(g)];
 
                 std::fs::create_dir_all(checkpoints_dir)?;
-                let tmp_specimen = checkpoints_dir.join(format!(".breed_{}.flsp", std::process::id()));
+                let tmp_specimen =
+                    checkpoints_dir.join(format!(".breed_{}.flsp", std::process::id()));
                 let extracted = export_specimen(engine, bbox_min, bbox_max, &tmp_specimen)?;
 
                 let h_grid = hero_grid_size.unwrap_or(1024).clamp(512, 1024);
-                let h_pop = hero_target_pop.unwrap_or(1_000_000).clamp(100_000, 3_000_000);
+                let h_pop = hero_target_pop
+                    .unwrap_or(1_000_000)
+                    .clamp(100_000, 3_000_000);
                 let hero_cfg = scale_config_to_hero(src_cfg, h_grid, h_pop);
                 hero_cfg.validate()?;
                 engine.reset(hero_cfg.clone())?;
@@ -1083,7 +1093,12 @@ fn handle_client_command(
                 *force_render = true;
                 // Nothing else can recreate this world, so keep it for videos from its start.
                 let state = TempFile::new(videos_dir, "state");
-                save_checkpoint(engine, &gpu.info.name, &renderer.shader_hash(), state.path())?;
+                save_checkpoint(
+                    engine,
+                    &gpu.info.name,
+                    &renderer.shader_hash(),
+                    state.path(),
+                )?;
                 *run_start = RunStart::State(Arc::new(state));
                 Ok(format!(
                     "Bred specimen ({extracted} cells x {} = {placed}) into {}² Hero ({} target pop)",
@@ -1093,7 +1108,10 @@ fn handle_client_command(
                 ))
             })();
             match res {
-                Ok(msg) => Some(ServerMessage::Status { ok: true, message: msg }),
+                Ok(msg) => Some(ServerMessage::Status {
+                    ok: true,
+                    message: msg,
+                }),
                 Err(e) => {
                     error!("BreedSpecimen failed: {e:#}");
                     Some(ServerMessage::Status {

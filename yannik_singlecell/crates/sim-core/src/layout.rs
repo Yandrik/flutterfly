@@ -117,7 +117,11 @@ impl SimStats {
     /// Preserve the v1–v3 layout and reference hashes when particles are off.
     pub(crate) fn checkpoint_bytes(&self, particles: bool) -> &[u8] {
         let bytes = bytemuck::bytes_of(self);
-        if particles { bytes } else { &bytes[..std::mem::offset_of!(Self, pellets_eaten)] }
+        if particles {
+            bytes
+        } else {
+            &bytes[..std::mem::offset_of!(Self, pellets_eaten)]
+        }
     }
 }
 
@@ -300,8 +304,13 @@ fn food_oases(cfg: &SimConfig, tick: u32) -> (u32, [[f32; 4]; 8]) {
             let t = (3.0 * (1.0 - phase)).min(1.0);
             strength = t * t * (3.0 - 2.0 * t);
         }
-        let random = pcg4d([cfg.seed as u32, (cfg.seed >> 32) as u32, 0xF00D0000 | i, epoch])
-            .map(|v| f64::from(v) / 4294967296.0);
+        let random = pcg4d([
+            cfg.seed as u32,
+            (cfg.seed >> 32) as u32,
+            0xF00D0000 | i,
+            epoch,
+        ])
+        .map(|v| f64::from(v) / 4294967296.0);
         let mut x = random[0] * width;
         let mut y = random[1] * width;
         if cfg.food_spawn == FoodSpawn::Moving {
@@ -361,11 +370,19 @@ impl SimUniforms {
             decay_m6: cfg.decay_morphogens[6],
 
             decay_m7: cfg.decay_morphogens[7],
-            oasis_power: if cfg.replace_energy { 0.0 } else { cfg.oasis_power },
+            oasis_power: if cfg.replace_energy {
+                0.0
+            } else {
+                cfg.oasis_power
+            },
             oasis_radius: cfg.oasis_radius,
             oasis_drift_speed: cfg.oasis_drift_speed,
 
-            ambient_energy: if cfg.replace_energy { 0.0 } else { cfg.ambient_energy },
+            ambient_energy: if cfg.replace_energy {
+                0.0
+            } else {
+                cfg.ambient_energy
+            },
             thermostat_gamma: cfg.thermostat_gamma,
             thermostat_ema_alpha: cfg.thermostat_ema_alpha,
             uptake_max: cfg.uptake_max,
@@ -411,8 +428,16 @@ impl SimUniforms {
             num_super_blocks,
 
             quorum_km: cfg.quorum_km,
-            food_spawn_rate: if cfg.food_particles { cfg.food_spawn_rate } else { -1.0 },
-            predation_ratio: if cfg.predation { cfg.predation_ratio } else { 0.0 },
+            food_spawn_rate: if cfg.food_particles {
+                cfg.food_spawn_rate
+            } else {
+                -1.0
+            },
+            predation_ratio: if cfg.predation {
+                cfg.predation_ratio
+            } else {
+                0.0
+            },
             predation_efficiency: cfg.predation_efficiency,
             food_energy_tenths: (cfg.food_energy * 10.0).round() as u32,
             replace_energy: u32::from(cfg.replace_energy),

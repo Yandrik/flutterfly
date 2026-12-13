@@ -159,14 +159,17 @@ struct RangeSpec {
 #[derive(Deserialize)]
 struct RangeSpecs {
     params: Vec<RangeSpec>,
+    #[serde(default)]
+    materials_params: Vec<RangeSpec>,
 }
 
 fn range_specs() -> &'static [RangeSpec] {
     static SPECS: std::sync::OnceLock<Vec<RangeSpec>> = std::sync::OnceLock::new();
     SPECS.get_or_init(|| {
-        serde_json::from_str::<RangeSpecs>(SEARCH_RANGES)
-            .expect("search_ranges.json is valid")
-            .params
+        let mut specs =
+            serde_json::from_str::<RangeSpecs>(SEARCH_RANGES).expect("search_ranges.json is valid");
+        specs.params.append(&mut specs.materials_params);
+        specs.params
     })
 }
 
@@ -212,7 +215,10 @@ fn validate_range(key: &str, value: &Value) -> Result<()> {
         );
     }
     if let Some(&share) = numbers.get(2) {
-        ensure!((0.0..=1.0).contains(&share), "the zero share of {key} must be within 0..1");
+        ensure!(
+            (0.0..=1.0).contains(&share),
+            "the zero share of {key} must be within 0..1"
+        );
     }
     Ok(())
 }
@@ -251,6 +257,8 @@ pub struct ObjectiveSpec {
     pub oe: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oe_share: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub craft: Option<f64>,
 }
 
 /// Mirrors `flutterfly_eval.steering.Steering`, which checks the file again when it reads it.
@@ -295,7 +303,9 @@ fn within(name: &str, value: Option<f64>, low: f64, high: f64) -> Result<()> {
 fn exp_id(id: &str) -> Result<()> {
     let ok = !id.is_empty()
         && id.len() <= 64
-        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     ensure!(ok, "'{id}' is not an experiment id");
     Ok(())
 }
@@ -312,6 +322,7 @@ impl Steer {
             within("objective organism", o.organism, 0.0, 10.0)?;
             within("objective oe", o.oe, 0.0, 10.0)?;
             within("objective oe_share", o.oe_share, 0.0, 1.0)?;
+            within("objective craft", o.craft, 0.0, 10.0)?;
         }
         ensure!(
             self.parents.len() + self.ban.len() + self.keep.len() + self.boost.len() <= 4096,
@@ -332,13 +343,13 @@ impl Steer {
             ("pop_max", self.pop_max),
             ("pop_goal", self.pop_goal),
         ] {
-            ensure!(
-                value.is_none_or(|v| v <= 1 << 31),
-                "{name} is too large"
-            );
+            ensure!(value.is_none_or(|v| v <= 1 << 31), "{name} is too large");
         }
         if let (Some(low), Some(high)) = (self.pop_min, self.pop_max) {
-            ensure!(low <= high, "pop_min ({low}) must not exceed pop_max ({high})");
+            ensure!(
+                low <= high,
+                "pop_min ({low}) must not exceed pop_max ({high})"
+            );
         }
         Ok(())
     }
@@ -399,7 +410,7 @@ mod tests {
 
     #[test]
     fn ranges_follow_the_shared_spec() {
-        assert!(range_specs().len() > 30);
+        assert!(range_specs().len() > 40);
         assert!(validate_range("motor_strength", &json!([0.1, 0.3])).is_ok());
         assert!(validate_range("motor_strength", &json!([0.3, 0.1])).is_err());
         assert!(validate_range("motor_strength", &json!([0.1, 5.0])).is_err());
@@ -410,6 +421,8 @@ mod tests {
         assert!(validate_range("food_oasis_count", &json!([1.5, 3])).is_err());
         assert!(validate_range("seed", &json!([1, 2])).is_err());
         assert!(validate_range("sensor_frame", &json!([])).is_err());
+        assert!(validate_range("materials.max_tier", &json!([2, 8])).is_ok());
+        assert!(validate_range("materials.num_minerals", &json!([0, 8])).is_err());
     }
 
     #[test]
@@ -421,6 +434,30 @@ mod tests {
     }
 
     #[test]
+    fn objective_accepts_range_checked_craft_weight_and_rejects_unknown_fields() {
+        let parse = |value| serde_json::from_value::<ObjectiveSpec>(value);
+        let valid: ObjectiveSpec = parse(json!({"name":"crafter", "craft":10.0})).unwrap();
+        assert!(
+            Steer {
+                objective: Some(valid),
+                ..Steer::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        let out_of_range: ObjectiveSpec = parse(json!({"name":"crafter", "craft":10.1})).unwrap();
+        assert!(
+            Steer {
+                objective: Some(out_of_range),
+                ..Steer::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(parse(json!({"name":"crafter", "typo":1.0})).is_err());
+    }
+
+    #[test]
     fn custom_world_sizes_are_checked() {
         let size = |grid, lo, hi, cap| WorldSize {
             grid_size: grid,
@@ -429,8 +466,16 @@ mod tests {
             max_cells: cap,
         };
         assert!(size(1024, 100_000, 400_000, None).validate().is_ok());
-        assert!(size(1024, 100_000, 400_000, Some(500_000)).validate().is_ok());
-        assert!(size(1024, 100_000, 400_000, Some(300_000)).validate().is_err());
+        assert!(
+            size(1024, 100_000, 400_000, Some(500_000))
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            size(1024, 100_000, 400_000, Some(300_000))
+                .validate()
+                .is_err()
+        );
         assert!(size(1020, 100_000, 400_000, None).validate().is_err());
         assert!(size(1024, 400_000, 100_000, None).validate().is_err());
         assert!(size(1024, 100_000, 5_000_000, None).validate().is_err());
@@ -455,7 +500,11 @@ impl SweepManager {
         adapters: Vec<(usize, String)>,
         workers: HashMap<usize, Arc<GpuWorkerHandle>>,
     ) -> Self {
-        let launcher = if cfg!(unix) { find_launcher(launcher) } else { None };
+        let launcher = if cfg!(unix) {
+            find_launcher(launcher)
+        } else {
+            None
+        };
         if launcher.is_none() {
             warn!("run_eval.sh not found: sweeps cannot be started from the dashboard");
         }
@@ -552,7 +601,10 @@ impl SweepManager {
             );
         }
         if let Some(size) = &request.size {
-            ensure!(request.world.is_none(), "choose a world preset or a custom size, not both");
+            ensure!(
+                request.world.is_none(),
+                "choose a world preset or a custom size, not both"
+            );
             size.validate()?;
         }
         if let Some(energy) = &request.energy {
@@ -565,7 +617,10 @@ impl SweepManager {
             validate_range(key, value)?;
         }
         if let Some(ticks) = request.ticks {
-            ensure!(!request.fast, "choose fast trials or a number of ticks, not both");
+            ensure!(
+                !request.fast,
+                "choose fast trials or a number of ticks, not both"
+            );
             ensure!(
                 (MIN_TICKS..=MAX_TICKS).contains(&ticks),
                 "ticks must be within {MIN_TICKS}..{MAX_TICKS}"
@@ -601,7 +656,10 @@ impl SweepManager {
                     target_steps_per_sec: None,
                     step_once: None,
                 };
-                let _ = worker.cmd_tx.send(WorkerCommand::Client { msg, reply_tx: None });
+                let _ = worker.cmd_tx.send(WorkerCommand::Client {
+                    msg,
+                    reply_tx: None,
+                });
             }
         }
     }
@@ -624,7 +682,10 @@ impl SweepManager {
             .filter(|p| p["state"] == "running")
             .and_then(|p| p["pid"].as_u64())
             .is_some_and(process_alive);
-        ensure!(!external, "another sweep is already writing to this archive");
+        ensure!(
+            !external,
+            "another sweep is already writing to this archive"
+        );
 
         std::fs::create_dir_all(&self.archive_dir)?;
         std::fs::create_dir_all(&self.checkpoints_dir)?;
@@ -636,7 +697,13 @@ impl SweepManager {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' { c } else { '-' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
             .collect();
         let tag = blake3::hash(archive.to_string_lossy().as_bytes()).to_hex();
 
@@ -644,7 +711,12 @@ impl SweepManager {
             "--trials".into(),
             request.trials.to_string(),
             "--gpus".into(),
-            request.gpus.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
+            request
+                .gpus
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
             "--workers-per-gpu".into(),
             request.workers_per_gpu.to_string(),
             "--sim-server".into(),
@@ -684,7 +756,9 @@ impl SweepManager {
         }
         // By default the same network as the live worlds, so archive entries replay and breed
         // here. Loading a checkpoint of another size resizes the world to it.
-        let own_size = request.neurons.is_none_or(|n| self.network.rnn_hidden == Some(n));
+        let own_size = request
+            .neurons
+            .is_none_or(|n| self.network.rnn_hidden == Some(n));
         if let Some(hidden) = request.neurons.or(self.network.rnn_hidden) {
             args.extend(["--set".into(), format!("rnn_hidden={hidden}")]);
         }
@@ -718,7 +792,26 @@ impl SweepManager {
         let ranges_path = archive.join(RANGES_FILE);
         std::fs::write(&ranges_path, serde_json::to_vec_pretty(&request.ranges)?)
             .context("could not write the search ranges")?;
-        args.extend(["--ranges".into(), ranges_path.to_string_lossy().into_owned()]);
+        args.extend([
+            "--ranges".into(),
+            ranges_path.to_string_lossy().into_owned(),
+        ]);
+        let asks_for_materials = request
+            .ranges
+            .keys()
+            .any(|key| key.starts_with("materials."));
+        let crafter_objective = read_json(&archive.join(STEER_FILE))
+            .and_then(|steer| steer.get("objective").cloned())
+            .is_some_and(|objective| {
+                objective.get("name").and_then(Value::as_str) == Some("crafter")
+                    || objective
+                        .get("craft")
+                        .and_then(Value::as_f64)
+                        .is_some_and(|w| w > 0.0)
+            });
+        if asks_for_materials || crafter_objective {
+            args.push("--materials".into());
+        }
 
         let mut command = tokio::process::Command::new("bash");
         command
@@ -757,7 +850,9 @@ impl SweepManager {
 
         info!(pid, ?args, "Started a sweep from the dashboard");
         inner.log.clear();
-        inner.log.push_back(format!("$ run_eval.sh {}", args.join(" ")));
+        inner
+            .log
+            .push_back(format!("$ run_eval.sh {}", args.join(" ")));
         inner.run = Some(Run {
             pid,
             request,
@@ -826,7 +921,11 @@ impl SweepManager {
             .status()
             .context("could not run kill")?;
         ensure!(done.success(), "the sweep could not be signalled");
-        let line = if force { "Killing the sweep…" } else { "Stopping the sweep…" };
+        let line = if force {
+            "Killing the sweep…"
+        } else {
+            "Stopping the sweep…"
+        };
         self.push_line(&mut inner, line.to_string());
         Ok(())
     }
@@ -847,7 +946,12 @@ impl SweepManager {
         let mut lines = BufReader::new(stream).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             // Progress bars redraw one line with carriage returns; keep its last state.
-            let line = line.rsplit('\r').next().unwrap_or_default().trim_end().to_string();
+            let line = line
+                .rsplit('\r')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_string();
             if !line.is_empty() {
                 let mut inner = self.inner.lock().unwrap();
                 self.push_line(&mut inner, line);
