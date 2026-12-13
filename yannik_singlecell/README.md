@@ -78,7 +78,7 @@ Built-in presets:
 
 #### Neurons per cell
 
-Every cell runs its own recurrent network with 8 hidden neurons by default. The dashboard has a slider for it under **World**, applied on the next launch. `serve` and `run` take `--rnn-hidden N` (a multiple of 8, up to 64); JSON presets and sweeps (`--set rnn_hidden=32`) use the same name:
+Every cell runs its own recurrent network with 8 hidden neurons by default. The dashboard has a slider for it under **World**, applied on the next launch. `serve` and `run` take `--rnn-hidden N` (a multiple of 8, up to 256); JSON presets and sweeps (`--set rnn_hidden=32`) use the same name:
 
 ```sh
 ./start_flutterfly.sh --neurons 32   # --rnn-hidden 32, with ./archive-n32 and ./checkpoints-n32

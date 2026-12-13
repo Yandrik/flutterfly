@@ -1543,8 +1543,8 @@ impl SimEngine {
 // Deterministic initial state (CPU, pure functions of the config)
 // ================================================================================================
 
-/// Hash streams used while initializing; weight rows use the word index, which stays below
-/// 0x1000 for every supported network.
+/// Hash streams used while initializing; weight rows use `weight_stream(word)`, which never
+/// reaches these.
 const STREAM_POSITION: u32 = 0x2000;
 const STREAM_BODY: u32 = 0x2001;
 const STREAM_TRAITS: u32 = 0x2002;
@@ -1654,7 +1654,7 @@ fn initial_hidden_ext(cfg: &SimConfig, shape: RnnShape) -> Vec<u32> {
 
 /// One packed weight word of founder genome `founder`, which has `genome_words` of them.
 fn initial_weight_word(cfg: &SimConfig, genome_words: u32, founder: u32, word: u32) -> u32 {
-    let mut w = init_rand(cfg, founder, word).map(|r| triangular(r) * cfg.init_weight_std);
+    let mut w = init_rand(cfg, founder, rnn::weight_stream(word)).map(|r| triangular(r) * cfg.init_weight_std);
     if word == genome_words - 1 {
         w[3] += INIT_DIVIDE_BIAS;
     }

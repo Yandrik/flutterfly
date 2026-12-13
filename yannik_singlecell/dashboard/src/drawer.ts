@@ -97,7 +97,7 @@ const DEFAULT_PHYSICS: Physics = {
 
 /** Network sizes the engine accepts: multiples of 8 (crates/sim-core/src/rnn.rs). */
 const NEURON_STEP = 8;
-const MAX_NEURONS = 64;
+const MAX_NEURONS = 256;
 /** Other neurons each neuron listens to, unless the server runs with `--dense`. */
 const DEFAULT_FAN_IN = 32;
 /** Genomes live in two GPU buffers of at most 2 GiB each. */

@@ -55,7 +55,7 @@ _INT_FIELDS = frozenset(
 #: Fan-in of `rnn_fan_in = 0` (`DEFAULT_FAN_IN` in crates/sim-core/src/rnn.rs).
 DEFAULT_FAN_IN = 32
 #: Largest `rnn_hidden` (`MAX_RNN_HIDDEN` in crates/sim-core/src/rnn.rs).
-MAX_RNN_HIDDEN = 64
+MAX_RNN_HIDDEN = 256
 _FLOAT_FIELDS = frozenset(
     {
         "cell_diameter_texels",

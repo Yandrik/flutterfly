@@ -13,9 +13,17 @@ use anyhow::{Context, Result, ensure};
 use crate::layout::{CELL_HIDDEN, RNN_INPUTS, RNN_OUTPUTS, WEIGHT_SCALE};
 
 /// Largest network the single-pass shader supports.
-pub const MAX_RNN_HIDDEN: u32 = 64;
+pub const MAX_RNN_HIDDEN: u32 = 256;
 /// Default fan-in; networks up to this size are fully connected.
 const DEFAULT_FAN_IN: u32 = 32;
+
+/// PRNG stream of genome word `word`. Words below 0x1000 use their index, as they always have, so
+/// runs of smaller networks replay unchanged; the words of larger genomes move to the top half of
+/// the stream space, clear of the other streams (all below 0x8000_0000). Mirrored in
+/// `lifecycle_apply.wgsl`.
+pub(crate) fn weight_stream(word: u32) -> u32 {
+    if word < 0x1000 { word } else { word | 0x8000_0000 }
+}
 
 /// Word rows of one genome, in order.
 pub(crate) struct Offsets {
@@ -365,12 +373,15 @@ mod tests {
         assert_eq!((dense.fan_in(), dense.weight_words()), (64, 1700));
         assert_eq!(dense.hidden_ext_words(), 28);
         assert_eq!(RnnShape::new(64, 32).unwrap().weight_words(), 1188);
-        for (hidden, fan_in) in [(0, 0), (4, 0), (12, 0), (72, 0), (16, 2), (16, 6), (16, 20)] {
+        for (hidden, fan_in) in [(0, 0), (4, 0), (12, 0), (264, 0), (16, 2), (16, 6), (16, 20)] {
             assert!(RnnShape::new(hidden, fan_in).is_err(), "{hidden} {fan_in}");
         }
         // Genome words double as random streams in lifecycle_apply.wgsl and engine.rs, whose other
-        // streams start at 0x1000.
+        // streams start at 0x1000; `weight_stream` moves larger genomes out of their way.
         assert!(dense.weight_words() <= 0x1000);
+        let largest = RnnShape::new(MAX_RNN_HIDDEN, MAX_RNN_HIDDEN).unwrap().weight_words();
+        assert!(largest > 0x1000 && largest < 0x8000_0000);
+        assert_eq!((weight_stream(0xfff), weight_stream(0x1000)), (0xfff, 0x8000_1000));
     }
 
     #[test]

@@ -213,10 +213,10 @@ fn render_verification_snaps(
     Ok(())
 }
 
-/// Cost of the network size alone: 250k cells that neither divide nor die, so every size does the
-/// same work, followed by a normal evolving world.
+/// Cost of the network size alone: a full world (`max_cells` of the search preset) of cells that
+/// neither divide nor die, so every size does the same work, followed by a normal evolving world.
 fn bench_network_sizes(gpu: &GpuContext, sizes: &str) -> Result<()> {
-    println!("\n=== Network sizes (250k cells @ 512x512) ===");
+    println!("\n=== Network sizes (search preset, full world of fixed cells) ===");
     println!("  neurons fan-in  bytes/cell | fixed population | evolving world");
     for size in sizes.split(',') {
         let (hidden, fan_in) = size.split_once('/').unwrap_or((size, "0"));
@@ -226,7 +226,7 @@ fn bench_network_sizes(gpu: &GpuContext, sizes: &str) -> Result<()> {
             ..SimConfig::search_default()
         };
         let fixed = SimConfig {
-            initial_pop: 250_000,
+            initial_pop: evolving.max_cells,
             divide_threshold: 1e6,
             cost_basal: 0.0,
             cost_move: 0.0,

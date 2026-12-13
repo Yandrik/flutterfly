@@ -94,7 +94,7 @@ const WEIGHT_WORDS: u32 = 104u;
 const EXT_GROUPS: u32 = 0u;
 // END RNN
 
-// PRNG stream ids; weight mutation uses the word index 0..WEIGHT_WORDS (<= 0x1000) as its stream.
+// PRNG stream ids; weight mutation uses `weight_stream(word)`, which never reaches these.
 const STREAM_MOTION: u32 = 0x1000u;
 const STREAM_TRAITS: u32 = 0x1001u;
 const STREAM_HIDDEN_A: u32 = 0x1002u;
@@ -102,6 +102,12 @@ const STREAM_HIDDEN_B: u32 = 0x1003u;
 const STREAM_LINEAGE: u32 = 0x1004u;
 const STREAM_CELL_ID: u32 = 0x1005u;
 const STREAM_HIDDEN_EXT: u32 = 0x2000u;
+
+// Words below 0x1000 keep their index as stream (old runs replay unchanged); larger genomes move to
+// the top half of the stream space. Mirrors `weight_stream` in rnn.rs.
+fn weight_stream(word: u32) -> u32 {
+    return select(word, word | 0x80000000u, word >= 0x1000u);
+}
 
 // Keyed by the parent's stable id, never by a slot: slots come from one world-wide free list, so a
 // single extra death would re-roll every later birth on the planet (and fake a butterfly effect).
@@ -198,7 +204,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             w = weights_hi[word * hi_slots + (parent - half)];
         }
-        let r = rand(id, word);
+        let r = rand(id, weight_stream(word));
         if (f32(r.x >> 8u) / 16777216.0 < p_word) { w = mutate_word(w, r); }
         if (dst < half) {
             weights_lo[word * half + dst] = w;
