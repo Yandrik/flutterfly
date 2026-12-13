@@ -145,6 +145,8 @@ class Steering:
     boost: Mapping[str, float] = field(default_factory=dict)
     #: Entries to retire. They stop being parents and give up their niche.
     ban: frozenset[str] = frozenset()
+    #: Entries whose checkpoints are never deleted to make room for better ones.
+    keep: frozenset[str] = frozenset()
     explore_fraction: float | None = None
     mutation_strength: float | None = None
     #: 0 (almost no nutrients) to 100 (abundant): pins the nutrient supply of every new trial.
@@ -161,6 +163,7 @@ class Steering:
             "parents": list(self.parents),
             "boost": dict(self.boost),
             "ban": sorted(self.ban),
+            "keep": sorted(self.keep),
             "explore_fraction": self.explore_fraction,
             "mutation_strength": self.mutation_strength,
             "resources": self.resources,
@@ -244,6 +247,7 @@ def parse_steering(data: object) -> Steering:
         parents=tuple(p for p in _ids(data, "parents") if p not in ban),
         boost={str(k): float(v) for k, v in boost.items() if v},
         ban=ban,
+        keep=frozenset(_ids(data, "keep")),
         explore_fraction=_fraction(data, "explore_fraction", 0.0, 1.0),
         mutation_strength=_fraction(data, "mutation_strength", 0.01, 1.0),
         resources=_fraction(data, "resources", 0.0, 100.0),

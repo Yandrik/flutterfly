@@ -168,7 +168,27 @@ def build_parser() -> argparse.ArgumentParser:
     sweep.add_argument("--checkpoints-dir", type=Path, default=_REPO / "checkpoints")
     sweep.add_argument("--work-dir", type=Path, default=Path("/dev/shm/flutterfly_work"))
     sweep.add_argument("--explore-trials", type=int, default=32, help="initial Sobol trials")
-    sweep.add_argument("--max-checkpoints", type=int, default=12, help="full .flf files to keep")
+    sweep.add_argument(
+        "--max-checkpoints",
+        type=int,
+        default=100,
+        help="entries that keep their full .flf checkpoints (about 45 MB each for small worlds), besides those "
+        "steer.json keeps; active entries by merit first, then retired ones",
+    )
+    sweep.add_argument(
+        "--mid-checkpoint",
+        type=float,
+        default=0.5,
+        metavar="SHARE",
+        help="also keep a checkpoint after this share of each run for the same entries (0 = off)",
+    )
+    sweep.add_argument(
+        "--final-image-size",
+        type=int,
+        default=4096,
+        metavar="PX",
+        help="edge of a high-resolution image of the whole world saved for admitted runs (0 = off)",
+    )
     sweep.add_argument(
         "--novelty-threshold", type=float, default=0.08, help="cosine distance of a new niche"
     )
@@ -549,6 +569,8 @@ def _sweep(args: argparse.Namespace) -> int:
         explore_trials=args.explore_trials,
         base_seed=args.seed,
         max_checkpoints=args.max_checkpoints,
+        mid_checkpoint=args.mid_checkpoint,
+        final_image_size=args.final_image_size,
         novelty_threshold=args.novelty_threshold,
         track_window=args.track_window,
         merge_fraction=args.merge_fraction,

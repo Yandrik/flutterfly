@@ -450,7 +450,7 @@ button.chip { display: inline-flex; align-items: center; gap: 6px; min-height: 2
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.steer-entry { display: flex; gap: 8px; align-items: stretch; }
+.steer-entry { display: flex; flex-wrap: wrap; gap: 8px; align-items: stretch; }
 .steer-entry > button { white-space: nowrap; }
 .steer-entry > button:first-child { flex: 1; }
 .steer-boost-box { display: inline-flex; align-items: center; gap: 4px; }

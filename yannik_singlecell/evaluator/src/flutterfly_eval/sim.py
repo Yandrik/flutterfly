@@ -188,6 +188,8 @@ class SimServer:
         keep_checkpoints: int = 4,
         genome_bank: Path | None = None,
         export_genome_bank: Path | None = None,
+        keep_checkpoint_at: int | None = None,
+        final_image_size: int = 0,
         should_stop: Callable[[], bool] = lambda: False,
         poll_seconds: float = 0.25,
         timeout: float = 1800.0,
@@ -202,6 +204,10 @@ class SimServer:
             base += ["--genome-bank", genome_bank]
         if export_genome_bank:
             base += ["--export-genome-bank", export_genome_bank]
+        if keep_checkpoint_at:
+            base += ["--keep-checkpoint-at", keep_checkpoint_at]
+        if final_image_size:
+            base += ["--final-image-size", final_image_size]
         out_dir.mkdir(parents=True, exist_ok=True)
         log_path = out_dir / "run.log"
         while True:

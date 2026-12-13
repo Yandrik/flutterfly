@@ -344,6 +344,14 @@ enum Commands {
         #[arg(long, default_value_t = 1000)]
         export_genome_count: usize,
 
+        /// Also keep a checkpoint of this tick, as `mid_tNNNNNN.flf` in the output directory.
+        #[arg(long)]
+        keep_checkpoint_at: Option<u32>,
+
+        /// Render the whole world at the end into an NxN `final_hires.jpg` (0 = off).
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=8192))]
+        final_image_size: u32,
+
         /// Early-stop fraction of target_pop after tick 500 (0 = disabled).
         #[arg(long, default_value_t = 0.05)]
         early_stop_pop_frac: f32,
@@ -957,6 +965,8 @@ async fn main() -> Result<()> {
             export_genome_bank,
             export_genome_count,
             early_stop_pop_frac,
+            keep_checkpoint_at,
+            final_image_size,
         } => run_headless_trial(HeadlessRunArgs {
             preset,
             network,
@@ -974,6 +984,8 @@ async fn main() -> Result<()> {
             export_genome_bank,
             export_genome_count,
             early_stop_pop_frac,
+            keep_checkpoint_at,
+            final_image_size,
         }),
         Commands::RenderCrops {
             checkpoint,

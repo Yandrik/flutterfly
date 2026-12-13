@@ -166,6 +166,11 @@ export interface ArchiveEntry {
   best_crop_url: string | null;
   motion_strip_url: string | null;
   checkpoint_id: string | null;
+  /** A second checkpoint from part-way through the run, at `mid_tick`. */
+  mid_checkpoint_id?: string | null;
+  mid_tick?: number | null;
+  /** The whole world at the end of the run in high resolution. */
+  hires_url?: string | null;
   config: Record<string, unknown>;
   vlm_caption: string | null;
   created_unix_ms: number;
@@ -210,6 +215,8 @@ export interface Steer {
   boost: Record<string, number>;
   /** Entries to retire. */
   ban: string[];
+  /** Entries whose checkpoints are never deleted to make room. */
+  keep: string[];
   explore_fraction: number | null;
   mutation_strength: number | null;
   /** Nutrient supply of new trials, 0 (almost none) to 100 (abundant). */
@@ -234,6 +241,14 @@ export interface SweepRequest {
   energy?: EnergySource;
   /** Search ranges that differ from the defaults of `search_ranges.json`. */
   ranges?: Record<string, SearchRange>;
+  /** Hidden neurons per cell; none uses the network of the server's live worlds. */
+  neurons?: number;
+  /** Entries that keep their full checkpoints. */
+  max_checkpoints?: number;
+  /** Edge of the final high-resolution image of each trial, 0 for none. */
+  final_image_size?: number;
+  /** Share of the run after which a second checkpoint is kept, 0 for none. */
+  mid_checkpoint?: number;
 }
 
 export interface WorldSize {
@@ -297,6 +312,8 @@ export interface SweepStatus {
   progress: SweepProgress | null;
   steer: Partial<Steer>;
   gpus: { index: number; name: string; live: boolean }[];
+  /** Neurons per cell a sweep uses unless it asks for another size. */
+  neurons?: number;
   worlds: WorldPreset[];
   log: string[];
 }

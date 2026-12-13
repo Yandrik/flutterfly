@@ -1,6 +1,7 @@
 import { fetchSweep, putSteer, startSweep, stopSweep } from "./api";
 import { Segmented, Slider, Toggle } from "./controls";
 import type { EnergySource, ObjectiveSpec, SearchRange, Steer, SweepRequest, SweepStatus } from "./protocol";
+import { OutputControls, type OutputSettings } from "./sweep-output";
 import { SearchRanges } from "./sweep-ranges";
 import { WorldControls, type WorldSettings } from "./sweep-world";
 import { clamp, fmtCompact, fmtInt, h, loadPref, savePref, setText } from "./util";
@@ -35,6 +36,7 @@ const emptySteer = (): Steer => ({
   parents: [],
   boost: {},
   ban: [],
+  keep: [],
   explore_fraction: null,
   mutation_strength: null,
   resources: null,
@@ -63,6 +65,8 @@ export interface EntrySteer {
   pinned: boolean;
   boost: number;
   banned: boolean;
+  /** Its checkpoints are never deleted to make room. */
+  kept: boolean;
 }
 
 /** The atlas panel's Sweep tab: starts and stops sweeps and steers what they breed. */
@@ -103,6 +107,7 @@ export class SweepPanel {
   private readonly fast: Toggle;
   private readonly pause: Toggle;
   private readonly searchRanges = new SearchRanges();
+  private readonly output = new OutputControls();
   private gpus: Set<number> | null;
 
   private readonly steerBox: HTMLFieldSetElement;
@@ -147,6 +152,8 @@ export class SweepPanel {
       this.world.el,
       this.fast.el,
       this.pause.el,
+      h("h4", {}, "Network and saved results"),
+      this.output.el,
       this.searchRanges.el,
       this.settingsButtons(),
       this.startButton,
@@ -287,7 +294,15 @@ export class SweepPanel {
       pinned: this.steer.parents.includes(id),
       boost: this.steer.boost[id] ?? 0,
       banned: this.steer.ban.includes(id),
+      kept: this.steer.keep.includes(id),
     };
+  }
+
+  /** Keeps the entry's checkpoints, or lets the sweep clear them again when it needs room. */
+  toggleKeep(id: string): void {
+    const keep = this.steer.keep.filter((k) => k !== id);
+    if (keep.length === this.steer.keep.length) keep.push(id);
+    this.edit({ keep });
   }
 
   togglePin(id: string): void {
@@ -394,6 +409,7 @@ export class SweepPanel {
       ...this.world.request(),
       pause_live: this.pause.current,
       ...this.searchRanges.request(),
+      ...this.output.request(),
     };
     if (!(request.trials >= 1) || !(request.workers_per_gpu >= 1)) {
       this.actions.onError("Trials and workers per GPU must be at least 1.");
@@ -437,7 +453,7 @@ export class SweepPanel {
   // --- Settings files ---------------------------------------------------------------------------
 
   private settingsButtons(): HTMLElement {
-    const exportButton = h("button", { type: "button", title: "Save energy source, search ranges and world size as a JSON file" }, "Export Settings");
+    const exportButton = h("button", { type: "button", title: "Save energy source, search ranges, world size, network and saved results as a JSON file" }, "Export Settings");
     const importButton = h("button", { type: "button", title: "Load settings from an exported JSON file" }, "Import Settings");
     exportButton.addEventListener("click", () => this.exportSettings());
     importButton.addEventListener("click", () => this.fileInput.click());
@@ -455,6 +471,7 @@ export class SweepPanel {
       version: 1,
       ...this.searchRanges.settings(),
       world: this.world.settings(),
+      output: this.output.settings(),
     };
     const blob = new Blob([`${JSON.stringify(settings, null, 2)}\n`], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -480,9 +497,11 @@ export class SweepPanel {
     }
     const dropped = this.searchRanges.apply(data);
     const worldOk = data.world === undefined || this.world.apply(data.world);
+    const outputOk = data.output === undefined || this.output.apply(data.output);
     const problems = [
       ...(dropped.length ? [`ignored ranges: ${dropped.join(", ")}`] : []),
       ...(worldOk ? [] : ["the world size is invalid and was kept"]),
+      ...(outputOk ? [] : ["the network and saved-results settings are invalid and were kept"]),
     ];
     if (problems.length) this.actions.onError(`Imported ${file.name}, but ${problems.join("; ")}.`);
     else this.actions.onInfo(`Imported sweep settings from ${file.name}.`);
@@ -553,7 +572,7 @@ export class SweepPanel {
   }
 
   private paintChips(): void {
-    const { parents, boost, ban } = this.steer;
+    const { parents, boost, ban, keep } = this.steer;
     const chip = (label: string, title: string, remove: () => void) => {
       const button = h("button", { type: "button", class: "chip", title }, label, h("span", { "aria-hidden": "true" }, "×"));
       button.addEventListener("click", remove);
@@ -577,6 +596,10 @@ export class SweepPanel {
       ...group(
         "Banned (retired by the sweep)",
         ban.map((id) => chip(id, `Remove ${id} from the ban list`, () => this.ban(id, false))),
+      ),
+      ...group(
+        "Checkpoints kept",
+        keep.map((id) => chip(id, `Let the sweep clear the checkpoints of ${id} when it needs room`, () => this.toggleKeep(id))),
       ),
     );
     this.chips.hidden = this.chips.childElementCount === 0;
@@ -670,6 +693,7 @@ export class SweepPanel {
       pill.setAttribute("aria-pressed", String(this.gpus?.has(Number(pill.dataset.gpu)) ?? false));
     }
     this.world.setPresets(s.worlds);
+    this.output.setServerNeurons(s.neurons);
   }
 }
 
@@ -682,6 +706,8 @@ interface SweepSettings {
   energy: EnergySource;
   ranges: Record<string, SearchRange>;
   world: WorldSettings;
+  /** Absent in files from before network and saved-results settings. */
+  output?: OutputSettings;
 }
 
 const percent = (v: number): string => `${Math.round(v * 100)}%`;

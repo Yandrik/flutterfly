@@ -583,6 +583,19 @@ pub struct HeadlessRunArgs {
     pub export_genome_bank: Option<PathBuf>,
     pub export_genome_count: usize,
     pub early_stop_pop_frac: f32,
+    /// Also keep a checkpoint of this tick as `mid_tNNNNNN.flf` (sweeps: part-way through a run).
+    pub keep_checkpoint_at: Option<u32>,
+    /// Edge of a square `final_hires.jpg` of the whole world at the end of the run (0 = none).
+    pub final_image_size: u32,
+}
+
+/// The high-resolution image `final_image_size` asks for.
+const FINAL_IMAGE: &str = "final_hires.jpg";
+const FINAL_JPEG_QUALITY: u8 = 88;
+
+/// Name of the checkpoint `--keep-checkpoint-at` keeps.
+pub fn mid_checkpoint_name(tick: u32) -> String {
+    format!("mid_t{tick:06}.flf")
 }
 
 // A partial last interval also produces a snapshot at the requested final tick.
@@ -634,7 +647,8 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
     }
 
     let mut eval_extractor = EvalMapExtractor::new(gpu.device.clone(), gpu.queue.clone())?;
-    let need_renderer = args.save_preview_png || args.macro_interval > 0;
+    let need_renderer =
+        args.save_preview_png || args.macro_interval > 0 || args.final_image_size > 0;
     let mut renderer = if need_renderer {
         Some(SimRenderer::new(
             gpu.device.clone(),
@@ -665,6 +679,8 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
     let mut next_macro = if macro_iv > 0 { macro_iv } else { u32::MAX };
     let mut writer = None;
     let mut rolling_ckpts: VecDeque<PathBuf> = VecDeque::new();
+    let keep_at = args.keep_checkpoint_at.filter(|&t| t > 0 && t < args.ticks);
+    let mut next_keep = keep_at.unwrap_or(u32::MAX);
     let mut early_stopped_reason: Option<String> = None;
 
     let macro_cam = CameraState::centered(cfg.grid_size);
@@ -672,7 +688,7 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
 
     while engine.tick() < args.ticks {
         let cur = engine.tick();
-        let next_stop = args.ticks.min(next_eval).min(next_macro);
+        let next_stop = args.ticks.min(next_eval).min(next_macro).min(next_keep);
         let mut step_rem = next_stop.saturating_sub(cur);
         while step_rem > 0 {
             let batch = step_rem.min(64);
@@ -681,6 +697,16 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
         }
         gpu.device.poll(wgpu::Maintain::Wait);
         let tick = engine.tick();
+
+        if tick >= next_keep {
+            // Written next to the simulation like the tail checkpoints; one state in memory at most.
+            finish_snapshot(&mut writer)?;
+            let path = args.out_dir.join(mid_checkpoint_name(tick));
+            let write =
+                sim_core::checkpoint::capture_checkpoint(&engine, &gpu.info.name, &render_hash);
+            writer = Some(std::thread::spawn(move || write(&path).map(|_| ())));
+            next_keep = u32::MAX;
+        }
 
         if tick >= next_eval || tick == args.ticks {
             let eval_map = eval_extractor.extract(&engine)?;
@@ -766,6 +792,17 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
                 let res = engine.resources();
                 ren.save_png(&res, &macro_cam, &macro_rcfg, 768, 768, &final_macro)?;
             }
+        }
+    }
+
+    if args.final_image_size > 0 && early_stopped_reason.is_none() {
+        if let Some(ren) = renderer.as_mut() {
+            let res = engine.resources();
+            let size = args.final_image_size;
+            let rgba = ren.render_to_rgba8(&res, &macro_cam, &macro_rcfg, size, size)?;
+            // A JPEG: a 4K PNG of a busy world is near 40 MB, this a fifth of that.
+            let jpeg = crate::jpeg::encode_rgba(&rgba, size as u16, size as u16, FINAL_JPEG_QUALITY)?;
+            std::fs::write(args.out_dir.join(FINAL_IMAGE), jpeg)?;
         }
     }
 

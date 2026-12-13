@@ -42,6 +42,14 @@ const WORLDS: [(&str, u32, u32, u32); 6] = [
 const MAX_CELLS: u32 = 4_194_304;
 /// Largest grid the dashboard offers.
 const MAX_GRID: u32 = 4096;
+/// `rnn_hidden` of the presets.
+const DEFAULT_NEURONS: u32 = 8;
+/// Largest `rnn_hidden` (`MAX_RNN_HIDDEN` in sim-core's `rnn.rs`).
+const MAX_NEURONS: u32 = 256;
+/// Most full checkpoints a sweep may keep (about 45 MB each for the small default worlds).
+const MAX_KEPT_CHECKPOINTS: u32 = 10_000;
+/// Largest final image of a trial.
+const MAX_FINAL_IMAGE: u32 = 8192;
 
 /// A world size of the dashboard's own, instead of a preset.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -113,6 +121,18 @@ pub struct SweepRequest {
     /// Search ranges replacing the defaults of `search_ranges.json`, checked against its limits.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ranges: BTreeMap<String, Value>,
+    /// Hidden neurons per cell; none uses the network of this server's live worlds.
+    #[serde(default)]
+    pub neurons: Option<u32>,
+    /// Entries that keep their full checkpoint (`--max-checkpoints`); none keeps the default.
+    #[serde(default)]
+    pub max_checkpoints: Option<u32>,
+    /// Edge of the final high-resolution image of each trial, 0 for none; none keeps the default.
+    #[serde(default)]
+    pub final_image_size: Option<u32>,
+    /// Share of the run after which a second checkpoint is kept, 0 for none; none keeps the default.
+    #[serde(default)]
+    pub mid_checkpoint: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -230,6 +250,9 @@ pub struct Steer {
     pub boost: BTreeMap<String, f64>,
     #[serde(default)]
     pub ban: Vec<String>,
+    /// Entries whose checkpoints are never deleted to make room.
+    #[serde(default)]
+    pub keep: Vec<String>,
     #[serde(default)]
     pub explore_fraction: Option<f64>,
     #[serde(default)]
@@ -276,10 +299,11 @@ impl Steer {
             within("objective oe_share", o.oe_share, 0.0, 1.0)?;
         }
         ensure!(
-            self.parents.len() + self.ban.len() + self.boost.len() <= 4096,
+            self.parents.len() + self.ban.len() + self.keep.len() + self.boost.len() <= 4096,
             "too many steered entries"
         );
-        for id in self.parents.iter().chain(&self.ban).chain(self.boost.keys()) {
+        let ids = self.parents.iter().chain(&self.ban).chain(&self.keep);
+        for id in ids.chain(self.boost.keys()) {
             exp_id(id)?;
         }
         for (id, value) in &self.boost {
@@ -458,6 +482,8 @@ impl SweepManager {
                 "name": name,
                 "live": self.workers.contains_key(index),
             })).collect::<Vec<_>>(),
+            // The network a sweep searches unless it asks for another size.
+            "neurons": self.network.rnn_hidden.unwrap_or(DEFAULT_NEURONS),
             "worlds": WORLDS.iter().map(|(name, grid, target, _)| json!({
                 "name": name,
                 "grid_size": grid,
@@ -515,6 +541,25 @@ impl SweepManager {
         for (key, value) in &request.ranges {
             validate_range(key, value)?;
         }
+        if let Some(n) = request.neurons {
+            ensure!(
+                (8..=MAX_NEURONS).contains(&n) && n % 8 == 0,
+                "neurons must be a multiple of 8 within 8..{MAX_NEURONS}"
+            );
+        }
+        if let Some(n) = request.max_checkpoints {
+            ensure!(
+                (1..=MAX_KEPT_CHECKPOINTS).contains(&n),
+                "checkpoints to keep must be within 1..{MAX_KEPT_CHECKPOINTS}"
+            );
+        }
+        if let Some(size) = request.final_image_size {
+            ensure!(
+                size == 0 || ((256..=MAX_FINAL_IMAGE).contains(&size) && size % 8 == 0),
+                "the final image size must be 0 or a multiple of 8 within 256..{MAX_FINAL_IMAGE}"
+            );
+        }
+        within("mid_checkpoint", request.mid_checkpoint, 0.0, 0.95)?;
         Ok(())
     }
 
@@ -596,12 +641,24 @@ impl SweepManager {
                 args.extend(["--max-cells".into(), cap.to_string()]);
             }
         }
-        // The same network as the live worlds, so archive entries replay and breed here.
-        if let Some(hidden) = self.network.rnn_hidden {
+        // By default the same network as the live worlds, so archive entries replay and breed
+        // here. Loading a checkpoint of another size resizes the world to it.
+        let own_size = request.neurons.is_none_or(|n| self.network.rnn_hidden == Some(n));
+        if let Some(hidden) = request.neurons.or(self.network.rnn_hidden) {
             args.extend(["--set".into(), format!("rnn_hidden={hidden}")]);
         }
-        if let Some(fan_in) = self.network.rnn_fan_in {
+        // The server's fan-in was chosen for the server's size.
+        if let Some(fan_in) = self.network.rnn_fan_in.filter(|_| own_size) {
             args.extend(["--set".into(), format!("rnn_fan_in={fan_in}")]);
+        }
+        if let Some(n) = request.max_checkpoints {
+            args.extend(["--max-checkpoints".into(), n.to_string()]);
+        }
+        if let Some(size) = request.final_image_size {
+            args.extend(["--final-image-size".into(), size.to_string()]);
+        }
+        if let Some(share) = request.mid_checkpoint {
+            args.extend(["--mid-checkpoint".into(), share.to_string()]);
         }
         if self.network.dense {
             args.push("--dense".into());

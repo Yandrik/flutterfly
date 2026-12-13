@@ -191,6 +191,11 @@ class ArchiveEntry:
     # None means an older run whose actual input was not recorded.
     used_founder_bank: bool | None = None
     initial_state_hash: str | None = None
+    #: Whole world at the end of the run in high resolution, for admitted entries.
+    hires_url: str | None = None
+    #: A second checkpoint from part-way through the run, kept with `checkpoint_id`.
+    mid_checkpoint_id: str | None = None
+    mid_tick: int | None = None
 
     @property
     def selection_score(self) -> float:

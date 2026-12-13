@@ -47,6 +47,8 @@ export class AtlasPanel {
   private readonly gpuPills = h("div", { class: "segmented", role: "group", "aria-label": "GPU" });
   private readonly launchButton = h("button", { type: "button", class: "primary" });
   private readonly checkpointButton = h("button", { type: "button" }, "Load Checkpoint");
+  private readonly midButton = h("button", { type: "button", hidden: true });
+  private readonly keepButton = h("button", { type: "button" }, "Keep");
   private readonly breedButton = h("button", { type: "button", class: "accent" });
   private readonly breedScale = new Segmented<number>(
     "Hero population",
@@ -140,6 +142,15 @@ export class AtlasPanel {
       const id = entry && this.checkpointId(entry);
       if (id) this.actions.loadCheckpoint(entry, id, this.focusBest.current && entry.best_roi !== null);
     });
+    this.midButton.addEventListener("click", () => {
+      const entry = this.selected;
+      const id = entry && this.checkpointId(entry, entry.mid_checkpoint_id ?? null);
+      // The best organism was found at the end of the run, so there is nothing to center on yet.
+      if (id) this.actions.loadCheckpoint(entry, id, false);
+    });
+    this.keepButton.addEventListener("click", () => {
+      if (this.selected) this.sweep.toggleKeep(this.selected.exp_id);
+    });
     this.breedButton.addEventListener("click", () => {
       const entry = this.selected;
       const id = entry && this.checkpointId(entry);
@@ -172,7 +183,7 @@ export class AtlasPanel {
       {},
       this.gpuPills,
       h("div", { class: "breed" }, this.breedButton, this.breedScale.el),
-      h("div", { class: "row" }, this.launchButton, this.checkpointButton),
+      h("div", { class: "row" }, this.launchButton, this.checkpointButton, this.midButton),
       this.focusBest.el,
       this.actionNote,
       h(
@@ -180,6 +191,7 @@ export class AtlasPanel {
         { class: "steer-entry", role: "group", "aria-label": "Sweep steering for this world" },
         this.pinButton,
         h("span", { class: "steer-boost-box" }, this.boostDown, this.boostValue, this.boostUp),
+        this.keepButton,
         this.banButton,
       ),
     );
@@ -326,7 +338,14 @@ export class AtlasPanel {
       h(
         "div",
         { class: "shots" },
-        picture(entry.thumb_url, `Whole world of ${entry.exp_id}`, "World", "No world image", true),
+        picture(
+          entry.thumb_url,
+          `Whole world of ${entry.exp_id}`,
+          entry.hires_url ? "World · click for full resolution" : "World",
+          "No world image",
+          true,
+          entry.hires_url ?? null,
+        ),
         picture(entry.best_crop_url, `Best organism of ${entry.exp_id}`, "Best organism", "No organism crop", true),
       ),
       ...(entry.motion_strip_url ? [strip(entry.exp_id, entry.motion_strip_url)] : []),
@@ -376,8 +395,7 @@ export class AtlasPanel {
   }
 
   /** The id the server lists this checkpoint under, or the archive's own when it is not listed. */
-  private checkpointId(entry: ArchiveEntry): string | null {
-    const id = entry.checkpoint_id;
+  private checkpointId(entry: ArchiveEntry, id = entry.checkpoint_id): string | null {
     if (!id || this.checkpointIds?.has(id)) return id;
     return this.checkpointIds?.has(`${id}.flf`) ? `${id}.flf` : id;
   }
@@ -434,6 +452,21 @@ export class AtlasPanel {
     const checkpoint = this.checkpointId(entry);
     this.launchButton.disabled = !online || !hasConfig || !exactSeed;
     this.checkpointButton.disabled = !online || !checkpoint;
+    const mid = this.checkpointId(entry, entry.mid_checkpoint_id ?? null);
+    this.midButton.hidden = !mid;
+    this.midButton.disabled = !online || !mid;
+    setText(this.midButton, entry.mid_tick ? `Load Tick ${fmtInt(entry.mid_tick)}` : "Load Mid-Run");
+    this.midButton.title = "Load the checkpoint from part-way through this run";
+    const hasCheckpoint = Boolean(entry.checkpoint_id || entry.mid_checkpoint_id);
+    this.keepButton.disabled = !steerable || (!steer.kept && !hasCheckpoint);
+    this.keepButton.setAttribute("aria-pressed", String(steer.kept));
+    this.keepButton.classList.toggle("accent", steer.kept);
+    setText(this.keepButton, steer.kept ? "Kept" : "Keep");
+    this.keepButton.title = !hasCheckpoint && !steer.kept
+      ? "This world has no checkpoint left to keep."
+      : steer.kept
+        ? "The sweep never deletes this world's checkpoints. Click to let it clear them when it needs room."
+        : "Never let the sweep delete this world's checkpoints to make room for better ones.";
     this.focusBest.el.hidden = !checkpoint || !entry.best_roi;
 
     const breedBlocker = !entry.best_roi
@@ -558,13 +591,15 @@ export function picture(
   caption: string,
   placeholder: string,
   link = false,
+  /** A larger version of the same picture, which the viewer opens instead. */
+  full: string | null = null,
 ): HTMLElement {
   const frame = h("span", { class: "shot" });
   const missing = () => frame.replaceChildren(h("span", { class: "shot-empty" }, placeholder));
   if (url) {
     const img = h("img", { src: mediaUrl(url), alt, decoding: "async", draggable: false });
     img.addEventListener("error", missing);
-    frame.append(link ? viewerLink(mediaUrl(url), img) : img);
+    frame.append(link ? viewerLink(mediaUrl(full ?? url), img) : img);
   } else missing();
   return caption ? h("figure", {}, frame, h("figcaption", {}, caption)) : frame;
 }

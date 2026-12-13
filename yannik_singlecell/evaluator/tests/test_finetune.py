@@ -173,6 +173,7 @@ class _RealFlfFakeSim:
         genome_bank=None,
         export_genome_bank=None,
         should_stop=lambda: False,
+        **_,
     ):
         config = json.loads(config_path.read_text())
         self.configs.append(config)

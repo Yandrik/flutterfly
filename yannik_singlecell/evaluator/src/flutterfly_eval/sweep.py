@@ -55,7 +55,7 @@ from .embedder import (
 from .flm import Tier0Config, Tier0Verdict, check_tier0, load_flm, load_flm_sequence
 from .roi import RoiConfig, track_rois
 from .scoring import ScoredROI, score_rois
-from .search_space import Proposal, SearchSpace, propose_config
+from .search_space import Proposal, SearchSpace, network_shape, propose_config
 from .sim import SimError, SimServer, read_container_meta
 from .steering import (
     DEFAULT_OBJECTIVE,
@@ -90,8 +90,13 @@ class SweepConfig:
     macro_interval: int = 800
     explore_trials: int = 32
     base_seed: int = 0
-    #: Full checkpoints are kept for this many of the best active entries.
-    max_checkpoints: int = 12
+    #: Entries that keep their full checkpoints, besides those steering keeps: active entries by
+    #: merit first, then retired ones. A checkpoint of the small default worlds is about 45 MB.
+    max_checkpoints: int = 100
+    #: Share of the run after which a second checkpoint is kept for the same entries (0 = none).
+    mid_checkpoint: float = 0.5
+    #: Edge of the high-resolution final image saved for admitted entries (0 = none).
+    final_image_size: int = 4096
     novelty_threshold: float = 0.08
     #: Newest eval maps given to the tracker (6-10 snapshots for robust persistence & fission).
     track_window: int = 10
@@ -110,6 +115,18 @@ class SweepConfig:
             raise ValueError("gpus must not be empty")
         if self.workers_per_gpu < 1:
             raise ValueError(f"workers_per_gpu must be >= 1, got {self.workers_per_gpu}")
+        if self.max_checkpoints < 0:
+            raise ValueError(f"max_checkpoints must be >= 0, got {self.max_checkpoints}")
+        if not 0.0 <= self.mid_checkpoint < 1.0:
+            raise ValueError(f"mid_checkpoint must be within 0..1, got {self.mid_checkpoint}")
+        if not 0 <= self.final_image_size <= 8192:
+            raise ValueError(f"final_image_size must be within 0..8192, got {self.final_image_size}")
+
+    @property
+    def mid_tick(self) -> int | None:
+        """Tick of the mid-run checkpoint, or None for none."""
+        tick = round(self.ticks * self.mid_checkpoint)
+        return tick if 0 < tick < self.ticks else None
 
 
 class OnlineGate:
@@ -146,6 +163,26 @@ class OnlineGate:
 
 def _init_analysis_worker() -> None:
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+#: Same-network parents a sweep needs before it breeds only from those.
+MIN_SAME_NETWORK = 4
+
+
+def _same_network(
+    active: list[ArchiveEntry], embeddings: np.ndarray, space: SearchSpace
+) -> tuple[list[ArchiveEntry], np.ndarray]:
+    """The active entries with the network size this sweep searches, once there are enough.
+
+    Genomes only fit worlds of their own network shape, so parents of another size pass on their
+    physics but no DNA. An archive that holds several sizes breeds each sweep from its own.
+    """
+    shape = network_shape(space.overrides)
+    same = [i for i, e in enumerate(active) if network_shape(e.config) == shape]
+    if len(same) < MIN_SAME_NETWORK or len(same) == len(active):
+        return active, embeddings
+    aligned = len(embeddings) == len(active)
+    return [active[i] for i in same], embeddings[same] if aligned else embeddings
 
 
 def _track_files(paths: list[Path], roi: RoiConfig, top_k: int):
@@ -266,6 +303,7 @@ class Sweep:
                 pinned_supply = resource_overrides(steering.resources)
                 space = replace(space, overrides={**space.overrides, **pinned_supply})
             active, active_embs = self.archive.active_with_embeddings()
+            active, active_embs = _same_network(active, active_embs, space)
             return propose_config(
                 index,
                 active,
@@ -486,6 +524,8 @@ class Sweep:
             macro_interval=cfg.macro_interval,
             genome_bank=seed_bank,
             export_genome_bank=work / "genomes.flgb",
+            keep_checkpoint_at=cfg.mid_tick,
+            final_image_size=cfg.final_image_size,
             should_stop=lambda: self._stop.is_set() or gate(),
         )
         if self._stop.is_set():
@@ -545,6 +585,9 @@ class Sweep:
             self.embedder, macros, motion_weight=cfg.motion_weight
         )
 
+        mid = sorted(run_dir.glob("mid_t*.flf"))
+        hires = run_dir / "final_hires.jpg"
+
         # Harvest targeted organism-mask DNA directly from the final `.flf` checkpoint.
         last_ckpt = checkpoints[max(checkpoints)]
         organism_dna = work / ORGANISM_DNA_NAME
@@ -573,6 +616,8 @@ class Sweep:
                 organism_dna if organism_dna.exists() else None,
                 gpu,
                 start,
+                mid_checkpoint=mid[-1] if mid else None,
+                hires=hires if hires.exists() else None,
             )
 
         log.info(
@@ -597,6 +642,9 @@ class Sweep:
         organism_dna: Path | None,
         gpu: int,
         start: float,
+        *,
+        mid_checkpoint: Path | None = None,
+        hires: Path | None = None,
     ) -> None:
         archive = self.archive
         # The run is represented by the organism its objective rates highest. By default that
@@ -683,7 +731,10 @@ class Sweep:
                 shutil.copyfile(genomes, out / "genomes.flgb")
             if organism_dna is not None and organism_dna.exists():
                 shutil.copyfile(organism_dna, out / ORGANISM_DNA_NAME)
-            self._update_elites(entry, checkpoint)
+            if hires is not None:
+                shutil.copyfile(hires, out / "final_hires.jpg")
+                entry.hires_url = media_url(f"{media}/final_hires.jpg")
+            self._update_elites(entry, checkpoint, mid_checkpoint)
         archive.save()
         self._log_trial(
             proposal,
@@ -731,22 +782,53 @@ class Sweep:
         with (self.config.archive_dir / TRIAL_LOG).open("a") as file:
             file.write(json.dumps(row) + "\n")
 
-    def _update_elites(self, entry: ArchiveEntry, checkpoint: Path) -> None:
-        """Keeps full checkpoints for the best active entries and publishes the best DNA bank."""
+    def _checkpoint_keepers(self, entry: ArchiveEntry) -> set[str]:
+        """Entries whose checkpoints stay: those steering keeps, then up to `max_checkpoints`
+        others, active ones by merit before retired ones by merit.
+
+        Only `entry` and entries that still have a checkpoint compete: a deleted one is gone.
+        """
+        archive = self.archive
+        kept = set(self._steering.keep)
+        candidates = [
+            e
+            for e in archive.entries
+            if e.exp_id not in kept and (e is entry or e.checkpoint_id or e.mid_checkpoint_id)
+        ]
+        candidates.sort(key=lambda e: (e.status == "active", archive.merit_of(e)), reverse=True)
+        return kept | {e.exp_id for e in candidates[: self.config.max_checkpoints]}
+
+    def _store_checkpoint(self, source: Path, name: str) -> str:
+        directory = self.config.checkpoints_dir
+        directory.mkdir(parents=True, exist_ok=True)
+        partial = directory / f".{name}.tmp"
+        shutil.copyfile(source, partial)
+        partial.replace(directory / name)
+        return name
+
+    def _update_elites(
+        self, entry: ArchiveEntry, checkpoint: Path, mid_checkpoint: Path | None = None
+    ) -> None:
+        """Keeps full checkpoints for the best entries and publishes the best DNA bank."""
         cfg, active = self.config, self.archive.active()
-        winners = sorted(active, key=self.archive.merit_of, reverse=True)[: cfg.max_checkpoints]
-        keep = {e.exp_id for e in winners}
+        keep = self._checkpoint_keepers(entry)
         if entry.exp_id in keep:
-            cfg.checkpoints_dir.mkdir(parents=True, exist_ok=True)
-            name = f"{entry.exp_id}_t{entry.tick:06}.flf"
-            partial = cfg.checkpoints_dir / f".{name}.tmp"
-            shutil.copyfile(checkpoint, partial)
-            partial.replace(cfg.checkpoints_dir / name)
-            entry.checkpoint_id = name
+            entry.checkpoint_id = self._store_checkpoint(
+                checkpoint, f"{entry.exp_id}_t{entry.tick:06}.flf"
+            )
+            if mid_checkpoint is not None:
+                tick = int(mid_checkpoint.stem.rsplit("_t", 1)[1])
+                entry.mid_checkpoint_id = self._store_checkpoint(
+                    mid_checkpoint, f"{entry.exp_id}_t{tick:06}.flf"
+                )
+                entry.mid_tick = tick
         for known in self.archive.entries:
-            if known.checkpoint_id and known.exp_id not in keep:
-                (cfg.checkpoints_dir / known.checkpoint_id).unlink(missing_ok=True)
-                known.checkpoint_id = None
+            if known.exp_id in keep:
+                continue
+            for name in (known.checkpoint_id, known.mid_checkpoint_id):
+                if name:
+                    (cfg.checkpoints_dir / name).unlink(missing_ok=True)
+            known.checkpoint_id = known.mid_checkpoint_id = known.mid_tick = None
 
         leader = max(active, key=self.archive.rank_key)
         run_dir = cfg.archive_dir / "runs" / leader.exp_id
