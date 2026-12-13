@@ -2,6 +2,7 @@ mod comparison;
 mod experiment;
 mod fork;
 mod jpeg;
+mod marks;
 mod protocol;
 mod sweep;
 mod synthetic;
@@ -39,6 +40,7 @@ use crate::protocol::{
     ClientMessage, NetworkArgs, ServerMessage, builtin_presets, list_checkpoints, pack_binary_frame,
     resolve_preset,
 };
+use crate::marks::{Mark, MarksStore};
 use crate::tries_runs::{ContinueRequest, TriesManager, TriesRequest};
 use crate::sweep::{Steer, StopRequest, SweepManager, SweepRequest};
 use crate::synthetic::{generate_synthetic_suite, render_crops_batch};
@@ -431,6 +433,7 @@ struct AppState {
     sweeps: Arc<SweepManager>,
     videos: Arc<VideoManager>,
     tries: Arc<TriesManager>,
+    marks: Arc<MarksStore>,
 }
 
 fn parse_gpu_indices(spec: &str) -> Result<Vec<usize>> {
@@ -570,6 +573,27 @@ async fn api_archive_media(
                 .into_response()
         }
         Err(_) => (StatusCode::NOT_FOUND, "Archive media not found").into_response(),
+    }
+}
+
+async fn api_marks(State(state): State<Arc<AppState>>) -> Response {
+    let marks = state.marks.clone();
+    match tokio::task::spawn_blocking(move || marks.all()).await {
+        Ok(all) => axum::Json(all).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_mark_set(
+    Path(id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    axum::Json(mark): axum::Json<Mark>,
+) -> Response {
+    let marks = state.marks.clone();
+    match tokio::task::spawn_blocking(move || marks.set(&id, mark)).await {
+        Ok(Ok(all)) => axum::Json(all).into_response(),
+        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -1138,6 +1162,7 @@ async fn main() -> Result<()> {
                 workers.clone(),
             ));
             let tries = Arc::new(TriesManager::new(checkpoints_dir.clone(), workers.clone(), adapters));
+            let marks = Arc::new(MarksStore::new(archive_dir.clone()));
             let state = Arc::new(AppState {
                 workers,
                 gpu_order: gpu_indices.clone(),
@@ -1146,6 +1171,7 @@ async fn main() -> Result<()> {
                 sweeps,
                 videos,
                 tries,
+                marks,
             });
 
             let mut app = Router::new()
@@ -1159,6 +1185,8 @@ async fn main() -> Result<()> {
                 .route("/api/tries/{id}/continue", post(api_tries_continue))
                 .route("/api/archive", get(api_archive))
                 .route("/api/archive/media/{*path}", get(api_archive_media))
+                .route("/api/archive/marks", get(api_marks))
+                .route("/api/archive/marks/{id}", put(api_mark_set))
                 .route("/api/sweep", get(api_sweep))
                 .route("/api/sweep/space", get(api_sweep_space))
                 .route("/api/sweep/start", post(api_sweep_start))

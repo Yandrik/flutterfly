@@ -1,5 +1,6 @@
 import { MAX_ZOOM, MIN_ZOOM, wrapDelta, type CameraLink } from "./camera";
 import type { Camera, FrameHeader, FrameLayout, World } from "./protocol";
+import { Pointers } from "./gesture";
 import { clamp } from "./util";
 
 interface Rect {
@@ -53,7 +54,9 @@ export class Stage {
   private insetBottom = 0;
   private dirty = false;
   private active = true;
-  private drag: { id: number; x: number; y: number; travel: number } | null = null;
+  private readonly pointers = new Pointers();
+  /** Pointer travel (CSS px) since the first finger went down. */
+  private travel = 0;
   private zoomAnim: { target: number; x: number; y: number; last: number } | null = null;
   private reticle: { x: number; y: number; at: number } | null = null;
   private selection: { x: number; y: number } | null = null;
@@ -416,29 +419,29 @@ export class Stage {
   private bindInput(): void {
     const { canvas } = this;
     canvas.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || this.drag) return;
+      if (e.button !== 0) return;
       canvas.setPointerCapture(e.pointerId);
+      if (this.pointers.count === 0) this.travel = 0;
+      this.pointers.down(e);
       this.zoomAnim = null;
-      this.drag = { id: e.pointerId, x: e.clientX, y: e.clientY, travel: 0 };
       canvas.classList.add("is-dragging");
     });
     canvas.addEventListener("pointermove", (e) => {
-      if (this.drag?.id !== e.pointerId) return;
+      const step = this.pointers.move(e);
+      if (!step || (step.dx === 0 && step.dy === 0 && step.scale === 1)) return;
+      this.travel += Math.hypot(step.dx, step.dy);
       const perPx = this.worldPerCssPx();
       const { cx, cy, zoom } = this.camera.current;
-      const dx = e.clientX - this.drag.x;
-      const dy = e.clientY - this.drag.y;
-      if (dx === 0 && dy === 0) return;
-      this.drag.x = e.clientX;
-      this.drag.y = e.clientY;
-      this.drag.travel += Math.hypot(dx, dy);
-      this.camera.move({ cx: cx - dx * perPx, cy: cy - dy * perPx, zoom });
+      this.camera.move({ cx: cx - step.dx * perPx, cy: cy - step.dy * perPx, zoom });
+      // Two fingers also pinch, about their centre.
+      if (step.scale !== 1) this.zoomAbout(zoom * step.scale, step.x, step.y);
       this.cameraChanged();
     });
     const endDrag = (e: PointerEvent) => {
-      if (this.drag?.id !== e.pointerId) return;
-      const click = e.type === "pointerup" && this.drag.travel <= CLICK_SLOP;
-      this.drag = null;
+      const multi = this.pointers.multi;
+      if (!this.pointers.up(e)) return;
+      if (this.pointers.count > 0) return;
+      const click = e.type === "pointerup" && !multi && this.travel <= CLICK_SLOP;
       canvas.classList.remove("is-dragging");
       this.camera.flush();
       if (click && this.hasFrame && this.handlers.onClick) {
@@ -498,26 +501,32 @@ export class Stage {
   private stepZoom(now: number): void {
     const anim = this.zoomAnim;
     if (!anim) return;
-    const { cx, cy, zoom } = this.camera.current;
+    const { zoom } = this.camera.current;
     const remaining = Math.log(anim.target / zoom);
     const done = Math.abs(remaining) < 0.002 || matchMedia("(prefers-reduced-motion: reduce)").matches;
     const ease = 1 - Math.exp(-Math.max(1, now - anim.last) / ZOOM_EASE_MS);
     const next = done ? anim.target : zoom * Math.exp(remaining * ease);
     anim.last = now;
+    if (done) this.zoomAnim = null;
+    this.zoomAbout(next, anim.x, anim.y);
+    this.cameraChanged();
+  }
 
-    // Every pane shows the same camera, so anchor at the cursor in the pane under it.
-    const pane = this.paneAt(anim.x);
-    const dx = anim.x - (pane.x + pane.w / 2);
-    const dy = anim.y - (pane.y + pane.h / 2);
+  /** Sets the zoom while keeping the world point under (`x`, `y`) fixed. */
+  private zoomAbout(target: number, x: number, y: number): void {
+    const { cx, cy, zoom } = this.camera.current;
+    const next = clamp(target, MIN_ZOOM, MAX_ZOOM);
+    // Every pane shows the same camera, so anchor at the point in the pane under it.
+    const pane = this.paneAt(x);
+    const dx = x - (pane.x + pane.w / 2);
+    const dy = y - (pane.y + pane.h / 2);
     const before = this.worldPerCssPx();
     const after = (before * zoom) / next;
-    if (done) this.zoomAnim = null;
     this.camera.move({
       cx: cx + dx * (before - after),
       cy: cy + dy * (before - after),
       zoom: next,
     });
-    this.cameraChanged();
   }
 }
 

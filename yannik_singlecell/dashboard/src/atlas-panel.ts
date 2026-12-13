@@ -1,6 +1,7 @@
 import { mediaUrl } from "./api";
 import type { LinkState } from "./connection";
 import { Segmented, Toggle } from "./controls";
+import { hasNote, type Marks } from "./marks";
 import { METRICS, isActive, rankValue, usableMetric, type ColorScale, type MetricKey } from "./metrics";
 import type { ArchiveEntry, ArchiveRoiSummary, CheckpointInfo, GpuInfo } from "./protocol";
 import { BOOST_STEP, type SweepPanel } from "./sweep-panel";
@@ -71,6 +72,17 @@ export class AtlasPanel {
   private readonly banButton = h("button", { type: "button" }, "Ban");
   private banArmed: string | null = null;
   private readonly footer: HTMLElement;
+  private readonly starButton = h("button", { type: "button", class: "mark-star" });
+  private readonly noteInput = h("textarea", {
+    rows: 3,
+    placeholder: "Notes on this world…",
+    spellcheck: true,
+    "aria-label": "Notes on this world",
+  });
+  private readonly markBox = h("section", { class: "mark-box", "aria-label": "Favourite and notes" });
+  /** The entry the note field currently holds. */
+  private noteFor: string | null = null;
+  private noteTimer: number | undefined;
 
   private entries: readonly ArchiveEntry[] = [];
   private selected: ArchiveEntry | null = null;
@@ -86,6 +98,7 @@ export class AtlasPanel {
     root: HTMLElement,
     private readonly actions: PanelActions,
     private readonly sweep: SweepPanel,
+    private readonly marks: Marks,
   ) {
     const tab = (name: Tab, ...label: (string | HTMLElement)[]) => {
       const button = h(
@@ -178,6 +191,16 @@ export class AtlasPanel {
         this.paintActions();
       }
     });
+    this.starButton.addEventListener("click", () => {
+      if (this.selected) this.marks.toggleStar(this.selected.exp_id);
+    });
+    this.noteInput.addEventListener("input", () => {
+      window.clearTimeout(this.noteTimer);
+      this.noteTimer = window.setTimeout(() => this.saveNote(), 700);
+    });
+    this.noteInput.addEventListener("blur", () => this.saveNote());
+    this.markBox.append(this.starButton, this.noteInput);
+
     this.footer = h(
       "footer",
       {},
@@ -201,6 +224,7 @@ export class AtlasPanel {
       h(
         "div",
         { id: "panel-inspector", class: "panel-body", role: "tabpanel", "aria-labelledby": "tab-inspector" },
+        this.markBox,
         this.details,
       ),
       sweep.el,
@@ -208,6 +232,7 @@ export class AtlasPanel {
     );
     this.show("leaderboard");
     this.paintEntry();
+    this.paintMark();
   }
 
   // --- State in ---------------------------------------------------------------------------------
@@ -221,7 +246,7 @@ export class AtlasPanel {
     for (const entry of entries) {
       let row = this.rows.get(entry.exp_id);
       if (!row) {
-        row = new Row(entry.exp_id, this.actions);
+        row = new Row(entry.exp_id, this.actions, this.marks);
         this.rows.set(entry.exp_id, row);
       }
       row.update(entry, scale.color(entry));
@@ -232,6 +257,12 @@ export class AtlasPanel {
   /** Drops cached rows of entries that left the archive. */
   prune(known: ReadonlySet<string>): void {
     for (const id of this.rows.keys()) if (!known.has(id)) this.rows.delete(id);
+  }
+
+  /** Favourites or notes changed. */
+  refreshMarks(): void {
+    for (const row of this.rows.values()) row.paintMark();
+    this.paintMark();
   }
 
   /** The sweep's steering changed. */
@@ -249,6 +280,7 @@ export class AtlasPanel {
     if (entry?.exp_id !== previous) this.banArmed = null;
     for (const [id, row] of this.rows) row.selected = id === entry?.exp_id;
     this.paintEntry();
+    this.paintMark();
     if (entry && entry.exp_id !== previous) {
       this.details.parentElement?.scrollTo(0, 0);
       this.rows.get(entry.exp_id)?.el.scrollIntoView({ block: "nearest" });
@@ -394,6 +426,35 @@ export class AtlasPanel {
     return h("p", {}, "Child of ", parent);
   }
 
+  private saveNote(): void {
+    window.clearTimeout(this.noteTimer);
+    this.noteTimer = undefined;
+    if (this.noteFor !== null) this.marks.setNote(this.noteFor, this.noteInput.value);
+  }
+
+  private paintMark(): void {
+    const entry = this.selected;
+    this.markBox.hidden = !entry;
+    if (!entry) return;
+    const id = entry.exp_id;
+    const mark = this.marks.get(id);
+    this.starButton.setAttribute("aria-pressed", String(mark.star));
+    this.starButton.classList.toggle("is-on", mark.star);
+    setText(this.starButton, mark.star ? "★ Favourite" : "☆ Mark as favourite");
+    this.starButton.title = mark.star
+      ? "Marked as a favourite or interesting. Click to unmark. (S)"
+      : "Mark this world as a favourite or interesting. (S)";
+    if (this.noteFor !== id) {
+      // Save what was typed for the previous entry before the field moves on.
+      if (this.noteTimer !== undefined) this.saveNote();
+      this.noteFor = id;
+      this.noteInput.value = mark.note;
+    } else if (document.activeElement !== this.noteInput && this.noteTimer === undefined) {
+      // Edited elsewhere, e.g. on another device.
+      if (this.noteInput.value !== mark.note) this.noteInput.value = mark.note;
+    }
+  }
+
   /** The id the server lists this checkpoint under, or the archive's own when it is not listed. */
   private checkpointId(entry: ArchiveEntry, id = entry.checkpoint_id): string | null {
     if (!id || this.checkpointIds?.has(id)) return id;
@@ -520,16 +581,22 @@ class Row {
   private readonly value = h("span", { class: "leader-value" });
   private readonly verdict = h("span", { class: "vlm-pills", hidden: true });
   private readonly shots = h("span", { class: "leader-shots" });
+  private readonly star = h("span", { class: "mark-icon mark-icon-star", title: "Favourite", hidden: true }, "★");
+  private readonly note = h("span", { class: "mark-icon mark-icon-note", hidden: true });
   private entry: ArchiveEntry | null = null;
 
-  constructor(id: string, actions: PanelActions) {
+  constructor(
+    private readonly id: string,
+    actions: PanelActions,
+    private readonly marks: Marks,
+  ) {
     this.button.append(
       this.rank,
       this.shots,
       h(
         "span",
         { class: "leader-text" },
-        h("span", { class: "leader-name" }, this.swatch, h("strong", {}, id), this.retired),
+        h("span", { class: "leader-name" }, this.swatch, h("strong", {}, id), this.star, this.note, this.retired),
         this.job,
         this.scores,
         this.verdict,
@@ -541,6 +608,14 @@ class Row {
     this.button.addEventListener("focus", () => actions.highlight(id));
     this.button.addEventListener("blur", () => actions.highlight(null));
     this.el = h("li", {}, this.button);
+    this.paintMark();
+  }
+
+  paintMark(): void {
+    const mark = this.marks.get(this.id);
+    this.star.hidden = !mark.star;
+    this.note.hidden = !hasNote(mark);
+    this.note.title = mark.note.trim();
   }
 
   set selected(on: boolean) {

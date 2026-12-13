@@ -1,6 +1,7 @@
 import { fetchArchive } from "./api";
 import { AtlasPanel, fmtTime, picture, statusTag, type PanelActions } from "./atlas-panel";
 import type { LinkState } from "./connection";
+import { Marks, hasNote } from "./marks";
 import { Segmented, Toggle } from "./controls";
 import { ColorScale, METRICS, isActive, leadMetric, usableMetric, type MetricKey } from "./metrics";
 import type { ArchiveEntry, ArchiveResponse, CheckpointInfo, GpuInfo } from "./protocol";
@@ -37,15 +38,17 @@ export class Atlas {
   private readonly status = h("p", { class: "atlas-status", role: "status" });
   private readonly search = h("input", {
     type: "text",
-    placeholder: "Filter by ID or preset",
+    placeholder: "Filter by ID, preset, note",
     autocomplete: "off",
     spellcheck: false,
-    "aria-label": "Filter by experiment ID or preset",
+    "aria-label": "Filter by experiment ID, preset or note",
   });
   private readonly refreshButton = h("button", { type: "button" }, "Refresh");
   private readonly colorBy: Segmented<MetricKey>;
   private readonly retired: Toggle;
   private readonly auto: Toggle;
+  private readonly markedOnly: Toggle;
+  private readonly marks: Marks;
 
   private archive: ArchiveResponse | null = null;
   private archiveKey = "";
@@ -70,6 +73,12 @@ export class Atlas {
       onHover: (entry, x, y) => this.hover(entry, x, y),
       onSelect: (entry) => this.select(entry?.exp_id ?? null),
     });
+
+    this.marks = new Marks(
+      () => this.marksChanged(),
+      (message) => actions.onError(message),
+    );
+    this.scatter.setMarks((id) => this.marks.get(id));
 
     const savedColor = loadPref<MetricKey>("atlas.color", "lifeform_score");
     this.colorBy = new Segmented<MetricKey>(
@@ -96,6 +105,12 @@ export class Atlas {
       savePref("atlas.lineage", on);
       this.scatter.setLineage(on);
     });
+    this.markedOnly = new Toggle("★ Only", loadPref("atlas.markedOnly", false), (on) => {
+      savePref("atlas.markedOnly", on);
+      this.hover(null, 0, 0);
+      this.paintList();
+    });
+    this.markedOnly.el.title = "Show only favourites and worlds with notes";
     this.auto = new Toggle("Auto-refresh", loadPref("atlas.auto", true), (on) => {
       savePref("atlas.auto", on);
       if (on) void this.poll();
@@ -117,6 +132,7 @@ export class Atlas {
       this.colorBy.el,
       this.retired.el,
       lineage.el,
+      this.markedOnly.el,
     );
     const button = (label: string, title: string, run: () => void) => {
       const el = h("button", { type: "button", title }, label);
@@ -161,6 +177,7 @@ export class Atlas {
         highlight: (id) => this.scatter.setHovered(id),
       },
       sweep,
+      this.marks,
     );
     this.empty.append(
       h("h2", {}, "No discoveries yet"),
@@ -209,6 +226,11 @@ export class Atlas {
     this.select(null);
   }
 
+  /** Stars or unstars the selected entry. */
+  toggleStar(): void {
+    if (this.selected !== null) this.marks.toggleStar(this.selected);
+  }
+
   // --- Loading ----------------------------------------------------------------------------------
 
   private async poll(): Promise<void> {
@@ -233,7 +255,11 @@ export class Atlas {
     if (this.loading) return;
     this.loading = true;
     try {
-      const archive = await fetchArchive();
+      // Marks are a nicety: the archive still loads when they do not.
+      const [archive] = await Promise.all([
+        fetchArchive(),
+        this.marks.load().catch((err: unknown) => console.warn("Marks refresh failed", err)),
+      ]);
       this.failed = false;
       const key = `${archive.updated_unix_ms}/${archive.total_evaluated}/${archive.entries.length}`;
       // An archive without a timestamp cannot be compared, so always take it.
@@ -251,6 +277,13 @@ export class Atlas {
       this.loading = false;
     }
     this.paintStatus();
+  }
+
+  private marksChanged(): void {
+    this.scatter.setMarks((id) => this.marks.get(id));
+    this.panel.refreshMarks();
+    this.tipFor = null;
+    if (this.markedOnly.current || this.search.value.trim()) this.paintList();
   }
 
   // --- Selection and hover ----------------------------------------------------------------------
@@ -278,7 +311,8 @@ export class Atlas {
     if (!entry) return;
     if (entry !== this.tipFor) {
       this.tipFor = entry;
-      tip.replaceChildren(...tipContent(entry));
+      const mark = this.marks.get(entry.exp_id);
+      tip.replaceChildren(...tipContent(entry, mark.star, mark.note.trim()));
     }
     // Beside the cursor, flipped at the right edge and clamped to the window.
     const { offsetWidth: w, offsetHeight: hgt } = tip;
@@ -327,11 +361,26 @@ export class Atlas {
   private paintList(): void {
     const all = this.archive?.entries ?? [];
     const query = this.search.value.trim().toLowerCase();
-    const matches = (e: ArchiveEntry) =>
-      e.exp_id.toLowerCase().includes(query) || (e.preset_name ?? "").toLowerCase().includes(query);
+    const markedOnly = this.markedOnly.current;
+    const matches = (e: ArchiveEntry) => {
+      const mark = this.marks.get(e.exp_id);
+      if (markedOnly && !mark.star && !hasNote(mark)) return false;
+      return (
+        e.exp_id.toLowerCase().includes(query) ||
+        (e.preset_name ?? "").toLowerCase().includes(query) ||
+        mark.note.toLowerCase().includes(query)
+      );
+    };
     this.scatter.setFilter(matches);
     const shown = all.filter((e) => matches(e) && (this.retired.current || isActive(e)));
-    const note = shown.length || !all.length ? "" : query ? `Nothing matches “${this.search.value.trim()}”.` : "Every entry is retired.";
+    const note =
+      shown.length || !all.length
+        ? ""
+        : query
+          ? `Nothing matches “${this.search.value.trim()}”.`
+          : markedOnly
+            ? "No favourites or notes yet. Select a world and mark it in the Inspector."
+            : "Every entry is retired.";
     this.panel.setEntries(shown, this.scale, note);
   }
 
@@ -357,14 +406,22 @@ export class Atlas {
   }
 }
 
-function tipContent(e: ArchiveEntry): HTMLElement[] {
+function tipContent(e: ArchiveEntry, star: boolean, note: string): HTMLElement[] {
   const row = (label: string, value: string, note = "") => [
     h("dt", {}, label),
     h("dd", {}, value, note && h("span", {}, note)),
   ];
   const verdict = parseVlmVerdict(e.vlm_caption);
   return [
-    h("header", {}, h("strong", {}, e.exp_id), statusTag(e), h("span", {}, `gen ${e.generation}`)),
+    h(
+      "header",
+      {},
+      h("strong", {}, e.exp_id),
+      star ? h("span", { class: "mark-icon mark-icon-star", title: "Favourite" }, "★") : null,
+      statusTag(e),
+      h("span", {}, `gen ${e.generation}`),
+    ),
+    ...(note ? [h("p", { class: "tip-note" }, note)] : []),
     h(
       "div",
       { class: "shots" },

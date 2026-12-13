@@ -1,3 +1,4 @@
+import { Pointers } from "./gesture";
 import { clamp, h, setText } from "./util";
 
 interface Shot {
@@ -28,7 +29,11 @@ const MAX_ZOOM = 16;
 /** Zoom factor and offset of the picture from its resting place, in screen pixels. */
 let zoom = 1;
 let pan = { x: 0, y: 0 };
-let drag: { id: number; x: number; y: number } | null = null;
+const pointers = new Pointers();
+/** Pointer travel since the first finger went down. */
+let travel = 0;
+/** A press that panned or pinched does not also close the viewer when it ends. */
+let swallowClick = false;
 
 /** Opens `link`'s picture in the centre of the page, with its siblings inside `scope` to step through. */
 export function openViewer(link: HTMLAnchorElement, scope: ParentNode): void {
@@ -125,26 +130,33 @@ dialog.addEventListener(
   },
   { passive: false },
 );
-image.addEventListener("pointerdown", (e) => {
-  if (e.button !== 0 || zoom === 1) return;
+// One finger (or the mouse) pans a zoomed picture; two fingers pan and pinch, anywhere in the viewer.
+dialog.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0 || (e.target as Element).closest("button, figcaption")) return;
   e.preventDefault();
-  image.setPointerCapture(e.pointerId);
-  drag = { id: e.pointerId, x: e.clientX, y: e.clientY };
-  image.classList.add("is-dragging");
+  if (pointers.count === 0) {
+    travel = 0;
+    swallowClick = false;
+  }
+  pointers.down(e);
+  if (zoom > 1) image.classList.add("is-dragging");
 });
-image.addEventListener("pointermove", (e) => {
-  if (drag?.id !== e.pointerId) return;
-  pan = { x: pan.x + e.clientX - drag.x, y: pan.y + e.clientY - drag.y };
-  drag = { id: e.pointerId, x: e.clientX, y: e.clientY };
+dialog.addEventListener("pointermove", (e) => {
+  const step = pointers.move(e);
+  if (!step) return;
+  travel += Math.hypot(step.dx, step.dy);
+  pan = { x: pan.x + step.dx, y: pan.y + step.dy };
   applyZoom();
+  if (step.scale !== 1) zoomAt(step.scale, step.x, step.y);
 });
 const endDrag = (e: PointerEvent) => {
-  if (drag?.id !== e.pointerId) return;
-  drag = null;
+  const multi = pointers.multi;
+  if (!pointers.up(e) || pointers.count > 0) return;
+  if (multi || travel > 4) swallowClick = true;
   image.classList.remove("is-dragging");
 };
-image.addEventListener("pointerup", endDrag);
-image.addEventListener("pointercancel", endDrag);
+dialog.addEventListener("pointerup", endDrag);
+dialog.addEventListener("pointercancel", endDrag);
 // Double-click zooms in on that spot, or back out.
 image.addEventListener("dblclick", (e) => {
   if (zoom > 1) resetZoom();
@@ -154,11 +166,16 @@ previous.addEventListener("click", () => step(-1));
 next.addEventListener("click", () => step(1));
 // Anywhere outside the picture and the buttons closes.
 dialog.addEventListener("click", (e) => {
+  if (swallowClick) {
+    swallowClick = false;
+    return;
+  }
   const target = e.target as Element;
   if (target === close || !target.closest("img, button, figcaption")) dialog.close();
 });
 dialog.addEventListener("close", () => {
   window.removeEventListener("keydown", onKey, true);
-  drag = null;
+  pointers.clear();
+  image.classList.remove("is-dragging");
   resetZoom();
 });

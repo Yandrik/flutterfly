@@ -597,6 +597,7 @@ window.addEventListener("keydown", (e) => {
   // The remaining shortcuts steer the simulation, which is out of sight in the atlas.
   if (mode === "atlas") {
     if (plain && letter === "f") atlas.fit();
+    if (plain && letter === "s") atlas.toggleStar();
     return;
   }
   if (plain && letter === "k") {

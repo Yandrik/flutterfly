@@ -1,5 +1,7 @@
+import type { Mark } from "./marks";
 import { ColorScale, METRICS, isActive, leadMetric, rankValue } from "./metrics";
 import type { ArchiveEntry } from "./protocol";
+import { Pointers } from "./gesture";
 import { clamp } from "./util";
 
 interface Insets {
@@ -36,6 +38,7 @@ export interface ScatterHandlers {
 
 const GROUND = "#07090d";
 const LAMP = "#f2c77f";
+const STAR = "#ffd23f";
 const MONO = '11px ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace';
 const FIT_PADDING = 48;
 const GRID_PX = 96;
@@ -70,7 +73,11 @@ export class Scatter {
   private dirty = false;
   private fitAnim: { from: View; to: View; start: number } | null = null;
   private zoomAnim: { target: number; x: number; y: number; last: number } | null = null;
-  private drag: { id: number; x: number; y: number; moved: boolean } | null = null;
+  private readonly pointers = new Pointers();
+  private markOf: (id: string) => Mark = () => ({ star: false, note: "" });
+  /** Pointer travel since the first finger went down; past the slop the press pans instead of selecting. */
+  private travel = 0;
+  private moved = false;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -140,6 +147,12 @@ export class Scatter {
   setRetired(show: boolean): void {
     this.showRetired = show;
     this.refit();
+    this.invalidate();
+  }
+
+  /** Where to look up favourites and notes; call again whenever they change. */
+  setMarks(markOf: (id: string) => Mark): void {
+    this.markOf = markOf;
     this.invalidate();
   }
 
@@ -329,6 +342,7 @@ export class Scatter {
     if (this.showLineage) this.drawLineage();
     for (const dot of shown) if (!dot.active) this.drawDot(dot);
     for (const dot of shown) if (dot.active) this.drawDot(dot);
+    for (const dot of shown) this.drawBadges(dot);
     this.drawMarks();
   }
 
@@ -457,6 +471,62 @@ export class Scatter {
     ctx.globalAlpha = 1;
   }
 
+  /** A tiny yellow star on favourites and a tiny white page on entries with a note, above the dot's right. */
+  private drawBadges(dot: Dot): void {
+    const mark = this.markOf(dot.entry.exp_id);
+    const note = mark.note.trim() !== "";
+    if ((!mark.star && !note) || !this.onScreen(dot, dot.r + 16)) return;
+    const { ctx } = this;
+    ctx.globalAlpha = dot.matches ? 1 : 0.3;
+    ctx.lineJoin = "round";
+    let x = dot.x + dot.r * 0.7 + 4;
+    const y = dot.y - dot.r * 0.7 - 4;
+    if (mark.star) {
+      const path = new Path2D();
+      for (let i = 0; i < 10; i++) {
+        const a = -Math.PI / 2 + (i * Math.PI) / 5;
+        const r = i % 2 ? 2.2 : 5;
+        const [px, py] = [x + Math.cos(a) * r, y + Math.sin(a) * r];
+        if (i) path.lineTo(px, py);
+        else path.moveTo(px, py);
+      }
+      path.closePath();
+      ctx.strokeStyle = GROUND;
+      ctx.lineWidth = 2.5;
+      ctx.stroke(path);
+      ctx.fillStyle = STAR;
+      ctx.fill(path);
+      x += 10;
+    }
+    if (note) {
+      // A page with a folded corner and two lines of text.
+      const [w, hgt, fold] = [6, 8, 2.2];
+      const left = x - w / 2;
+      const top = y - hgt / 2;
+      const page = new Path2D();
+      page.moveTo(left, top);
+      page.lineTo(left + w - fold, top);
+      page.lineTo(left + w, top + fold);
+      page.lineTo(left + w, top + hgt);
+      page.lineTo(left, top + hgt);
+      page.closePath();
+      ctx.strokeStyle = GROUND;
+      ctx.lineWidth = 2.5;
+      ctx.stroke(page);
+      ctx.fillStyle = "#f4f6fa";
+      ctx.fill(page);
+      ctx.strokeStyle = GROUND;
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      for (const dy of [3.6, 5.6]) {
+        ctx.moveTo(left + 1.3, top + dy);
+        ctx.lineTo(left + w - 1.3, top + dy);
+      }
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
   /** Rings around the hovered and selected dots, plus the few direct labels. */
   private drawMarks(): void {
     const { ctx } = this;
@@ -531,40 +601,54 @@ export class Scatter {
   private bindInput(): void {
     const { canvas } = this;
     canvas.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || this.drag) return;
+      if (e.button !== 0) return;
       canvas.setPointerCapture(e.pointerId);
-      this.drag = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+      if (this.pointers.count === 0) {
+        this.travel = 0;
+        this.moved = false;
+      }
+      this.pointers.down(e);
     });
     canvas.addEventListener("pointermove", (e) => {
-      if (!this.drag) {
+      if (this.pointers.count === 0) {
         this.hover(this.hit(e.offsetX, e.offsetY), e.clientX, e.clientY);
         return;
       }
-      if (this.drag.id !== e.pointerId) return;
-      const dx = e.clientX - this.drag.x;
-      const dy = e.clientY - this.drag.y;
-      if (!this.drag.moved) {
-        if (Math.hypot(dx, dy) < CLICK_SLOP_PX) return;
-        this.drag.moved = true;
+      const step = this.pointers.move(e);
+      if (!step) return;
+      this.travel += Math.hypot(step.dx, step.dy);
+      if (!this.moved) {
+        if (this.travel < CLICK_SLOP_PX && !this.pointers.multi) return;
+        this.moved = true;
         this.autoFit = false;
         this.fitAnim = this.zoomAnim = null;
         canvas.classList.add("is-dragging");
         this.hover(null, e.clientX, e.clientY);
       }
-      this.drag.x = e.clientX;
-      this.drag.y = e.clientY;
-      const { x, y, k } = this.view;
-      this.view = { x: x - dx / k, y: y + dy / k, k };
+      const box = canvas.getBoundingClientRect();
+      const { x, y, k: k0 } = this.view;
+      this.view = { x: x - step.dx / k0, y: y + step.dy / k0, k: k0 };
+      // Two fingers also pinch, about their centre.
+      if (step.scale !== 1) {
+        const k = clamp(k0 * step.scale, this.fitted.k * 0.3, this.fitted.k * 400);
+        const c = this.center();
+        const shift = 1 / k0 - 1 / k;
+        this.view = {
+          x: this.view.x + (step.x - box.left - c.x) * shift,
+          y: this.view.y - (step.y - box.top - c.y) * shift,
+          k,
+        };
+      }
       this.invalidate();
     });
     const endDrag = (e: PointerEvent) => {
-      if (this.drag?.id !== e.pointerId) return;
-      const { moved } = this.drag;
-      this.drag = null;
+      const multi = this.pointers.multi;
+      if (!this.pointers.up(e) || this.pointers.count > 0) return;
       canvas.classList.remove("is-dragging");
-      if (!moved && e.type === "pointerup") {
+      if (!this.moved && !multi && e.type === "pointerup") {
         this.handlers.onSelect(this.hit(e.offsetX, e.offsetY)?.entry ?? null);
       }
+      this.moved = false;
     };
     canvas.addEventListener("pointerup", endDrag);
     canvas.addEventListener("pointercancel", endDrag);

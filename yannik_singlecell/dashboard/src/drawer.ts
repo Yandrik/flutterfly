@@ -868,7 +868,7 @@ function makeSlider<K>(spec: Spec<K>, value: number, onInput: (v: number) => voi
 function shortcuts(): HTMLElement {
   const rows: [string[], string][] = [
     [["Drag"], "Pan"],
-    [["Wheel"], "Zoom at cursor"],
+    [["Wheel", "Pinch"], "Zoom at cursor or fingers"],
     [["Right-click"], "Inspect cell"],
     [["R", "Double-click"], "Reset view"],
     [["Space"], "Play or pause"],

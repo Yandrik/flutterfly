@@ -93,3 +93,14 @@ export const continueTries = (id: string, tries: TriesContinue) =>
   request<TriesList>("POST", `/api/tries/${encodeURIComponent(id)}/continue`, tries);
 export const stopTries = (id: string) => request<TriesList>("POST", `/api/tries/${encodeURIComponent(id)}/stop`);
 export const deleteTries = (id: string) => request<TriesList>("DELETE", `/api/tries/${encodeURIComponent(id)}`);
+
+// --- Favourites and notes on archive entries -----------------------------------------------------
+
+export interface Mark {
+  star: boolean;
+  note: string;
+}
+
+export const fetchMarks = () => request<Record<string, Mark>>("GET", "/api/archive/marks");
+export const putMark = (id: string, mark: Mark) =>
+  request<Record<string, Mark>>("PUT", `/api/archive/marks/${encodeURIComponent(id)}`, mark);
