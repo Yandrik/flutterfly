@@ -1,4 +1,11 @@
-"""Multi-GPU discovery sweep: propose, simulate, gate, track, score, archive (spec.md section 7)."""
+"""Multi-GPU Behavior-First discovery sweep with Look+Motion novelty & adjacent-idea DNA merging.
+
+100% local GPU/CPU execution — zero VLM calls in Tier 1 / discovery:
+propose (Sobol + elite mutation + adjacent-idea DNA merges) -> simulate -> Tier-0 gate ->
+lawn-aware Behavior-First lifeform tracking (6-10 snapshots + fission detection) ->
+local CLIP/SigLIP secondary butterfly scoring + Look+Motion macro embeddings ->
+organism-mask DNA harvesting (`.flf` -> `.flgb`) -> Dual-Lens novelty archive.
+"""
 
 from __future__ import annotations
 
@@ -21,6 +28,7 @@ from PIL import Image
 
 from .archive import (
     GENOME_BANK,
+    LIFEFORM_PASS,
     Archive,
     ArchiveEntry,
     _replace,
@@ -29,7 +37,21 @@ from .archive import (
     media_url,
     now_ms,
 )
-from .embedder import Embedder, TargetBank, build_butterfly_target_bank, compute_open_endedness
+from .dna_lab import (
+    harvest_organism_dna,
+    load_genome_bank,
+    merge_hungarian_crossover,
+    organism_mask,
+    merge_symbiotic_dna,
+    save_genome_bank,
+)
+from .embedder import (
+    Embedder,
+    TargetBank,
+    build_butterfly_target_bank,
+    compute_open_endedness,
+    embed_look_and_motion,
+)
 from .flm import Tier0Config, Tier0Verdict, check_tier0, load_flm, load_flm_sequence
 from .roi import RoiConfig, track_rois
 from .scoring import ScoredROI, score_rois
@@ -49,6 +71,8 @@ log = logging.getLogger(__name__)
 
 #: A worker whose trials keep crashing has a broken GPU or binary; stop instead of spinning.
 MAX_CONSECUTIVE_FAILURES = 3
+ORGANISM_DNA_NAME = "organism_dna.flgb"
+TRIAL_LOG = "trials.jsonl"
 #: Progress of the running sweep, next to `archive.json`. `sim-server` serves it to the dashboard.
 STATUS_FILE = "sweep_status.json"
 
@@ -69,9 +93,13 @@ class SweepConfig:
     #: Full checkpoints are kept for this many of the best active entries.
     max_checkpoints: int = 12
     novelty_threshold: float = 0.08
-    #: Newest eval maps given to the tracker.
-    track_window: int = 8
+    #: Newest eval maps given to the tracker (6-10 snapshots for robust persistence & fission).
+    track_window: int = 10
     max_rois: int = 4
+    #: Share of evolutionary proposals that merge DNA from adjacent niches in embedding space.
+    merge_fraction: float = 0.35
+    #: Weight of temporal frame-difference motion embeddings in Look+Motion macro trajectories.
+    motion_weight: float = 0.35
     roi: RoiConfig = field(default_factory=RoiConfig)
     search_space: SearchSpace = field(default_factory=SearchSpace)
     #: What to optimize, unless `steer.json` in the archive directory names another objective.
@@ -117,12 +145,10 @@ class OnlineGate:
 
 
 def _init_analysis_worker() -> None:
-    # Let the parent coordinate Ctrl-C, including shutdown of live sim-server processes.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 
 
 def _track_files(paths: list[Path], roi: RoiConfig, top_k: int):
-    # Read in the subprocess instead of sending megabytes of arrays through a pipe.
     return track_rois([load_flm(path) for path in paths], roi, top_k=top_k)
 
 
@@ -163,8 +189,8 @@ class Sweep:
             start = time.monotonic()
             slots = [gpu for _ in range(cfg.workers_per_gpu) for gpu in cfg.gpus]
             log.info(
-                "Starting sweep: %d trials across %d worker(s) on GPU(s) %s "
-                "(grid=%d, target_pop=%s)",
+                "Starting Behavior-First sweep: %d trials across %d worker(s) on GPU(s) %s "
+                "(grid=%d, target_pop=%s, window=%d, merge=%.0f%%)",
                 cfg.trials,
                 len(slots),
                 ",".join(map(str, cfg.gpus)),
@@ -174,9 +200,9 @@ class Sweep:
                     if cfg.search_space.min_target_pop == cfg.search_space.max_target_pop
                     else f"{cfg.search_space.min_target_pop}..{cfg.search_space.max_target_pop}"
                 ),
+                cfg.track_window,
+                100.0 * cfg.merge_fraction,
             )
-            # Python tracking loops contend on the GIL across GPUs. Spawn clean CPU workers
-            # without forking a live torch/GPU runtime. One trial can simply run inline.
             count = min(len(slots), cfg.trials, os.cpu_count() or 1)
             analysis = (
                 ProcessPoolExecutor(
@@ -239,11 +265,14 @@ class Sweep:
             if steering.resources is not None:
                 pinned_supply = resource_overrides(steering.resources)
                 space = replace(space, overrides={**space.overrides, **pinned_supply})
+            active, active_embs = self.archive.active_with_embeddings()
             return propose_config(
                 index,
-                self.archive.active(),
+                active,
                 base_seed=self.config.base_seed,
                 explore_trials=self.config.explore_trials,
+                merge_fraction=self.config.merge_fraction,
+                embeddings=active_embs if len(active_embs) == len(active) else None,
                 space=space,
                 objective=self.archive.objective,
                 score=self.archive.selection_of,
@@ -267,9 +296,11 @@ class Sweep:
         if retired:
             archive.save()
         log.info(
-            "Steering: objective=%s (butterfly=%g organism=%g oe=%g oe_share=%g) parents=%s "
-            "boosted=%d retired=%s explore=%s mutation=%s resources=%s pop=%s..%s goal=%s",
+            "Steering: objective=%s (lifeform=%g butterfly=%g organism=%g oe=%g oe_share=%g) "
+            "parents=%s boosted=%d retired=%s explore=%s mutation=%s resources=%s pop=%s..%s "
+            "goal=%s",
             archive.objective.name,
+            archive.objective.lifeform,
             archive.objective.butterfly,
             archive.objective.organism,
             archive.objective.oe,
@@ -351,6 +382,78 @@ class Sweep:
                 shutil.rmtree(work, ignore_errors=True)
                 self._track(proposal, None, failed=failed)
 
+    # -- DNA bank preparation --------------------------------------------------------------------
+
+    def _dna_path_for(self, exp_id: str | None) -> Path | None:
+        if not exp_id:
+            return None
+        run_dir = self.config.archive_dir / "runs" / exp_id
+        for name in (ORGANISM_DNA_NAME, "genomes.flgb"):
+            cand = run_dir / name
+            if cand.exists():
+                return cand
+        return None
+
+    def _prepare_seed_bank(self, proposal: Proposal, work: Path) -> Path | None:
+        """Builds the founder `.flgb` bank: single-parent DNA or adjacent-idea DNA merge."""
+        if not proposal.inherit_genomes:
+            return None
+        parent_path = self._dna_path_for(proposal.parent_exp_id)
+        if parent_path is None:
+            return None
+
+        op = proposal.dna_merge_op
+        if op == "inherit" or not proposal.partner_exp_ids:
+            return parent_path
+
+        partner_paths = [
+            p for pid in proposal.partner_exp_ids if (p := self._dna_path_for(pid)) is not None
+        ]
+        if not partner_paths:
+            return parent_path
+
+        merged_path = work / "merged_seed.flgb"
+        try:
+            parent_bank = load_genome_bank(parent_path)
+            partner_banks = [load_genome_bank(p) for p in partner_paths]
+            compatible = [b for b in partner_banks if b.shape == parent_bank.shape]
+            if not compatible:
+                return parent_path
+            if op == "hungarian_crossover":
+                child_bank, stats = merge_hungarian_crossover(
+                    parent_bank,
+                    compatible[0],
+                    seed=proposal.config["seed"],
+                )
+                save_genome_bank(merged_path, child_bank)
+                log.debug(
+                    "%s hungarian crossover (%s x %s): %d hybrids, align_cost=%.3f",
+                    proposal.exp_id,
+                    proposal.parent_exp_id,
+                    proposal.partner_exp_ids[0],
+                    stats.hybrid_count,
+                    stats.mean_alignment_cost,
+                )
+                return merged_path
+            if op == "symbiotic_merge":
+                child_bank = merge_symbiotic_dna(
+                    [parent_bank, *compatible[:3]],
+                    seed=proposal.config["seed"],
+                )
+                save_genome_bank(merged_path, child_bank)
+                log.debug(
+                    "%s symbiotic co-seeding (%s + %s): %d genomes",
+                    proposal.exp_id,
+                    proposal.parent_exp_id,
+                    ",".join(proposal.partner_exp_ids),
+                    len(child_bank.entries),
+                )
+                return merged_path
+        except (ValueError, RuntimeError, OSError) as err:
+            # Stub banks (e.g. unit tests) or incompatible shapes fall back safely to parent bank.
+            log.debug("%s DNA merge fallback to parent bank (%s)", proposal.exp_id, err)
+        return parent_path
+
     # -- one trial -------------------------------------------------------------------------------
 
     def _trial(
@@ -362,10 +465,7 @@ class Sweep:
         run_dir.mkdir(parents=True)
         config_path = work / "proposal.json"
         config_path.write_text(json.dumps(proposal.config))
-        parent_bank = None
-        if proposal.inherit_genomes:
-            path = cfg.archive_dir / "runs" / proposal.parent_exp_id / "genomes.flgb"
-            parent_bank = path if path.exists() else None
+        seed_bank = self._prepare_seed_bank(proposal, work)
 
         # The population range of the moment this trial started applies to it until its end.
         with self._lock:
@@ -384,7 +484,7 @@ class Sweep:
             ticks=cfg.ticks,
             eval_interval=cfg.eval_interval,
             macro_interval=cfg.macro_interval,
-            genome_bank=parent_bank,
+            genome_bank=seed_bank,
             export_genome_bank=work / "genomes.flgb",
             should_stop=lambda: self._stop.is_set() or gate(),
         )
@@ -398,6 +498,7 @@ class Sweep:
             with self._lock:
                 self.archive.record_early_stop()
                 self.archive.save()
+                self._log_trial(proposal, outcome=verdict.code, tick=maps[-1].tick if maps else 0)
             log.info(
                 "%s gpu%d stopped at tick %d: %s (%s) [%.0f s]",
                 proposal.exp_id,
@@ -415,6 +516,7 @@ class Sweep:
                 self._out_of_range += 1
                 self.archive.record_out_of_range()
                 self.archive.save()
+                self._log_trial(proposal, outcome="out_of_range", tick=maps[-1].tick, live_count=live)
             log.info(
                 "%s gpu%d left out: %d live cells, wanted %s..%s [%.0f s]",
                 proposal.exp_id, gpu, live, pop_min, pop_max, time.monotonic() - start,
@@ -439,38 +541,78 @@ class Sweep:
         for path in macro_paths:
             with Image.open(path) as image:
                 macros.append(image.convert("RGB"))
-        trajectory = self.embedder.embed_images(macros)
+        trajectory, _ = embed_look_and_motion(
+            self.embedder, macros, motion_weight=cfg.motion_weight
+        )
+
+        # Harvest targeted organism-mask DNA directly from the final `.flf` checkpoint.
+        last_ckpt = checkpoints[max(checkpoints)]
+        organism_dna = work / ORGANISM_DNA_NAME
+        if scored:
+            # Only organisms that pass as lifeforms donate DNA; the best one always does.
+            ranked = sorted(scored, key=lambda x: x.lifeform_score, reverse=True)
+            donors = [s for s in ranked[:2] if s.lifeform_score >= LIFEFORM_PASS] or ranked[:1]
+            top_masks = [organism_mask(s.roi, maps[-1].width) for s in donors]
+            try:
+                harvest_organism_dna(last_ckpt, top_masks, output_path=organism_dna)
+            except (ValueError, RuntimeError, OSError) as err:
+                log.debug("%s organism DNA harvest skipped (%s)", proposal.exp_id, err)
+
         scored_at = time.monotonic()
 
         with self._lock:
             self._archive_trial(
-                proposal, maps[-1], scored, trajectory, macro_paths[-1],
-                checkpoints[max(checkpoints)], work / "genomes.flgb", gpu, start,
-            )  # fmt: skip
+                proposal,
+                maps[-1],
+                scored,
+                trajectory,
+                macro_paths[-1],
+                last_ckpt,
+                work / "genomes.flgb",
+                organism_dna if organism_dna.exists() else None,
+                gpu,
+                start,
+            )
 
         log.info(
             "%s timing: sim %.2fs, gate+track %.2fs, crops+score %.2fs, archive incl. wait %.2fs",
-            proposal.exp_id, simulated - start, tracked - simulated, scored_at - tracked,
+            proposal.exp_id,
+            simulated - start,
+            tracked - simulated,
+            scored_at - tracked,
             time.monotonic() - scored_at,
         )
 
     def _archive_trial(
-        self, proposal: Proposal, last, scored: list[ScoredROI], trajectory: np.ndarray,
-        macro: Path, checkpoint: Path, genomes: Path, gpu: int, start: float,
-    ) -> None:  # fmt: skip
+        self,
+        proposal: Proposal,
+        last,
+        scored: list[ScoredROI],
+        trajectory: np.ndarray,
+        macro: Path,
+        checkpoint: Path,
+        genomes: Path,
+        organism_dna: Path | None,
+        gpu: int,
+        start: float,
+    ) -> None:
         archive = self.archive
+        # The run is represented by the organism its objective rates highest. By default that
+        # is the best lifeform, and the butterfly tag only breaks exact ties.
         best = max(
             scored,
             key=lambda s: (
-                archive.objective.selection(s.butterfly_score, s.organism_score),
+                archive.objective.selection(s.lifeform_score, s.butterfly_score, s.organism_score),
+                s.lifeform_score,
                 s.butterfly_score,
-                s.organism_score,
-                s.target_cal,
-                s.symmetry,
             ),
             default=None,
         )
-        oe = compute_open_endedness(trajectory, archive.embeddings)
+        # Handle legacy archives whose stored embedding dim differs from Look+Motion dim gracefully.
+        arch_embs = archive.embeddings
+        if len(arch_embs) and arch_embs.shape[1] != trajectory.shape[1]:
+            arch_embs = None
+        oe = compute_open_endedness(trajectory, arch_embs)
         meta = read_container_meta(checkpoint)
         media = f"runs/{proposal.exp_id}"
         best_roi = None
@@ -478,9 +620,15 @@ class Sweep:
             best_roi = best.roi.to_json() | {
                 "crop_isolation": round(best.isolation, 4),
                 "raw_symmetry": round(best.raw_symmetry, 4),
+                "symmetry_stability": round(best.symmetry_stability, 4),
                 "organism_score": round(best.organism_score, 4),
+                "lifeform_score": round(best.lifeform_score, 4),
                 "target_cal": round(best.target_cal, 4),
+                "butterfly_frames": len(best.crops),
             }
+        dna_parents = [
+            p for p in (proposal.parent_exp_id, *proposal.partner_exp_ids) if p is not None
+        ]
         entry = ArchiveEntry(
             exp_id=proposal.exp_id,
             generation=proposal.generation,
@@ -510,10 +658,13 @@ class Sweep:
             best_crop_url=media_url(f"{media}/best_crop.png") if best else None,
             motion_strip_url=media_url(f"{media}/motion_strip.png") if best else None,
             config=proposal.config,
+            lifeform_score=best.lifeform_score if best else 0.0,
+            lifeform_breakdown=best.roi.lifeform_breakdown.to_json() if best else None,
+            dna_parents=dna_parents,
+            dna_merge_op=proposal.dna_merge_op if proposal.dna_merge_op != "none" else None,
         )
         admission = archive.submit(entry, trajectory[-1])
         if admission.admitted:
-            # Files first: every URL in archive.json must resolve.
             out = self.config.archive_dir / media
             out.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(macro, out / "macro_final.png")
@@ -522,33 +673,64 @@ class Sweep:
                 compose_motion_strip(best.crops, best.ticks).save(out / "motion_strip.png")
             if genomes.exists():
                 shutil.copyfile(genomes, out / "genomes.flgb")
+            if organism_dna is not None and organism_dna.exists():
+                shutil.copyfile(organism_dna, out / ORGANISM_DNA_NAME)
             self._update_elites(entry, checkpoint)
         archive.save()
+        self._log_trial(
+            proposal,
+            outcome=admission.reason,
+            tick=last.tick,
+            lifeform_score=round(entry.lifeform_score, 4),
+            butterfly_score=round(entry.butterfly_score, 4),
+            oe_score=round(entry.oe_score, 4),
+            roi_count=len(scored),
+            live_count=last.metrics.live_count,
+            lifeform_breakdown=entry.lifeform_breakdown,
+        )
         log.info(
-            "%s gpu%d %s%s dist=%.3f butterfly=%.2f (cal=%.2f sym=%.2f org=%.2f) oe=%.3f rois=%d [%.0f s]",
+            "%s gpu%d %s%s op=%s dist=%.3f lifeform=%.2f butterfly=%.2f (cal=%.2f sym=%.2f) oe=%.3f rois=%d [%.0f s]",
             proposal.exp_id,
             gpu,
             admission.reason,
             f" {admission.replaced}" if admission.replaced else "",
+            proposal.dna_merge_op,
             admission.min_distance,
+            entry.lifeform_score,
             entry.butterfly_score,
             entry.target_cal,
             entry.symmetry_score,
-            entry.organism_score,
             entry.oe_score,
             len(scored),
             time.monotonic() - start,
         )
 
+    def _log_trial(self, proposal: Proposal, **fields: object) -> None:
+        """Appends one line to `trials.jsonl`: every trial, also rejected and stopped ones.
+
+        `archive.json` holds only admitted entries, so this is the record that shows how
+        DNA-merge offspring score against their parents.
+        """
+        row = {
+            "exp_id": proposal.exp_id,
+            "generation": proposal.generation,
+            "preset_name": proposal.config["preset_name"],
+            "dna_merge_op": proposal.dna_merge_op,
+            "parent_exp_id": proposal.parent_exp_id,
+            "partner_exp_ids": list(proposal.partner_exp_ids),
+            **fields,
+        }
+        with (self.config.archive_dir / TRIAL_LOG).open("a") as file:
+            file.write(json.dumps(row) + "\n")
+
     def _update_elites(self, entry: ArchiveEntry, checkpoint: Path) -> None:
-        """Keeps full checkpoints for the best active entries and publishes the best genomes."""
+        """Keeps full checkpoints for the best active entries and publishes the best DNA bank."""
         cfg, active = self.config, self.archive.active()
         winners = sorted(active, key=self.archive.merit_of, reverse=True)[: cfg.max_checkpoints]
         keep = {e.exp_id for e in winners}
         if entry.exp_id in keep:
             cfg.checkpoints_dir.mkdir(parents=True, exist_ok=True)
             name = f"{entry.exp_id}_t{entry.tick:06}.flf"
-            # Renamed into place, because sim-server may list this directory at any time.
             partial = cfg.checkpoints_dir / f".{name}.tmp"
             shutil.copyfile(checkpoint, partial)
             partial.replace(cfg.checkpoints_dir / name)
@@ -559,7 +741,10 @@ class Sweep:
                 known.checkpoint_id = None
 
         leader = max(active, key=self.archive.rank_key)
-        source = cfg.archive_dir / "runs" / leader.exp_id / "genomes.flgb"
+        run_dir = cfg.archive_dir / "runs" / leader.exp_id
+        source = run_dir / ORGANISM_DNA_NAME
+        if not source.exists():
+            source = run_dir / "genomes.flgb"
         if source.exists():
             partial = cfg.archive_dir / f".{GENOME_BANK}.tmp"
             shutil.copyfile(source, partial)

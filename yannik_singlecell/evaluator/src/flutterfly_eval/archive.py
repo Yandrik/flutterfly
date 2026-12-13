@@ -24,7 +24,7 @@ from PIL import Image, ImageDraw, ImageFont
 from .embedder import Embedder, TargetBank, calibrate_target_score, l2_normalize, score_against_target
 from .steering import (
     DEFAULT_OBJECTIVE,
-    OE_MERIT_SCALE,
+    OE_LIFEFORM_WEIGHT,
     ORGANISM_MERIT_WEIGHT,
     Objective,
     population_fit,
@@ -34,10 +34,15 @@ from .symmetry import BACKGROUND, compute_bilateral_symmetry
 log = logging.getLogger(__name__)
 
 FORMAT_VERSION = 1
-SCORING_VERSION = 2
-TARGET_NAME = "synthetic_voronoi_butterfly"
+SCORING_VERSION = 3
+TARGET_NAME = "lifeform_and_butterfly"
 GENOME_BANK = "genome_bank.flgb"
 
+#: `lifeform_score` an organism needs before its butterfly score is reported at all. The
+#: butterfly score is a tag on lifeforms; below this an entry's `butterfly_score` is 0.
+LIFEFORM_PASS = 0.10
+#: Aligned crops (snapshots) an organism must have before it can carry a butterfly tag.
+MIN_BUTTERFLY_FRAMES = 3
 MIN_SIGMA = 0.02
 #: `target_z` of runs without a tracked organism: there is no crop to compare with a butterfly, so
 #: they rank below every run that has one and can only compete on novelty and `oe_score`.
@@ -70,14 +75,64 @@ def compute_organism_score(roi_score: float, isolation: float) -> float:
     return float(max(0.0, min(1.0, float(roi_score))) * max(0.0, min(1.0, float(isolation)))) + 0.0
 
 
-def entry_rank_key(entry: ArchiveEntry | Mapping[str, object]) -> tuple[float, float, float, float]:
-    """Shared ranking key across sweep, hero, VLM judge and report.
+def _entry_scores(entry: ArchiveEntry | Mapping[str, object]) -> tuple[float, float, float, float]:
+    if isinstance(entry, Mapping):
+        lf = float(entry.get("lifeform_score", 0.0) or 0.0)
+        bf = float(entry.get("butterfly_score", 0.0) or 0.0)
+        org = float(entry.get("organism_score", 0.0) or 0.0)
+        oe = float(entry.get("oe_score", 0.0) or 0.0)
+    else:
+        lf, bf, org, oe = (
+            entry.lifeform_score,
+            entry.butterfly_score,
+            entry.organism_score,
+            entry.oe_score,
+        )
+    return lf, bf, org, oe
 
-    Unifies Stage-1 organism isolation and Stage-2 butterfly score so an isolated organism beats
-    zero-score soup and ties break consistently. A sweep with another objective ranks with
-    `Objective.rank_key` instead.
+
+def lifeform_rank_key(entry: ArchiveEntry | Mapping[str, object]) -> tuple[float, float, float, float]:
+    """Primary Behavior-First leaderboard key: `lifeform_score` + `OE`, butterfly as tiebreak."""
+    lf, bf, org, oe = _entry_scores(entry)
+    return (lf + OE_LIFEFORM_WEIGHT * oe, lf, oe, bf + ORGANISM_MERIT_WEIGHT * org)
+
+
+def butterfly_rank_key(entry: ArchiveEntry | Mapping[str, object]) -> tuple[float, float, float, float]:
+    """Secondary Butterfly Lens leaderboard key: `butterfly_score` first, then `lifeform_score`."""
+    lf, bf, org, oe = _entry_scores(entry)
+    return (bf, lf, org, oe)
+
+
+def entry_rank_key(
+    entry: ArchiveEntry | Mapping[str, object], *, lens: str = "primary"
+) -> tuple[float, float, float, float]:
+    """Dual-lens ranking key shared across hero, VLM judge and report.
+
+    A sweep ranks with `Archive.rank_key`, which follows its objective and steering.
+
+    - `lens="lifeform"`: primary Behavior-First `lifeform_score` + `OE`.
+    - `lens="butterfly"`: secondary Butterfly Lens `butterfly_score` leaderboard.
+    - `lens="primary"` (default): `lifeform_score` with a little open-endedness; the butterfly
+      tag only breaks ties. Entries of archives from before the lifeform score (no
+      `lifeform_breakdown`) keep their old `butterfly + 0.6*organism` order.
     """
-    return DEFAULT_OBJECTIVE.rank_key(entry)
+    if lens == "lifeform":
+        return lifeform_rank_key(entry)
+    if lens == "butterfly":
+        return butterfly_rank_key(entry)
+    lf, bf, org, oe = _entry_scores(entry)
+    scored = (
+        entry.get("lifeform_breakdown") if isinstance(entry, Mapping) else entry.lifeform_breakdown
+    ) is not None
+    if lf > 0.0 or scored:
+        # A body the finder scored 0 stays at 0: its old ROI score must not lift it past lifeforms.
+        return (lf + 0.15 * oe, lf, bf, oe)
+    return (bf + ORGANISM_MERIT_WEIGHT * org, bf, org, oe)
+
+
+def _has_lifeform(entry: ArchiveEntry) -> bool:
+    """True for entries scored by the lifeform finder (older archives have no breakdown)."""
+    return entry.lifeform_breakdown is not None
 
 
 def now_ms() -> int:
@@ -128,15 +183,28 @@ class ArchiveEntry:
     config: dict = field(default_factory=dict)
     vlm_caption: str | None = None
     created_unix_ms: int = field(default_factory=now_ms)
+    # Behavior-First Dual-Lens & DNA Lab extensions (appended for dashboard backward compatibility).
+    lifeform_score: float = 0.0
+    lifeform_breakdown: dict | None = None
+    dna_parents: list[str] = field(default_factory=list)
+    dna_merge_op: str | None = None
 
     @property
     def selection_score(self) -> float:
-        """Two-stage organism -> butterfly fitness: breeds isolated organisms first, then wings."""
-        return self.butterfly_score + ORGANISM_MERIT_WEIGHT * self.organism_score
+        """Fitness for parent selection under the default objective: the lifeform score alone.
+
+        An entry from before the lifeform score stands in with `butterfly + 0.6 * organism`.
+        A sweep uses `Archive.selection_of`, which follows its objective and steering.
+        """
+        return DEFAULT_OBJECTIVE.selection_score(self)
 
     @property
     def merit(self) -> float:
-        return max(self.selection_score, OE_MERIT_SCALE * self.oe_score)
+        """Niche merit under the default objective: lifeform score plus open-endedness.
+
+        The butterfly score has no part in it. A sweep uses `Archive.merit_of`.
+        """
+        return DEFAULT_OBJECTIVE.merit(self)
 
 
 @dataclass(frozen=True)
@@ -354,8 +422,13 @@ class Archive:
             entry.target_cal = 0.0
             entry.organism_score = 0.0
             entry.butterfly_score = 0.0
+            entry.lifeform_score = 0.0
             return
         entry.target_z = (entry.target_sim - mean) / sigma
+        if "lifeform_score" in entry.best_roi and entry.lifeform_score == 0.0:
+            entry.lifeform_score = float(entry.best_roi["lifeform_score"] or 0.0)
+        if "lifeform_breakdown" in entry.best_roi and entry.lifeform_breakdown is None:
+            entry.lifeform_breakdown = entry.best_roi["lifeform_breakdown"]
         # Never fabricate crop_isolation=1.0 for unmeasured legacy entries: missing isolation scores
         # 0.0 until migrated from the saved crop.
         has_isolation = "crop_isolation" in entry.best_roi
@@ -369,6 +442,12 @@ class Archive:
         if "score" in entry.best_roi:
             entry.organism_score = compute_organism_score(float(entry.best_roi["score"]), isolation)
         entry.butterfly_score = compute_butterfly_score(entry.target_cal, raw_symmetry, isolation)
+        if _has_lifeform(entry):
+            # A tag on lifeforms: nothing that fails as a lifeform, and nothing seen in fewer
+            # than `MIN_BUTTERFLY_FRAMES` snapshots, carries a butterfly score.
+            frames = int(entry.best_roi.get("butterfly_frames", MIN_BUTTERFLY_FRAMES))
+            if entry.lifeform_score < LIFEFORM_PASS or frames < MIN_BUTTERFLY_FRAMES:
+                entry.butterfly_score = 0.0
         # The dashboard's ROI panel reads the scores from here.
         entry.best_roi |= {
             "symmetry_score": entry.symmetry_score,
@@ -378,9 +457,11 @@ class Archive:
             "target_z": entry.target_z,
             "crop_isolation": round(isolation, 4),
             "organism_score": round(entry.organism_score, 4),
+            "lifeform_score": round(entry.lifeform_score, 4),
+            "butterfly_score": round(entry.butterfly_score, 4),
         }
 
-    # -- admission -------------------------------------------------------------------------------
+    # -- admission & dual-lens views -------------------------------------------------------------
 
     def selection_of(self, entry: ArchiveEntry) -> float:
         """Fitness for parent selection under the current objective and manual boosts."""
@@ -411,6 +492,17 @@ class Archive:
 
     def active(self) -> list[ArchiveEntry]:
         return [e for e in self.entries if e.status == "active"]
+
+    def active_with_embeddings(self) -> tuple[list[ArchiveEntry], np.ndarray]:
+        """Returns active archive entries alongside their aligned `(N_active, D)` embedding rows."""
+        idx = [i for i, e in enumerate(self.entries) if e.status == "active"]
+        if not idx:
+            return [], np.zeros((0, 0), dtype=np.float32)
+        return [self.entries[i] for i in idx], self.embeddings[idx]
+
+    def leaderboard(self, lens: str = "lifeform") -> list[ArchiveEntry]:
+        """Active entries sorted by `lifeform` (primary), `butterfly` (secondary), or `primary`."""
+        return sorted(self.active(), key=lambda e: entry_rank_key(e, lens=lens), reverse=True)
 
     def record_early_stop(self) -> None:
         self.total_evaluated += 1

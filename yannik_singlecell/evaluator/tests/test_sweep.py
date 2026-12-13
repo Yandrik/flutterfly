@@ -340,7 +340,7 @@ def test_search_space_custom_range_and_explicit_caps():
         ({"max_cells": 5_000_000}, "max_cells"),
         ({"max_cells": 300_000, "initial_pop": 350_000}, "initial_pop"),
         ({"overrides": {"grid_size": 1024}}, "directly on SearchSpace"),
-        ({"overrides": {"unknown_knob": 1}}, "unknown SimConfig field"),
+        ({"overrides": {"unknown_knob": 1}, "strict_schema": True}, "unknown SimConfig field"),
         ({"overrides": {"seed": 123}}, "cannot be overridden"),
         ({"overrides": {"num_oases": 9}}, "num_oases"),
         ({"overrides": {"rnn_hidden": 12}}, "rnn_hidden"),
@@ -533,3 +533,61 @@ def test_hero_and_vlm_rank_isolated_organism_above_zero_soup(tmp_path):
 
     assert pick_winner(tmp_path)["exp_id"] == "exp-00002"
     assert list(select_candidates(tmp_path, top=1)) == ["exp-00002"]
+
+
+def test_trial_log_records_every_trial(tmp_path):
+    """`trials.jsonl` also has the rejected and early-stopped trials that `archive.json` drops."""
+    config = sweep_config(tmp_path, trials=12, gpus=(0,))
+    Sweep(config, FakeSim(), MockEmbedder()).run()
+    rows = [json.loads(line) for line in (config.archive_dir / "trials.jsonl").read_text().splitlines()]
+    data = json.loads((config.archive_dir / "archive.json").read_text())
+    assert len(rows) == 12 == data["total_evaluated"]  # early stops count as evaluated
+    assert {r["exp_id"] for r in rows} > {e["exp_id"] for e in data["entries"]}
+    stopped = [r for r in rows if "lifeform_score" not in r]
+    assert len(stopped) == data["total_early_stopped"] and all(r["outcome"] == "frozen" for r in stopped)
+    assert all(r["dna_merge_op"] in {"none", "inherit", "hungarian_crossover", "symbiotic_merge"} for r in rows)
+
+
+def test_tail_checkpoint_flag_falls_back_to_the_older_name(tmp_path):
+    """Simulator builds differ in the flag's name; the wrapper learns it from the first trial."""
+    script = tmp_path / "sim-server"
+    script.write_text(
+        f"""#!/bin/sh
+echo "$@" >> {tmp_path}/calls
+for arg in "$@"; do
+    if [ "$arg" = --tail-checkpoints ]; then
+        echo "error: unexpected argument '--tail-checkpoints' found" >&2
+        exit 2
+    fi
+done
+exit 0
+"""
+    )
+    script.chmod(0o755)
+    sim = SimServer(script)
+    for i in range(2):
+        assert sim.run_trial(
+            tmp_path / "c.json", tmp_path / f"run{i}", gpu=0, ticks=1, eval_interval=1, macro_interval=1
+        )
+    calls = (tmp_path / "calls").read_text().splitlines()
+    # One rejected attempt, then the old name for that trial and every later one.
+    assert len(calls) == 3
+    assert "--tail-checkpoints" in calls[0]
+    assert all("--final-window-only" in c and "--tail-checkpoints" not in c for c in calls[1:])
+
+    # A simulator that knows neither name runs without the flag rather than failing.
+    neither = tmp_path / "old-sim"
+    neither.write_text(
+        f"""#!/bin/sh
+for arg in "$@"; do
+    case "$arg" in --tail-checkpoints|--final-window-only)
+        echo "error: unexpected argument '$arg' found" >&2; exit 2;;
+    esac
+done
+exit 0
+"""
+    )
+    neither.chmod(0o755)
+    assert SimServer(neither).run_trial(
+        tmp_path / "c.json", tmp_path / "run9", gpu=0, ticks=1, eval_interval=1, macro_interval=1
+    )

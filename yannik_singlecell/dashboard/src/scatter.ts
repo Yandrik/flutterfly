@@ -1,4 +1,4 @@
-import { ColorScale, METRICS, isActive, rankValue } from "./metrics";
+import { ColorScale, METRICS, isActive, leadMetric, rankValue } from "./metrics";
 import type { ArchiveEntry } from "./protocol";
 import { clamp } from "./util";
 
@@ -102,7 +102,8 @@ export class Scatter {
   }
 
   setData(entries: readonly ArchiveEntry[], scale: ColorScale): void {
-    const butterfly = new ColorScale(METRICS.butterfly_score, entries);
+    const leadKey = leadMetric(entries).key;
+    const lead = new ColorScale(METRICS[leadKey], entries);
     const maxRoi = entries.reduce((m, e) => Math.max(m, e.roi_count || 0), 1);
     const previous = this.byId;
     this.dots = entries
@@ -110,7 +111,7 @@ export class Scatter {
       .map((entry) => ({
         entry,
         active: isActive(entry),
-        size: 4 + 3.5 * Math.sqrt((entry.roi_count || 0) / maxRoi) + 2 * butterfly.position(entry),
+        size: 4 + 3.5 * Math.sqrt((entry.roi_count || 0) / maxRoi) + 2 * lead.position(entry),
         color: scale.color(entry),
         matches: previous.get(entry.exp_id)?.matches ?? true,
         x: 0,
@@ -121,8 +122,8 @@ export class Scatter {
       .sort((a, b) => rankValue(a.entry[scale.metric.key]) - rankValue(b.entry[scale.metric.key]));
     this.byId = new Map(this.dots.map((d) => [d.entry.exp_id, d]));
     const ranked = this.dots
-      .filter((d) => d.active && Number.isFinite(d.entry.butterfly_score))
-      .sort((a, b) => b.entry.butterfly_score - a.entry.butterfly_score);
+      .filter((d) => d.active && Number.isFinite(d.entry[leadKey]))
+      .sort((a, b) => rankValue(b.entry[leadKey]) - rankValue(a.entry[leadKey]));
     // In a small archive "the top 8" would be nearly everyone, so also stop at the best quarter.
     this.champions = ranked.slice(0, Math.min(HALO_COUNT, Math.ceil(ranked.length / 4)));
     this.traceKin();
@@ -374,7 +375,7 @@ export class Scatter {
     ctx.fillText("PC2 ↑", plotRight - 10, top + 14);
   }
 
-  /** Soft Voronoi cells behind the best Butterfly scores, cut off by their neighbours. */
+  /** Soft Voronoi cells behind the best lead scores, cut off by their neighbours. */
   private drawHalos(shown: readonly Dot[]): void {
     const { ctx } = this;
     for (const dot of this.champions) {

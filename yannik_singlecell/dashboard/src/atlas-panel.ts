@@ -1,7 +1,7 @@
 import { mediaUrl } from "./api";
 import type { LinkState } from "./connection";
 import { Segmented, Toggle } from "./controls";
-import { METRICS, isActive, rankValue, type ColorScale, type MetricKey } from "./metrics";
+import { METRICS, isActive, rankValue, usableMetric, type ColorScale, type MetricKey } from "./metrics";
 import type { ArchiveEntry, ArchiveRoiSummary, CheckpointInfo, GpuInfo } from "./protocol";
 import { BOOST_STEP, type SweepPanel } from "./sweep-panel";
 import { fmtCompact, fmtFixed, fmtInt, fmtSigned, h, loadPref, savePref, setText } from "./util";
@@ -111,12 +111,13 @@ export class AtlasPanel {
     this.sort = new Segmented<SortKey>(
       "Sort by",
       [
+        ["lifeform_score", "Lifeform"],
         ["butterfly_score", "Butterfly"],
         ["oe_score", "OE"],
         ["symmetry_score", "Symmetry"],
         ["created_unix_ms", "Newest"],
       ],
-      "butterfly_score",
+      "lifeform_score",
       () => {
         this.paintList();
         this.board.scrollTop = 0;
@@ -272,7 +273,7 @@ export class AtlasPanel {
   // --- Painting ---------------------------------------------------------------------------------
 
   private paintList(): void {
-    const key = this.sort.current;
+    const key = usableMetric(this.sort.current, this.entries);
     const focused = document.activeElement;
     const sorted = [...this.entries].sort((a, b) => {
       // Infinities subtract to NaN, hence no arithmetic here.
@@ -330,6 +331,7 @@ export class AtlasPanel {
       ),
       ...(entry.motion_strip_url ? [strip(entry.exp_id, entry.motion_strip_url)] : []),
       ...verdictBox(parseVlmVerdict(entry.vlm_caption)),
+      ...lifeformBox(entry),
       metrics("Butterfly", METRICS.butterfly_score.format(entry.butterfly_score), [
         ...(entry.target_cal !== undefined
           ? [
@@ -526,11 +528,12 @@ class Row {
     this.retired.hidden = isActive(entry);
     this.el.classList.toggle("is-retired", !isActive(entry));
     setText(this.job, `gen ${entry.generation} · ${entry.preset_name}`);
+    const life = entry.lifeform_score !== undefined ? `L ${fmtFixed(entry.lifeform_score, 2)} ` : "";
     setText(
       this.scores,
       entry.target_cal !== undefined
-        ? `cal ${fmtSigned(entry.target_cal, 2)} S ${fmtFixed(entry.symmetry_score, 2)} OE ${fmtFixed(entry.oe_score, 2)}`
-        : `z ${fmtSigned(entry.target_z, 1)} S ${fmtFixed(entry.symmetry_score, 2)} OE ${fmtFixed(entry.oe_score, 2)}`,
+        ? `${life}cal ${fmtSigned(entry.target_cal, 2)} S ${fmtFixed(entry.symmetry_score, 2)} OE ${fmtFixed(entry.oe_score, 2)}`
+        : `${life}z ${fmtSigned(entry.target_z, 1)} S ${fmtFixed(entry.symmetry_score, 2)} OE ${fmtFixed(entry.oe_score, 2)}`,
     );
   }
 
@@ -539,7 +542,7 @@ class Row {
     setText(this.rank, String(rank));
     setText(
       this.value,
-      sort === "created_unix_ms" ? fmtTime(this.entry.created_unix_ms) : METRICS[sort].format(this.entry[sort]),
+      sort === "created_unix_ms" ? fmtTime(this.entry.created_unix_ms) : METRICS[sort].format(this.entry[sort] ?? NaN),
     );
   }
 }
@@ -613,6 +616,33 @@ const verdictBox = (verdict: VlmVerdict | null): HTMLElement[] =>
 
 export const statusTag = (entry: ArchiveEntry): HTMLElement =>
   h("span", { class: `tag ${isActive(entry) ? "tag-active" : ""}` }, isActive(entry) ? "Active" : "Retired");
+
+/** Parts of the lifeform score, as `LifeformBreakdown.to_json` in the evaluator's `lifeform.py` writes them. */
+const LIFEFORM_PARTS: [string, string][] = [
+  ["persistence_score", "Persistence"],
+  ["body_consistency", "Keeps its body"],
+  ["distinctness_score", "Stands out"],
+  ["multi_organ_score", "Organs"],
+  ["replication_score", "Replication"],
+  ["agency_dynamics_score", "Movement"],
+  ["morphology_score", "Shape"],
+];
+
+function lifeformBox(entry: ArchiveEntry): HTMLElement[] {
+  if (entry.lifeform_score === undefined) return [];
+  const parts = entry.lifeform_breakdown ?? {};
+  const rows: [string, string][] = [];
+  for (const [key, label] of LIFEFORM_PARTS) {
+    const value = parts[key];
+    if (typeof value === "number") rows.push([label, fmtFixed(value, 2)]);
+  }
+  if (typeof parts.fission_count === "number") rows.push(["Divisions seen", fmtInt(parts.fission_count)]);
+  if (entry.dna_merge_op) {
+    const how = { hungarian_crossover: "crossover", symbiotic_merge: "co-seeded", inherit: "inherited" }[entry.dna_merge_op];
+    rows.push(["DNA", `${how ?? entry.dna_merge_op} from ${(entry.dna_parents ?? []).join(", ") || "–"}`]);
+  }
+  return [metrics("Lifeform", METRICS.lifeform_score.format(entry.lifeform_score), rows)];
+}
 
 function metrics(title: string, headline: string, rows: [string, string][]): HTMLElement {
   return h(

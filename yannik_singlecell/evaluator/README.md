@@ -1,48 +1,96 @@
 # flutterfly-eval
 
-Automated evaluation and "butterfly-ish" discovery for Flutterfly (`../spec.md`, section 7).
+Finds lifeforms in Flutterfly worlds, ranks them by how they behave, harvests their DNA, and
+merges or trains that DNA. Everything runs on the local GPU and CPU. No language or vision model
+judges anything in the search or the scoring.
 
 ```sh
 uv sync
-uv run pytest                                   # no GPU, simulator or network needed
-uv run flutterfly-eval verify-synthetic --out-dir /tmp/syn_check     # Milestone 3 gate
-uv run flutterfly-eval sweep --gpus 0,1,2 --trials 1000
-uv run flutterfly-eval sweep --gpus 0 --workers-per-gpu 4 --trials 300
-uv run flutterfly-eval sweep --gpus 0 --workers-per-gpu 2 --grid-size 1024 --target-pop 1000000 --clonal-founders 48000 --trials 100
-OPENAI_API_KEY=... uv run flutterfly-eval vlm-judge --model <vision model> --top 30
-uv run flutterfly-eval breed-hero --out-dir ../archive/hero          # Milestone 4 reel
+uv run pytest                                   # no GPU or simulator needed
+uv run flutterfly-eval sweep --gpus 0 --trials 140 --explore-trials 50 --merge-fraction 0.6
+uv run flutterfly-eval inspect --run-dir <run dir> --out-dir /tmp/sheets
 uv run flutterfly-eval report --output ../archive/report.html
 ```
 
 `--sim-server` defaults to `../target/release/sim-server`, `--archive-dir` to `../archive` and
 `--checkpoints-dir` to `../checkpoints`. `sim-server serve` reads the same two directories when it
-is started from the parent directory.
+is started from the parent directory. `../run_eval.sh` builds the simulator and starts a sweep.
 
-## One trial
+## What counts as a lifeform
 
-1. `search_space.py` proposes a `SimConfig`: Sobol exploration first, then mutations of archive elites.
-2. `sim-server run` simulates it in `--work-dir`. `flm.py` gates it (Tier 0), also while it runs.
-3. `roi.py` tracks organisms over the newest eval maps.
-4. `scoring.py` crops each organism at up to four checkpoints, turns it nose-up (`symmetry.py`) and
-   scores symmetry and similarity to the synthetic butterflies (`embedder.py`).
-5. `archive.py` admits the run if it is novel or beats its nearest neighbor. The transient files are
-   deleted; the best `--max-checkpoints` active entries keep a full `.flf`.
+`roi.py` segments each of the newest ten eval maps at several density levels, and also by contrast
+against the local background so that a body inside a lawn is found. It links components into
+tracks; two components are only linked if their outlines overlap. `lifeform.py` scores each track:
 
-A sweep can be interrupted and started again on the same archive. One archive holds embeddings of
-one CLIP model and accepts one sweep at a time; `vlm-judge` may run next to it.
+```
+lifeform_score = 1.6 * identity * distinctness^0.7 * richness * (0.15 + 0.85 * organs^0.6)
+```
+
+| Term | What it measures |
+|---|---|
+| identity | Snapshots tracked, outline and color layout that stay the same from snapshot to snapshot (rotation allowed), cells in one touching piece, at least ~600 cells |
+| distinctness | Denser than its surroundings at its own scale, or another color and lineage than the lawn around it |
+| organs | Colors arranged in shells or sectors, counted on the body's own cells: not its outermost bins, and not bins in the color of the lawn unless the body stands out by density |
+| richness | 40% organs, 20% movement and internal flow, 20% replication, 12% outline, 8% distinctness |
+| replication | Share of cells in the body younger than one snapshot interval (from checkpoints), in a body that keeps its mass, plus a bonus for a verified fission |
+
+A body of one color keeps 15% of its score, which is below `LIFEFORM_PASS = 0.10`. Soup fragments
+fail on identity. A track made of two or more separate bodies is dropped where the bodies are
+tracked on their own as well.
+
+Fission is only counted when a body of 1000 or more cells, cohesive and denser than its
+surroundings, becomes two tracked bodies that add up to its mass, lie inside its old outline and
+both persist for three snapshots.
+
+`flutterfly-eval inspect` writes a contact sheet per run: the macro view with the tracked bodies,
+and per body its mask outline on the eval map and a rendered crop for every snapshot, with the
+score terms. A fission gets a strip of its own. Use it to check any change to the scoring by eye.
+
+## Butterfly tag
+
+`scoring.py` compares aligned crops with synthetic butterflies (SigLIP) and measures bilateral
+symmetry, as before. The result is a tag: it is 0 unless the body has `lifeform_score >= 0.10` and
+at least three scored snapshots, it uses the lower quartile over snapshots, and it has no part in
+archive admission or parent selection unless the objective gives it a weight. By default it only
+breaks ties between equal lifeform scores.
+`verify-synthetic` checks the tag on rendered butterflies and distractors.
+
+## One sweep trial
+
+1. `search_space.py` proposes a `SimConfig`: Sobol exploration first, then mutations of archive
+   entries. With probability `--merge-fraction` the child also starts from DNA: its parent's
+   (`inherit`), a Hungarian crossover with a neighbor in the archive, or both co-seeded.
+2. `sim-server run` simulates it; `flm.py` stops dead or exploded worlds early (Tier 0).
+3. `roi.py` and `lifeform.py` track and score bodies; `scoring.py` adds births and the butterfly tag.
+4. `archive.py` admits the run if it is novel or beats its nearest neighbor under the sweep's
+   objective, by default lifeform score plus open-endedness. The DNA of the best bodies (cells inside the body mask) is kept as
+   `runs/<exp>/organism_dna.flgb`.
+5. Every trial, admitted or not, is logged in `<archive>/trials.jsonl` with its DNA operator,
+   parents and scores.
 
 ## Objective and steering
 
-`steering.py` holds what a sweep optimizes and how it is steered while it runs. `--objective
-butterfly|organism|open_ended` picks the weights of `selection = butterfly * B + organism * O` and
-`merit = max(selection, oe * OE)`.
+`steering.py` holds what a sweep optimizes and how it is steered while it runs. `--objective` picks
+the weights of `selection = lifeform * L + butterfly * B + organism * O`, which chooses parents,
+and of `merit = max(selection + 0.3 * L * oe, oe * OE)`, which decides who holds a niche.
+
+| Objective | L | B | O | OE | Parents chosen by open-endedness |
+|---|---|---|---|---|---|
+| `lifeform` (default) | 1 | 0 | 0 | 1.8 | 25% |
+| `butterfly` | 0.6 | 1 | 0 | 1.8 | 40% |
+| `organism` | 0 | 0 | 1 | 1.8 | 40% |
+| `open_ended` | 0.3 | 0 | 0 | 3 | 80% |
+
+`organism` is the older score of clean isolated bodies in void. The butterfly tag is 0 for
+anything that fails as a lifeform, so `butterfly` chooses among lifeforms. An entry from before the
+lifeform score counts with `butterfly + 0.6 * organism` in place of a lifeform score.
 
 Before every proposal the sweep reads `steer.json` in the archive directory, which the dashboard's
 Sweep tab writes (`sim-server` checks it first). All keys are optional:
 
 ```json
 {
-  "objective": {"name": "custom", "butterfly": 1.0, "organism": 0.6, "oe": 1.8, "oe_share": 0.4},
+  "objective": {"name": "custom", "lifeform": 1.0, "butterfly": 0.5, "organism": 0.0, "oe": 1.8, "oe_share": 0.25},
   "parents": ["exp-00012"],
   "boost": {"exp-00031": 0.5},
   "ban": ["exp-00007"],
@@ -55,7 +103,9 @@ Sweep tab writes (`sim-server` checks it first). All keys are optional:
 }
 ```
 
-- `parents`: while any is listed, every mutation descends from one of them.
+- A custom objective counts a weight it leaves out as 0 (`oe` 1.8, `oe_share` 0.25).
+- `parents`: while any is listed, every mutation descends from one of them. DNA merges still take
+  their partners from the parent's neighbors in the archive.
 - `boost` is added to an entry's merit and selection score; `ban` retires entries.
 - `resources` (0 to 100) pins `ambient_energy` and `oasis_power`; 50 is the simulator default.
 - Trials ending outside `pop_min..pop_max` live cells are counted but not archived. `pop_min` also
@@ -65,62 +115,33 @@ Sweep tab writes (`sim-server` checks it first). All keys are optional:
 A broken file is ignored with a warning and the last valid one stays in force. A steered sweep is
 no longer reproducible from its seed alone. `sweep_status.json` next to it reports progress.
 
-## Hero world
-
-`breed-hero` takes the best organism of the archive and films it in a larger world (`hero.py`):
+## DNA tools
 
 ```sh
-uv run flutterfly-eval breed-hero --archive-dir ../archive --checkpoints-dir ../checkpoints \
-  --sim-server ../target/release/sim-server --out-dir ../archive/hero \
-  --target-pop 1000000 --copies 4 --warmup-ticks 120 --frames 360 --fps 60 --width 1080 --height 1080
+uv run flutterfly-eval harvest-dna --checkpoint ckpt.flf --eval-dir <run dir> --output a.flgb
+uv run flutterfly-eval merge-dna --inputs a.flgb b.flgb --mode crossover --output child.flgb
+uv run flutterfly-eval merge-dna --inputs a.flgb b.flgb --mode symbiotic --output both.flgb
+uv run flutterfly-eval finetune --sim-server $SIM --config world.json --seed-dna a.flgb b.flgb \
+  --generations 4 --population 5 --elites 2 --eval-seeds 3 --out-dir /tmp/lab/ft
 ```
 
-- The winner is the best in `vlm_judge.json` if `vlm-judge` has run, otherwise the one with the
-  highest butterfly score. Entries with a stored checkpoint go first. `--exp-id` picks any entry.
-- A missing checkpoint is simulated again and stored in `--checkpoints-dir`. This needs the GPU
-  model and compute shaders of the original run; a replay that ends in another world is an error.
-- `--out-dir` receives `specimen.flsp`, `hero.flf`, `hero_preview_6x.png`, `storyboard.json`,
-  `hero_meta.json` and `hero_showcase.mp4` (needs `ffmpeg`). `--no-render-video` skips the video.
-- `--genome-bank` fills the background with the archive's elite genomes instead of random ones.
-- With `--follow-roi` (default) the camera tracks the organism, and the storyboard only sets zoom
-  and shading.
+- `crossover` matches the hidden neurons of two parents (Hungarian) and swaps whole neurons.
+- `symbiotic` interleaves the genomes of both donors as founders. Each donor's lineage hues are
+  turned as a whole, so its organs keep their colors relative to each other.
+- `finetune` evolves DNA in one fixed world. Each candidate runs in `--eval-seeds` worlds shared
+  by all candidates of a generation and is ranked by its mean, because the score of the same DNA
+  varies a lot from seed to seed. `finetune_history.json` lists every candidate per world.
 
-A changed storyboard can be rendered again with `sim-server render --input hero.flf --storyboard
-storyboard.json --warmup-ticks 0 --follow-roi --output reel.mp4`.
+## Limits
 
-## Showcase report
-
-`report` writes one HTML file without scripts (`report.py`): key figures, the PCA atlas, the latest
-hero world and a card per entry with its images, scores, VLM verdict, physics and replay commands.
-
-```sh
-uv run flutterfly-eval report --archive-dir ../archive --output report.html --top 20 --embed-images
-```
-
-Images are linked relative to the report, so keep it next to the archive. `--embed-images` puts
-them into the file instead, 1 to 3 MB per entry; the hero video always stays a separate file.
-
-## Running on multiple Radeon GPUs
-
-From this directory, try a short sweep in a fresh archive with a unique tag.
-
-```sh
-../run_eval.sh --tag perf-test --gpus 0,1,2 --workers-per-gpu 2 --trials 30
-```
-
-The launcher builds the matching simulator and uses ROCm PyTorch on Linux when
-`/dev/kfd` is present and `nvidia-smi` finds no GPU. Override detection with
-`FLUTTERFLY_TORCH=rocm` or `locked` and the wheel index with `FLUTTERFLY_ROCM_INDEX`.
-Use `uv run --no-sync` for other commands after setup. A regular sync restores the CUDA wheels.
-Look for `Loaded … on cuda` even on ROCm. The shared embedder uses one device, selectable
-with `--device cuda:1`. The simulation GPUs use the indices from `sim-server list-gpus`.
-
-Compare completed trials per minute with one and two workers per GPU using separate tags.
-More workers overlap simulation and CPU analysis but require more host memory, VRAM and
-`/dev/shm`. The timing log separates simulation, tracking, crop scoring and time waiting for
-and updating the archive. The launcher defaults OpenBLAS to one thread unless
-`OPENBLAS_NUM_THREADS` is already set.
-
-The evaluator requests `--tail-checkpoints` so only the last four planned snapshots are
-downloaded and compressed. An interrupted trial may have none. Standalone `sim-server run`
-keeps its rolling checkpoint behavior unless you pass this flag.
+- The same config and DNA scores very differently across seeds (standard deviation around 0.1 on
+  a 0 to 0.7 scale). Compare DNA over several seeds, never on one trial.
+- Two bodies that touch, or a cluster of several, can still be tracked and scored as one.
+- A large region of mixed colors that keeps its outline scores around 0.2 to 0.3.
+- Approach B's simulator can be run and inspected (`inspect --sim-server
+  <B>/target/release/sim-server --config adhesion_organs`; a preset name works as `--config`).
+  The DNA tools read neither its checkpoints (format 4) nor its genome banks (another genome
+  size), so births are not counted there and harvest, merge and finetune do not apply. The sweep
+  does not search B's new parameters; they can only be pinned with `--set`.
+- `vlm-judge` and `breed-hero` are unchanged. `vlm-judge` is optional and outside
+  the search; `breed-hero` follows its ranking only if `vlm_judge.json` exists.

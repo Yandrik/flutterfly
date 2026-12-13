@@ -59,6 +59,8 @@ pub struct StopRequest {
 pub struct ObjectiveSpec {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifeform: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub butterfly: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub organism: Option<f64>,
@@ -119,6 +121,7 @@ impl Steer {
                 !o.name.is_empty() && o.name.len() <= 32,
                 "objective needs a short name"
             );
+            within("objective lifeform", o.lifeform, 0.0, 10.0)?;
             within("objective butterfly", o.butterfly, 0.0, 10.0)?;
             within("objective organism", o.organism, 0.0, 10.0)?;
             within("objective oe", o.oe, 0.0, 10.0)?;

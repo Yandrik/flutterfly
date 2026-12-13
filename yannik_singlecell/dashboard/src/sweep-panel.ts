@@ -11,14 +11,19 @@ const BOOST_STEP = 0.25;
 const MAX_BOOST = 5;
 
 type Weights = Required<Omit<ObjectiveSpec, "name">>;
-type ObjectiveName = "butterfly" | "organism" | "open_ended" | "custom";
+type ObjectiveName = "lifeform" | "butterfly" | "organism" | "open_ended" | "custom";
 
 /** Mirrors `OBJECTIVES` in the evaluator's `steering.py`. */
 const OBJECTIVES: Record<Exclude<ObjectiveName, "custom">, Weights> = {
-  butterfly: { butterfly: 1, organism: 0.6, oe: 1.8, oe_share: 0.4 },
-  organism: { butterfly: 0, organism: 1, oe: 1.8, oe_share: 0.4 },
-  open_ended: { butterfly: 0, organism: 0.3, oe: 3, oe_share: 0.8 },
+  lifeform: { lifeform: 1, butterfly: 0, organism: 0, oe: 1.8, oe_share: 0.25 },
+  butterfly: { lifeform: 0.6, butterfly: 1, organism: 0, oe: 1.8, oe_share: 0.4 },
+  organism: { lifeform: 0, butterfly: 0, organism: 1, oe: 1.8, oe_share: 0.4 },
+  open_ended: { lifeform: 0.3, butterfly: 0, organism: 0, oe: 3, oe_share: 0.8 },
 };
+/** What a sweep optimizes unless it is told otherwise. */
+const DEFAULT_OBJECTIVE = "lifeform";
+/** Weights a custom objective leaves out, as in `parse_objective` of `steering.py`. */
+const CUSTOM_BASE: Weights = { lifeform: 0, butterfly: 0, organism: 0, oe: 1.8, oe_share: 0.25 };
 const DEFAULT_EXPLORE = 0.2;
 const DEFAULT_MUTATION = 0.15;
 const DEFAULT_RESOURCES = 50;
@@ -153,16 +158,17 @@ export class SweepPanel {
       format?: (v: number) => string,
     ) => new Slider({ label, min, max, step, value, onInput, format });
     const weight = (key: keyof Weights, label: string, max: number) =>
-      slider(label, 0, max, 0.05, OBJECTIVES.butterfly[key], () => this.customObjective(), key === "oe_share" ? percent : undefined);
+      slider(label, 0, max, 0.05, OBJECTIVES[DEFAULT_OBJECTIVE][key], () => this.customObjective(), key === "oe_share" ? percent : undefined);
     this.objective = new Segmented<ObjectiveName>(
       "Optimize for",
       [
+        ["lifeform", "Lifeform"],
         ["butterfly", "Butterfly"],
         ["organism", "Organism"],
         ["open_ended", "Open-ended"],
         ["custom", "Custom"],
       ],
-      "butterfly",
+      DEFAULT_OBJECTIVE,
       (name) => {
         if (name === "custom") this.customObjective();
         else {
@@ -172,8 +178,9 @@ export class SweepPanel {
       },
     );
     this.weights = {
+      lifeform: weight("lifeform", "Lifeform quality", 2),
       butterfly: weight("butterfly", "Butterfly likeness", 2),
-      organism: weight("organism", "Organism quality", 2),
+      organism: weight("organism", "Isolated organism (older score)", 2),
       oe: weight("oe", "Open-endedness (niche merit)", 5),
       oe_share: weight("oe_share", "Parents chosen by open-endedness", 1),
     };
@@ -435,10 +442,11 @@ export class SweepPanel {
   private customObjective(): void {
     this.objective.release();
     this.objective.sync("custom");
-    const { butterfly, organism, oe, oe_share } = this.weights;
+    const { lifeform, butterfly, organism, oe, oe_share } = this.weights;
     this.edit({
       objective: {
         name: "custom",
+        lifeform: lifeform.current,
         butterfly: butterfly.current,
         organism: organism.current,
         oe: oe.current,
@@ -462,8 +470,8 @@ export class SweepPanel {
       control.sync(value);
     };
     const spec = steer.objective;
-    const name = (spec && spec.name in OBJECTIVES ? spec.name : spec ? "custom" : "butterfly") as ObjectiveName;
-    const base = OBJECTIVES[name === "custom" ? "butterfly" : name];
+    const name = (spec && spec.name in OBJECTIVES ? spec.name : spec ? "custom" : DEFAULT_OBJECTIVE) as ObjectiveName;
+    const base = name === "custom" ? CUSTOM_BASE : OBJECTIVES[name];
     set(this.objective, name);
     for (const key of Object.keys(this.weights) as (keyof Weights)[]) {
       set(this.weights[key], spec?.[key] ?? base[key]);

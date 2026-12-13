@@ -491,8 +491,78 @@ def calibrate_target_score(margin: float, bank: TargetBank) -> float:
 
 
 # ------------------------------------------------------------------------------------------------
-# Open-Endedness
+# Look+Motion macro embeddings & Open-Endedness
 # ------------------------------------------------------------------------------------------------
+
+
+def make_motion_frame(
+    prev_image: Image.Image, curr_image: Image.Image, gain: float = 2.5
+) -> tuple[Image.Image, float]:
+    """Builds a signed temporal frame-difference RGB map and its normalized motion energy.
+
+    - R channel: newly arrived mass / leading edge (`max(curr - prev, 0)`).
+    - G channel: total frame-to-frame flux (`|curr - prev|`).
+    - B channel: departed wake / trailing edge (`max(prev - curr, 0)`).
+
+    A frozen crystal maps to pure black `(0, 0, 0)` with energy 0; migrating organisms produce
+    crisp red-leading / blue-trailing arcs; random static flicker produces uniform snow.
+    """
+    a = np.asarray(prev_image.convert("RGB"), dtype=np.float32)
+    b = np.asarray(curr_image.convert("RGB"), dtype=np.float32)
+    if a.shape != b.shape:
+        b = np.asarray(
+            curr_image.convert("RGB").resize((a.shape[1], a.shape[0]), Image.Resampling.BILINEAR),
+            dtype=np.float32,
+        )
+    diff = b - a
+    pos = np.maximum(diff, 0.0).mean(axis=-1)
+    neg = np.maximum(-diff, 0.0).mean(axis=-1)
+    mag = np.abs(diff).mean(axis=-1)
+    energy = float(mag.mean() / 255.0)
+    rgb = np.clip(np.stack([pos, mag, neg], axis=-1) * gain, 0.0, 255.0).astype(np.uint8)
+    return Image.fromarray(rgb), energy
+
+
+def embed_look_and_motion(
+    embedder: Embedder,
+    frames: Sequence[Image.Image],
+    *,
+    motion_weight: float = 0.35,
+    motion_gain: float = 2.5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Computes L2-normalized Look+Motion embeddings `(T, 2*D)` and per-step motion energies `(T,)`.
+
+    Concatenates `[sqrt(1 - w) * E_look, sqrt(w) * E_motion]` so cosine similarity decomposes
+    cleanly into `(1 - w) * look_sim + w * motion_sim` with zero cross-terms, separating living
+    dynamics from frozen crystals and static flicker in both novelty archive and Open-Endedness.
+    """
+    if not frames:
+        raise ValueError("frames must not be empty")
+    w = float(np.clip(motion_weight, 0.0, 1.0))
+    look_embs = embedder.embed_images(frames)
+    if w == 0.0:
+        return look_embs, np.zeros(len(frames), dtype=np.float32)
+
+    motion_imgs: list[Image.Image] = []
+    energies: list[float] = []
+    if len(frames) == 1:
+        black = Image.new("RGB", frames[0].size, (0, 0, 0))
+        motion_imgs.append(black)
+        energies.append(0.0)
+    else:
+        for i in range(1, len(frames)):
+            m_img, energy = make_motion_frame(frames[i - 1], frames[i], gain=motion_gain)
+            motion_imgs.append(m_img)
+            energies.append(energy)
+        # Repeat the earliest transition for t=0 so look and motion trajectories share length T.
+        motion_imgs.insert(0, motion_imgs[0])
+        energies.insert(0, energies[0])
+
+    motion_embs = embedder.embed_images(motion_imgs)
+    combined = np.concatenate(
+        [math.sqrt(1.0 - w) * look_embs, math.sqrt(w) * motion_embs], axis=-1
+    )
+    return l2_normalize(combined), np.asarray(energies, dtype=np.float32)
 
 
 @dataclass(frozen=True)

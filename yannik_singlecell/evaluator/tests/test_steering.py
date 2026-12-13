@@ -8,31 +8,50 @@ from flutterfly_eval import search_space as P
 from flutterfly_eval import steering as S
 from flutterfly_eval.archive import Archive, ArchiveEntry
 from flutterfly_eval.embedder import MockEmbedder
-from flutterfly_eval.sweep import STATUS_FILE, Sweep
+from flutterfly_eval.sweep import STATUS_FILE, TRIAL_LOG, Sweep
 
 
-def scored(i, butterfly=0.0, organism=0.0, oe=0.0, live=1000):
+def scored(i, lifeform=0.0, butterfly=0.0, organism=0.0, oe=0.0, live=1000):
     config = P.propose_config(i, []).config
     return ArchiveEntry(
-        f"exp-{i:05}", butterfly_score=butterfly, organism_score=organism, oe_score=oe,
-        live_count=live, config=config,
+        f"exp-{i:05}", lifeform_score=lifeform, lifeform_breakdown={}, butterfly_score=butterfly,
+        organism_score=organism, oe_score=oe, live_count=live, config=config,
     )  # fmt: skip
 
 
 def test_default_objective_matches_the_entry_properties():
-    entry = scored(1, butterfly=0.4, organism=0.5, oe=0.3)
-    assert S.DEFAULT_OBJECTIVE.selection_score(entry) == entry.selection_score
-    assert S.DEFAULT_OBJECTIVE.merit(entry) == entry.merit
-    assert S.DEFAULT_OBJECTIVE.rank_key({"butterfly_score": 0.4, "organism_score": 0.5})[0] == 0.7
+    entry = scored(1, lifeform=0.5, butterfly=0.4, organism=0.5, oe=0.3)
+    assert S.DEFAULT_OBJECTIVE.selection_score(entry) == entry.selection_score == 0.5
+    assert S.DEFAULT_OBJECTIVE.merit(entry) == entry.merit == pytest.approx(0.5 + 0.3 * 0.3)
+    row = {"lifeform_score": 0.5, "lifeform_breakdown": {}, "butterfly_score": 0.4}
+    assert S.DEFAULT_OBJECTIVE.rank_key(row)[0] == 0.5
+
+
+def test_entries_from_before_the_lifeform_score_keep_their_old_fitness():
+    old = ArchiveEntry("exp-00001", butterfly_score=0.4, organism_score=0.5)
+    assert old.selection_score == pytest.approx(0.7)
+    assert S.DEFAULT_OBJECTIVE.rank_key({"butterfly_score": 0.4, "organism_score": 0.5})[0] == (
+        pytest.approx(0.7)
+    )
+    # A body the finder scored 0 stays at 0: its butterfly tag must not lift it.
+    assert scored(2, butterfly=0.4, organism=0.5).selection_score == 0.0
 
 
 def test_objectives_rank_differently():
-    wings, blob, restless = scored(1, butterfly=0.9), scored(2, organism=0.8), scored(3, oe=0.4)
+    body = scored(1, lifeform=0.6)
+    wings = scored(2, lifeform=0.3, butterfly=0.5)
+    blob = scored(3, organism=0.9)
+    restless = scored(4, oe=0.3)
     best = {
-        name: max((wings, blob, restless), key=objective.merit).exp_id
+        name: max((body, wings, blob, restless), key=objective.merit).exp_id
         for name, objective in S.OBJECTIVES.items()
     }
-    assert best == {"butterfly": wings.exp_id, "organism": blob.exp_id, "open_ended": restless.exp_id}
+    assert best == {
+        "lifeform": body.exp_id,
+        "butterfly": wings.exp_id,
+        "organism": blob.exp_id,
+        "open_ended": restless.exp_id,
+    }
 
 
 def test_parse_steering():
@@ -48,7 +67,11 @@ def test_parse_steering():
             "pop_goal": 0,
         }
     )
-    assert steering.objective == S.Objective("organism", butterfly=0.2, organism=1.0)
+    assert steering.objective == S.Objective(
+        "organism", lifeform=0.0, butterfly=0.2, organism=1.0, oe_share=0.4
+    )
+    # A custom objective from before the lifeform score keeps its meaning.
+    assert S.parse_objective({"name": "custom", "butterfly": 1.0, "organism": 0.6}).lifeform == 0.0
     assert steering.parents == ("exp-00002",)  # deduplicated, and a banned entry is no parent
     assert steering.boost == {"exp-00003": 0.5}
     assert steering.pop_goal is None
@@ -62,6 +85,7 @@ def test_parse_steering():
     [
         [],
         {"objective": {"butterfly": -1}},
+        {"objective": {"lifeform": 11}},
         {"objective": {"oe_share": 2}},
         {"parents": "exp-00001"},
         {"boost": {"exp-00001": 99}},
@@ -103,7 +127,7 @@ def test_steering_file_keeps_the_last_good_state(tmp_path):
 
 
 def test_pinned_parents_boosts_and_goal_steer_proposals(tmp_path):
-    entries = [scored(i, butterfly=i / 10) for i in range(1, 9)]
+    entries = [scored(i, lifeform=i / 10) for i in range(1, 9)]
     pinned = [entries[0]]
     children = [P.propose_config(i, entries, pinned=pinned, explore_fraction=0.0) for i in range(1, 30)]
     # Also inside the initial exploration phase, every child descends from the pinned entry.
@@ -133,7 +157,7 @@ def test_sweep_follows_steer_json(tmp_path):
     config, sim = sweep_config(tmp_path, trials=12), FakeSim()
     Sweep(config, sim, MockEmbedder()).run()
     data = check_files(config)
-    assert data["objective"]["name"] == "butterfly"
+    assert data["objective"]["name"] == "lifeform"
     status = json.loads((config.archive_dir / STATUS_FILE).read_text())
     assert (status["state"], status["finished"], status["running"]) == ("finished", 12, [])
 
@@ -157,8 +181,10 @@ def test_sweep_follows_steer_json(tmp_path):
     assert data["objective"]["name"] == "organism"
     assert by_id[banned]["status"] == "retired"
     assert all(c["ambient_energy"] == 0.0006 and c["oasis_power"] == 0.006 for c in sim.configs)
-    new = [e for e in data["entries"] if int(e["exp_id"][4:]) > 12]
-    assert new and all(e["parent_exp_id"] == parent for e in new)
+    # `trials.jsonl` also lists the trials that were rejected or stopped early.
+    rows = [json.loads(line) for line in (config.archive_dir / TRIAL_LOG).read_text().splitlines()]
+    new = [row for row in rows if int(row["exp_id"][4:]) > 12]
+    assert len(new) == 12 and all(row["parent_exp_id"] == parent for row in new)
 
 
 def test_population_range_keeps_trials_out_of_the_archive(tmp_path):

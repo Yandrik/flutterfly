@@ -19,75 +19,113 @@ log = logging.getLogger(__name__)
 STEER_FILE = "steer.json"
 OE_MERIT_SCALE = 1.8
 ORGANISM_MERIT_WEIGHT = 0.60
+#: Open-endedness a lifeform objective adds to the lifeform score in the niche merit.
+OE_LIFEFORM_WEIGHT = 0.30
 MAX_WEIGHT = 10.0
 MAX_BOOST = 5.0
+WEIGHTS = ("lifeform", "butterfly", "organism", "oe")
 
 
-def _scores(entry: object) -> tuple[float, float, float]:
-    """`(butterfly, organism, oe)` of an `ArchiveEntry` or of its JSON row."""
+def _scores(entry: object) -> tuple[float, float, float, float]:
+    """`(lifeform, butterfly, organism, oe)` of an `ArchiveEntry` or of its JSON row.
+
+    An entry from before the lifeform score (no `lifeform_breakdown`) stands in with its old
+    fitness `butterfly + 0.6 * organism`, so that an old archive keeps its order.
+    """
     if isinstance(entry, Mapping):
-        return tuple(  # type: ignore[return-value]
+        lifeform, butterfly, organism, oe = (
             float(entry.get(key, 0.0) or 0.0)
-            for key in ("butterfly_score", "organism_score", "oe_score")
+            for key in ("lifeform_score", "butterfly_score", "organism_score", "oe_score")
         )
-    return entry.butterfly_score, entry.organism_score, entry.oe_score  # type: ignore[attr-defined]
+        scored = entry.get("lifeform_breakdown") is not None
+    else:
+        lifeform, butterfly, organism, oe = (
+            entry.lifeform_score,  # type: ignore[attr-defined]
+            entry.butterfly_score,  # type: ignore[attr-defined]
+            entry.organism_score,  # type: ignore[attr-defined]
+            entry.oe_score,  # type: ignore[attr-defined]
+        )
+        scored = entry.lifeform_breakdown is not None  # type: ignore[attr-defined]
+    if not scored and lifeform <= 0.0:
+        lifeform = butterfly + ORGANISM_MERIT_WEIGHT * organism
+    return lifeform, butterfly, organism, oe
 
 
 @dataclass(frozen=True)
 class Objective:
-    """`selection = butterfly * B + organism * O`; `merit = max(selection, oe * OE)`."""
+    """`selection = lifeform * L + butterfly * B + organism * O`.
 
-    name: str = "butterfly"
-    butterfly: float = 1.0
-    organism: float = ORGANISM_MERIT_WEIGHT
+    `merit = max(selection + 0.3 * L * oe, oe * OE)`: what decides who holds a niche.
+
+    The butterfly score is a tag on lifeforms: it is 0 for anything that fails as a lifeform, so
+    a butterfly weight only ever chooses among lifeforms.
+    """
+
+    name: str = "lifeform"
+    lifeform: float = 1.0
+    butterfly: float = 0.0
+    #: The older score of clean isolated organisms in void.
+    organism: float = 0.0
     #: Scale of open-endedness in the merit that decides who holds a niche.
     oe: float = OE_MERIT_SCALE
     #: Share of parent tournaments decided by open-endedness instead of the selection score.
-    oe_share: float = 0.4
+    oe_share: float = 0.25
 
     def __post_init__(self) -> None:
-        for key in ("butterfly", "organism", "oe"):
+        for key in WEIGHTS:
             value = getattr(self, key)
             if not (math.isfinite(value) and 0.0 <= value <= MAX_WEIGHT):
                 raise ValueError(f"objective {key} must be within 0..{MAX_WEIGHT:g}, got {value!r}")
         if not (math.isfinite(self.oe_share) and 0.0 <= self.oe_share <= 1.0):
             raise ValueError(f"objective oe_share must be within 0..1, got {self.oe_share!r}")
 
-    def selection(self, butterfly: float, organism: float) -> float:
-        return self.butterfly * butterfly + self.organism * organism
+    def selection(self, lifeform: float, butterfly: float, organism: float) -> float:
+        return self.lifeform * lifeform + self.butterfly * butterfly + self.organism * organism
 
     def selection_score(self, entry: object) -> float:
-        butterfly, organism, _ = _scores(entry)
-        return self.selection(butterfly, organism)
+        lifeform, butterfly, organism, _ = _scores(entry)
+        return self.selection(lifeform, butterfly, organism)
 
     def merit(self, entry: object) -> float:
-        return max(self.selection_score(entry), self.oe * _scores(entry)[2])
+        lifeform, butterfly, organism, oe = _scores(entry)
+        selection = self.selection(lifeform, butterfly, organism)
+        return max(selection + OE_LIFEFORM_WEIGHT * self.lifeform * oe, self.oe * oe)
 
-    def rank_key(self, entry: object) -> tuple[float, float, float, float]:
-        butterfly, organism, oe = _scores(entry)
-        return (self.selection(butterfly, organism), butterfly, organism, oe)
+    def rank_key(self, entry: object) -> tuple[float, float, float, float, float]:
+        lifeform, butterfly, organism, oe = _scores(entry)
+        return (self.selection(lifeform, butterfly, organism), lifeform, butterfly, organism, oe)
 
 
 DEFAULT_OBJECTIVE = Objective()
 OBJECTIVES: dict[str, Objective] = {
-    "butterfly": DEFAULT_OBJECTIVE,
-    # Clean isolated organisms of any shape.
-    "organism": Objective("organism", butterfly=0.0, organism=1.0),
-    # Worlds that keep changing; organism quality only breaks ties between quiet ones.
-    "open_ended": Objective("open_ended", butterfly=0.0, organism=0.3, oe=3.0, oe_share=0.8),
+    # Coherent, persistent, structured bodies of any shape.
+    "lifeform": DEFAULT_OBJECTIVE,
+    # Lifeforms first, then wings.
+    "butterfly": Objective("butterfly", lifeform=0.6, butterfly=1.0, oe_share=0.4),
+    # Clean isolated organisms in void, as scored before the lifeform finder.
+    "organism": Objective("organism", lifeform=0.0, organism=1.0, oe_share=0.4),
+    # Worlds that keep changing; lifeform quality only breaks ties between quiet ones.
+    "open_ended": Objective("open_ended", lifeform=0.3, oe=3.0, oe_share=0.8),
 }
 
 
+_CUSTOM_BASE = Objective("custom", lifeform=0.0)
+
+
 def parse_objective(data: object) -> Objective:
-    """A preset name, or `{"name": ..., "butterfly": ..., ...}` on top of that preset."""
+    """A preset name, or `{"name": ..., "lifeform": ..., ...}` on top of that preset.
+
+    A name that is no preset starts from weights of 0, so that the weights of a custom objective
+    written before the lifeform score keep their meaning.
+    """
     if isinstance(data, str):
         data = {"name": data}
     if not isinstance(data, Mapping):
         raise ValueError(f"objective must be a name or an object, got {data!r}")
     name = str(data.get("name", "custom"))
-    base = OBJECTIVES.get(name, DEFAULT_OBJECTIVE)
+    base = OBJECTIVES.get(name, _CUSTOM_BASE)
     weights = {}
-    for key in ("butterfly", "organism", "oe", "oe_share"):
+    for key in (*WEIGHTS, "oe_share"):
         value = data.get(key, getattr(base, key))
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"objective {key} must be a number, got {value!r}")

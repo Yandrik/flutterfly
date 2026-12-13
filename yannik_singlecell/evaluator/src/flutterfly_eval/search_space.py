@@ -9,10 +9,13 @@ import random
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from pathlib import Path
+
 import numpy as np
 from scipy.stats import qmc
 
 from .archive import ArchiveEntry
+from .sim import read_container_meta
 from .steering import DEFAULT_OBJECTIVE, Objective
 
 # Fields that are not listed here keep the defaults of `SimConfig::search_default()`, which serde
@@ -215,13 +218,37 @@ PARAMS: tuple[Param, ...] = (
 )
 
 
-def validate_sim_override(key: str, value: object) -> object:
-    """Validates and normalizes a single `SimConfig` override against `config.rs`."""
+def _validate_extra_json_value(key: str, value: object) -> object:
+    """Validates unknown/extended `SimConfig` field values (e.g. Approach A/B/C knobs)."""
+    if isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{key} must be a finite number, got {value!r}")
+        return value
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return [_validate_extra_json_value(key, item) for item in value]
+    if isinstance(value, Mapping):
+        return {str(k): _validate_extra_json_value(f"{key}.{k}", v) for k, v in value.items()}
+    raise ValueError(f"{key} must be a finite JSON value, got {value!r}")
+
+
+def validate_sim_override(
+    key: str, value: object, *, allow_unknown: bool = True
+) -> object:
+    """Validates and normalizes a single `SimConfig` override against `config.rs`.
+
+    When `allow_unknown=True` (default), extra `SimConfig` fields introduced by experimental
+    physics variants (e.g., Approaches A/B/C) are accepted as long as they are finite JSON values.
+    Pass `allow_unknown=False` (or `SearchSpace(strict_schema=True)`) to reject unknown keys.
+    """
     if key in _MANAGED_FIELDS:
         hint = "use --seed instead" if key == "seed" else "assigned per trial"
         raise ValueError(f"{key!r} cannot be overridden ({hint})")
     if key not in SIM_CONFIG_FIELDS:
-        raise ValueError(f"unknown SimConfig field {key!r}")
+        if not allow_unknown:
+            raise ValueError(f"unknown SimConfig field {key!r}")
+        return _validate_extra_json_value(key, value)
     if key in _ENUM_FIELDS:
         allowed = _ENUM_FIELDS[key]
         if not isinstance(value, str) or value not in allowed:
@@ -276,7 +303,7 @@ def network_shape(config: Mapping[str, object]) -> tuple[int, int]:
     return hidden, int(config.get("rnn_fan_in", 0)) or min(hidden, DEFAULT_FAN_IN)
 
 
-def parse_override(text: str) -> tuple[str, object]:
+def parse_override(text: str, *, allow_unknown: bool = True) -> tuple[str, object]:
     """Parses `KEY=VALUE` from `--set`, accepting JSON values or bare strings."""
     if "=" not in text:
         raise ValueError(f"expected KEY=VALUE, got {text!r}")
@@ -288,7 +315,39 @@ def parse_override(text: str) -> tuple[str, object]:
         value: object = json.loads(raw)
     except json.JSONDecodeError:
         value = raw
-    return key, validate_sim_override(key, value)
+    return key, validate_sim_override(key, value, allow_unknown=allow_unknown)
+
+
+def load_preset_config(path: str | Path) -> dict:
+    """Loads a `SimConfig` dictionary from a JSON file or `.flf` checkpoint header."""
+    p = Path(path)
+    if p.suffix.lower() == ".flf":
+        meta = read_container_meta(p)
+        if "config" not in meta or not isinstance(meta["config"], dict):
+            raise ValueError(f"{p}: checkpoint header contains no config dict")
+        return copy.deepcopy(meta["config"])
+    data = json.loads(p.read_text())
+    if not isinstance(data, dict):
+        raise ValueError(f"{p}: preset JSON must be an object")
+    return data
+
+
+def load_preset_overrides(
+    path: str | Path, *, allow_unknown: bool = True
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Splits a preset JSON or `.flf` config into `(structural_fields, overrides)`."""
+    raw = load_preset_config(path)
+    structural: dict[str, object] = {}
+    overrides: dict[str, object] = {}
+    for key, value in raw.items():
+        if key in _MANAGED_FIELDS:
+            continue
+        cleaned = validate_sim_override(key, value, allow_unknown=allow_unknown)
+        if key in _STRUCTURAL_FIELDS:
+            structural[key] = cleaned
+        else:
+            overrides[key] = cleaned
+    return structural, overrides
 
 
 @dataclass(frozen=True)
@@ -305,6 +364,8 @@ class SearchSpace:
     clonal_founders: int = CLONAL_FOUNDERS
     #: Fixed `SimConfig` overrides pinned across Sobol exploration and elite mutation.
     overrides: Mapping[str, object] = field(default_factory=dict)
+    #: When False (default), unknown `SimConfig` keys (e.g. Approach A/B/C knobs) pass through.
+    strict_schema: bool = False
 
     def __post_init__(self) -> None:
         validate_sim_override("grid_size", self.grid_size)
@@ -334,7 +395,9 @@ class SearchSpace:
         for key, value in self.overrides.items():
             if key in _STRUCTURAL_FIELDS:
                 raise ValueError(f"set {key} directly on SearchSpace rather than in overrides")
-            cleaned[key] = validate_sim_override(key, value)
+            cleaned[key] = validate_sim_override(
+                key, value, allow_unknown=not self.strict_schema
+            )
         hidden, fan_in = network_shape(cleaned)
         if fan_in > hidden:
             raise ValueError(f"rnn_fan_in ({fan_in}) cannot exceed rnn_hidden ({hidden})")
@@ -356,8 +419,12 @@ class Proposal:
     generation: int
     parent_exp_id: str | None
     config: dict
-    #: The parent's genome bank should seed this run, if it exists.
+    #: The parent's (or merged) genome bank should seed this run, if it exists.
     inherit_genomes: bool = False
+    #: Adjacent-niche partner experiment IDs for DNA merging.
+    partner_exp_ids: tuple[str, ...] = ()
+    #: DNA seeding mode: "none", "inherit", "hungarian_crossover", or "symbiotic_merge".
+    dna_merge_op: str = "none"
 
 
 def finalize_config(
@@ -471,9 +538,10 @@ def select_parent(
 ) -> ArchiveEntry:
     """Tournament of three among the leaders of one score.
 
-    The score is the objective's selection score (organism/butterfly 60% of the time by default)
-    or else open-endedness. `score` replaces the selection score, e.g. `Archive.selection_of`,
-    which adds manual boosts and the population goal.
+    The score is the objective's selection score (by default the lifeform score, 75% of the
+    time) or else open-endedness. The butterfly score selects a parent only under an objective
+    that weighs it. `score` replaces the selection score, e.g. `Archive.selection_of`, which adds
+    manual boosts and the population goal.
 
     Shuffles before sorting so equal-score plateaus (e.g. early zero-score soup) sample uniformly
     instead of starving newer runs in favor of the oldest archive entries.
@@ -488,6 +556,80 @@ def select_parent(
     return max(rng.sample(leaders, min(3, len(leaders))), key=key)
 
 
+def find_adjacent_neighbors(
+    parent: ArchiveEntry,
+    active: list[ArchiveEntry],
+    embeddings: np.ndarray | None,
+    *,
+    max_neighbors: int = 3,
+    min_distance: float = 0.002,
+) -> list[ArchiveEntry]:
+    """Finds the nearest distinct active neighbors of `parent` with matching network shape.
+
+    Uses cosine distance in archive Look+Motion embedding space when `embeddings` is supplied,
+    preferring nearby 'adjacent-idea' niches that have viable organisms to merge.
+    """
+    parent_shape = network_shape(parent.config)
+    parent_idx = next((i for i, e in enumerate(active) if e.exp_id == parent.exp_id), None)
+    compatible = [
+        (i, e)
+        for i, e in enumerate(active)
+        if e.exp_id != parent.exp_id and network_shape(e.config) == parent_shape
+    ]
+    if not compatible:
+        return []
+
+    if embeddings is not None and parent_idx is not None and len(embeddings) == len(active):
+        p_emb = embeddings[parent_idx]
+        scored: list[tuple[float, ArchiveEntry]] = []
+        for idx, entry in compatible:
+            dist = float(1.0 - np.dot(p_emb, embeddings[idx]))
+            if dist >= min_distance:
+                # Gently favor neighbors that actually have a tracked organism when distances are close.
+                bonus = 0.0 if entry.best_roi is not None else 0.12
+                scored.append((dist + bonus, entry))
+        if not scored:
+            scored = [
+                (float(1.0 - np.dot(p_emb, embeddings[idx])), entry) for idx, entry in compatible
+            ]
+        scored.sort(key=lambda item: item[0])
+        return [e for _, e in scored[:max_neighbors]]
+
+    # Fallback when embeddings are unavailable: prefer entries with organisms by merit proximity.
+    compatible.sort(
+        key=lambda item: (item[1].best_roi is None, abs(item[1].selection_score - parent.selection_score))
+    )
+    return [e for _, e in compatible[:max_neighbors]]
+
+
+def blend_configs(
+    cfg_a: dict, cfg_b: dict, rng: random.Random, space: SearchSpace = DEFAULT_SPACE
+) -> dict:
+    """Blends 1-3 free continuous physics levers between two adjacent-niche parents."""
+    out = copy.deepcopy(cfg_a)
+    continuous = [
+        p
+        for p in space.params
+        if not p.discrete
+        and p.name not in space.overrides
+        and p.name in cfg_a
+        and p.name in cfg_b
+        and not (p.name == "target_pop" and space.min_target_pop == space.max_target_pop)
+    ]
+    if not continuous:
+        return out
+    k = min(len(continuous), rng.randint(1, 3))
+    for param in rng.sample(continuous, k):
+        try:
+            ua = min(max(param.encode(cfg_a[param.name]), 0.0), 1.0)
+            ub = min(max(param.encode(cfg_b[param.name]), 0.0), 1.0)
+        except ValueError:
+            continue
+        t = rng.uniform(0.3, 0.7)
+        out[param.name] = param.decode((1.0 - t) * ua + t * ub)
+    return out
+
+
 def propose_config(
     index: int,
     active: list[ArchiveEntry],
@@ -496,13 +638,15 @@ def propose_config(
     explore_trials: int = 32,
     explore_fraction: float = 0.2,
     min_parents: int = 4,
+    merge_fraction: float = 0.35,
+    embeddings: np.ndarray | None = None,
     space: SearchSpace = DEFAULT_SPACE,
     objective: Objective = DEFAULT_OBJECTIVE,
     score: Callable[[ArchiveEntry], float] | None = None,
     pinned: Sequence[ArchiveEntry] = (),
     mutation_strength: float = 0.15,
 ) -> Proposal:
-    """Trial number `index`: Sobol exploration first, then mostly mutations of archive elites.
+    """Trial number `index`: Sobol exploration, elite mutation, and adjacent-idea DNA merges.
 
     While `pinned` holds entries, every mutation descends from one of them, also during the
     initial exploration phase; `explore_fraction` of the trials still explore.
@@ -525,10 +669,50 @@ def propose_config(
         parent = rng.choice(list(pinned))
     else:
         parent = select_parent(active, rng, objective=objective, score=score)
-    raw = mutate(parent.config, rng, strength=mutation_strength, space=space)
+    # Draw DNA operator choices up-front so RNG stream stays stable across resumed sweeps.
+    dna_roll = rng.random()
+    merge_kind_roll = rng.random()
+    symbiotic_k = rng.randint(1, 3)
+
+    neighbors = find_adjacent_neighbors(parent, active, embeddings, max_neighbors=3)
+    base_raw = parent.config
+    partners: tuple[str, ...] = ()
+    dna_merge_op = "none"
+
+    if dna_roll < merge_fraction and neighbors:
+        if merge_kind_roll < 0.5:
+            partner = neighbors[0]
+            partners = (partner.exp_id,)
+            dna_merge_op = "hungarian_crossover"
+            base_raw = blend_configs(parent.config, partner.config, rng, space=space)
+        else:
+            chosen = neighbors[: min(symbiotic_k, len(neighbors))]
+            partners = tuple(e.exp_id for e in chosen)
+            dna_merge_op = "symbiotic_merge"
+    elif dna_roll < 0.75:
+        dna_merge_op = "inherit"
+
+    raw = mutate(base_raw, rng, strength=mutation_strength, space=space)
     generation = parent.generation + 1
-    # Evaluate the draw first: it must not depend on the parent, or resumed sweeps would diverge.
-    inherit = rng.random() < 0.7 and network_shape(raw) == network_shape(parent.config)
-    name = f"g{generation}_{raw['init_mode']}_{raw['sensor_frame']}"
+    same_shape = network_shape(raw) == network_shape(parent.config)
+    if not same_shape:
+        dna_merge_op = "none"
+        partners = ()
+    inherit = dna_merge_op != "none"
+    tag = {
+        "hungarian_crossover": "xover",
+        "symbiotic_merge": "symb",
+        "inherit": raw["init_mode"],
+        "none": raw["init_mode"],
+    }[dna_merge_op]
+    name = f"g{generation}_{tag}_{raw['sensor_frame']}"
     config = finalize_config(raw, name=name, seed=seed, genome_seeded=inherit, space=space)
-    return Proposal(exp_id, generation, parent.exp_id, config, inherit)
+    return Proposal(
+        exp_id=exp_id,
+        generation=generation,
+        parent_exp_id=parent.exp_id,
+        config=config,
+        inherit_genomes=inherit,
+        partner_exp_ids=partners,
+        dna_merge_op=dna_merge_op,
+    )

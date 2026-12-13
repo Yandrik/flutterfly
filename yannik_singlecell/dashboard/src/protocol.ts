@@ -122,6 +122,13 @@ export interface ArchiveEntry {
   shader_hash: string;
   pc1: number;
   pc2: number;
+  /** How much of a coherent, persistent, structured body the best organism is. Absent in archives from before it. */
+  lifeform_score?: number;
+  lifeform_breakdown?: Record<string, unknown> | null;
+  /** Entries whose DNA founded this run, and how it was combined. */
+  dna_parents?: string[];
+  dna_merge_op?: string | null;
+  /** A tag on lifeforms: 0 for anything that fails as a lifeform. */
   butterfly_score: number;
   organism_score?: number;
   target_sim: number;
@@ -171,6 +178,7 @@ export interface ArchiveResponse {
 /** Weights of what a sweep optimizes; a preset name alone stands for that preset's weights. */
 export interface ObjectiveSpec {
   name: string;
+  lifeform?: number;
   butterfly?: number;
   organism?: number;
   oe?: number;

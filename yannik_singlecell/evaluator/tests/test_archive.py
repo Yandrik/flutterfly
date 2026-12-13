@@ -11,7 +11,7 @@ SCHEMA = """exp_id generation parent_exp_id status preset_name seed tick grid_si
 shader_hash pc1 pc2 butterfly_score organism_score target_sim target_cal target_z symmetry_score
 oe_score oe_trend oe_lag oe_pop oe_self live_count target_pop field_gini mean_speed roi_count
 best_roi thumb_url best_crop_url motion_strip_url checkpoint_id config vlm_caption
-created_unix_ms""".split()
+created_unix_ms lifeform_score lifeform_breakdown dna_parents dna_merge_op""".split()
 
 
 def at(angle):
@@ -331,3 +331,41 @@ def test_motion_strip():
     short = np.asarray(A.compose_motion_strip(frames[:2], [1, 2]))
     assert (short[:, 800:] == A.BACKGROUND).all()
     assert short[100:300, 450:700].max() > 200
+
+
+def _lifeform_entry(exp_id: str, lifeform: float, *, target_cal: float = 0.9, frames: int = 4):
+    """An entry as the sweep writes it: a best ROI with a lifeform breakdown and butterfly inputs."""
+    return A.ArchiveEntry(
+        exp_id,
+        target_cal=target_cal,
+        symmetry_score=0.6,
+        lifeform_score=lifeform,
+        lifeform_breakdown={"lifeform_score": lifeform},
+        best_roi={
+            "score": 0.8, "crop_isolation": 1.0, "raw_symmetry": 0.6,
+            "lifeform_score": lifeform, "butterfly_frames": frames,
+        },
+    )  # fmt: skip
+
+
+def test_butterfly_is_a_tag_on_lifeforms_and_never_buys_admission(tmp_path):
+    archive = A.Archive(tmp_path, "mock")
+    looker = _lifeform_entry("exp-00001", 0.30)  # a lifeform that also looks like a butterfly
+    plain = _lifeform_entry("exp-00002", 0.30, target_cal=-0.5)
+    failed = _lifeform_entry("exp-00003", 0.04)  # looks like one, but is no lifeform
+    glimpse = _lifeform_entry("exp-00004", 0.30, frames=2)  # seen in two snapshots only
+    for entry in (looker, plain, failed, glimpse):
+        archive.rescore(entry)
+
+    assert looker.butterfly_score > 0.7 > plain.butterfly_score
+    assert failed.butterfly_score == 0.0 and glimpse.butterfly_score == 0.0
+    # Same lifeform score: same fitness for parent selection, same merit for admission.
+    assert looker.selection_score == plain.selection_score == 0.30
+    assert looker.merit == plain.merit
+    assert failed.merit < plain.merit
+    # The tag still orders the butterfly leaderboard, and breaks exact ties on the main one.
+    assert A.butterfly_rank_key(looker) > A.butterfly_rank_key(plain)
+    assert A.entry_rank_key(looker) > A.entry_rank_key(plain)
+    better = _lifeform_entry("exp-00005", 0.31, target_cal=-0.5)
+    archive.rescore(better)
+    assert A.entry_rank_key(better) > A.entry_rank_key(looker)

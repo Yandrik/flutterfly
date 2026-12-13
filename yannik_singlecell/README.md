@@ -176,7 +176,7 @@ The Discovery Atlas has a **Sweep** tab that starts, stops and steers sweeps on 
 
 - **New sweep**: trials, GPUs, workers per GPU, world size preset, `--fast`, and whether the live worlds on those GPUs pause meanwhile. *Stop* ends it like Ctrl-C; it can be continued later.
 - **Steering** is saved as `steer.json` in the archive folder and read before every trial, so it applies to trials that start from then on and to later sweeps:
-  - *Optimize for*: `butterfly` (the default), `organism`, `open_ended`, or custom weights. `selection = butterfly·B + organism·O` chooses parents, `merit = max(selection, oe·OE)` decides who holds a niche. A CLI sweep takes `--objective NAME`; an objective in `steer.json` wins.
+  - *Optimize for*: `lifeform` (the default), `butterfly`, `organism`, `open_ended`, or custom weights. `selection = lifeform·L + butterfly·B + organism·O` chooses parents, `merit = max(selection + 0.3·L·oe, oe·OE)` decides who holds a niche. The butterfly score is a tag on lifeforms: it is 0 for a body that fails as a lifeform. A CLI sweep takes `--objective NAME`; an objective in `steer.json` wins.
   - *Resources*: 0 (almost no nutrients) to 100 (abundant) pins `ambient_energy` and `oasis_power` on a log scale; 50 is the simulator default.
   - *Live population*: a minimum and maximum (worlds ending outside are not archived) and a goal (merit halves at ½× or 2× the goal).
   - *Exploration* and *mutation strength* of the search.
