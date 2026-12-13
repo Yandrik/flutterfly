@@ -16,7 +16,7 @@ const resetProtectedKeys=['initial_weight_percent','founder_memory_percent','ene
 // randomization is a different operation.
 const genomeKeys=new Set(['initial_weight_percent','founder_memory_percent','genome_groups','founder_mode','controller_mode','mutation_budget','mutation_rate','mutation_step','trait_mutation','daughter_noise']);
 // Ordinary ecology switches are not debug/ABI switches. Global draws sample
-// those as well, but retain the genome, structural controls and lifecycle regime.
+// those as well, but retain the genome and structural controls.
 const ordinarySwitches=new Set(['energy_gated_turnover','population_pi','resource_thermostat','effort_metabolism','quorum_metabolism','corpse_field','relative_sensing','bilateral_sensing','brain_period']);
 const protectedKeys=resetProtectedKeys.filter(k=>!ordinarySwitches.has(k));
 const experimentalKeys=new Set(['food_particles','predation','energy_gated_turnover','relative_sensing','effort_metabolism','quorum_metabolism','corpse_field','bilateral_sensing','resource_thermostat','population_pi']);
@@ -75,7 +75,6 @@ function requiresTurnover(c){return !!(c.resource_thermostat||c.population_pi||c
 function privateFits(c){const h=c.hidden_size,p=h*(51+h+1)+18*(h+1)+(c.developmental_controller?17*h+24*(h+1)+832:0);return c.capacity*(p+4)*4<=512e6;}
 function randomPolicy(key,c,categoryId=null,global=false){
  if(global&&genomeKeys.has(key))return 'Genome protected by global randomization';
- if(global&&key==='turnover_rate'&&!c.turnover_rate)return 'Energy selection regime (fixed)';
  if(categoryId==='population'&&localPopulation.has(key)){
   if(key==='controller_mode'&&(c.target_mode>=2||c.cohort_percent))return 'Locked by custom bank or intervention';
   if(key==='controller_mode'&&c.controller_mode===1&&!privateFits(c))return 'Private genomes exceed exploration memory budget';
@@ -98,8 +97,8 @@ function randomPolicy(key,c,categoryId=null,global=false){
  if(categoryId==='energy'&&key==='resource_thermostat')return c.native_fields&&c.turnover_rate?'Randomized':'Requires regulated native fields';
  if(categoryId==='genomes'&&['genome_groups','initial_weight_percent','founder_memory_percent'].includes(key))return 'Randomized';
  if(categoryId==='genomes'&&key==='founder_mode')return 'Legacy founder control (excluded)';
- if(categoryId==='population'&&key==='turnover_rate')return requiresTurnover(c)?'Randomized (regulated ecology required)':'Randomized';
- if(categoryId==='population'&&key==='immigration_period'&&(c.turnover_rate||c.controller_mode===1||c.target_mode>=2))return global?'Preserved with turnover or frozen inheritance':'Required off with turnover or frozen inheritance';
+ if(categoryId==='population'&&key==='turnover_rate')return !global&&requiresTurnover(c)?'Randomized (regulated ecology required)':'Randomized';
+ if(categoryId==='population'&&key==='immigration_period'&&(c.turnover_rate||c.controller_mode===1||c.target_mode>=2))return 'Required off with turnover or frozen inheritance';
  const why=policy(key,c);
  if((latentKeys.has(key)&&why.startsWith('Inactive'))||(key==='initial_nutrient'&&why.startsWith('Legacy')))return 'Randomized (stored): '+why;
  return why;
@@ -114,22 +113,25 @@ function randomize(c,catalog,categoryId=null,schema={},next=entropy){
   // Dependent values must agree with the randomly selected mode. This is
   // category-local, and no other category is rewritten as a side effect.
   let forced;
-  if(scope==='population'&&!global&&key==='immigration_period'&&(out.turnover_rate||out.controller_mode===1||out.target_mode>=2))forced=0;
+  if(scope==='population'&&key==='immigration_period'&&(out.turnover_rate||out.controller_mode===1||out.target_mode>=2))forced=0;
+  if(global&&['population_pi','resource_thermostat'].includes(key)&&(!out.native_fields||!out.turnover_rate))forced=0;
   if(scope==='metabolism'&&key==='donation'&&out.corpse_field)forced=0;
-  if(scope==='metabolism'&&key==='quorum_eta_percent'&&out.quorum_metabolism&&(out.food_particles||out.predation||!out.turnover_rate))forced=100;
+  if(scope==='metabolism'&&key==='quorum_eta_percent'&&(out.quorum_metabolism&&(out.food_particles||out.predation)||global&&!out.turnover_rate))forced=100;
   if(scope==='fields'&&key==='flow_relax_percent'&&out.medium_flow!==2)forced=0;
   if(forced!==undefined){if(out[key]!==forced){out[key]=forced;sampled.push(key);}else skipped[key]=why;return;}
   if(!why.startsWith('Randomized')||!schema[key]){skipped[key]=why;return;}
   const [type,lo,hi]=schema[key];let value;
-  if(categoryId==='population'&&key==='turnover_rate'&&!requiresTurnover(out))value=occasionallyOff(.006,.022,next);
+  if(scope==='population'&&key==='turnover_rate'&&(global||!requiresTurnover(out)))value=occasionallyOff(.006,.022,next);
   else value=samplers[key](out,next);
   value=Math.max(lo,Math.min(hi,type==='int'?Math.round(value):Math.round(value*1000000)/1000000));
   // Avoid the invalid interval (-1,0) for mutation budget. Preserve a legal
   // conservative energy cap even if the category has switched other options.
   out[key]=value;sampled.push(key);
  }
- for(const k of catalog.categories){
-  if(categoryId!==null?k.id!==categoryId:k.independent)continue;
+ // Choose the lifecycle before its dependent resource and population feedback.
+ const categories=categoryId===null?[...catalog.categories.filter(k=>k.id==='population'),...catalog.categories.filter(k=>k.id!=='population')]:catalog.categories;
+ for(const k of categories){
+  if(categoryId!==null?k.id!==categoryId:k.independent||k.id==='genomes')continue;
   if(k.id==='genomes'){
    const eligible=k.profiles.filter(p=>p.randomizable&&p.values.founder_mode===0&&p.values.genome_groups<=c.initial&&(p.values.genome_groups>0||c.target_mode<2&&privateFits(c))&&!(p.values.genome_groups&&c.controller_mode===1&&c.immigration_period)&&(c.target_mode<2||(p.values.genome_groups>0&&(c.target_mode!==2||p.values.genome_groups>c.slot))));
    if(eligible.length){const p=chooseOne(eligible,next);const v=resolve(p,c.grid);out.genome_groups=v.genome_groups;out.founder_mode=v.founder_mode;delete out.cohort_percent;picks[k.id]=p.name;sampled.push('genome_groups');if(c.founder_mode!==out.founder_mode)sampled.push('founder_mode');}

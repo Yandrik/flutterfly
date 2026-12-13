@@ -69,3 +69,18 @@ section.commandbar:not(.configuration){padding:9px 10px;gap:8px}section.commandb
 #observatoryStage:has(.worlds[data-layout="compare"]),#observatoryStage:has(.worlds[data-layout="all"]){max-width:100%}
 
 .field-diagnostic{margin:5px 0 0;padding:4px 0;border:0;background:transparent}.field-diagnostic>summary{cursor:pointer;font-size:11px;color:var(--muted)}.field-diagnostic[open]{display:grid;gap:5px}.field-diagnostic button{font-size:11px;width:100%}.field-diagnostic .dock-check{white-space:normal}
+
+/* Shared help and control alignment. Keep help icons with the controls they explain. */
+.action-help{display:inline-flex;align-items:center;gap:5px;flex:0 0 auto;min-width:0;align-self:end}
+.action-help>button:not(.help-button){white-space:nowrap}
+.help-label{display:flex;align-items:center;gap:5px;min-width:0}
+.help-button,.toolbar .help-button,#appearance .help-button,#appearance .toolbar button.help-button,.toolbar button.help-button,.commandbar .help-button{box-sizing:border-box;display:inline-grid;place-items:center;flex:0 0 18px;width:18px;height:18px;min-width:18px;max-width:18px;min-height:18px;max-height:18px;align-self:center;line-height:1;padding:0;margin:0;border-radius:50%;font-size:11px}
+.commandbar .inline-help,.commandbar .preset-help .inline-help,.inline-help{padding:0;border:0;margin:0;background:transparent;min-height:0;align-self:center}
+.inline-help>summary,.commandbar details.inline-help>summary,#worldSetup details.inline-help>summary,#appearance .inline-help>summary,.environment-category .inline-help>summary{box-sizing:border-box;display:inline-grid;place-items:center;flex:0 0 18px;width:18px;height:18px;min-width:18px;max-width:18px;min-height:18px;max-height:18px;margin:0;padding:0;font-size:11px;font-weight:400;line-height:1;border-radius:50%}
+.configuration-header{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.commandbar label.check,#configuration .configuration-header label.check{display:inline-flex;flex-direction:row;align-items:center;gap:6px;min-width:0;justify-content:flex-start}
+.commandbar label.check input[type=checkbox]{width:14px;height:14px;min-width:14px;flex:0 0 14px;padding:0;margin:0}
+.configuration-header .preset-help{margin:0;padding:0;min-width:0}
+.configuration-header .preset-help:empty,.anchored-help-content{display:none!important}
+.environment-category-controls,.environment-toolbar,.world-profile{align-items:flex-end}
+.environment-category-controls>label,.environment-toolbar>label:first-child{flex:1 1 125px;min-width:125px}

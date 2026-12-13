@@ -1,8 +1,10 @@
-# FLUTTER 0.39
+# FLUTTER 0.40
 
 GPU neural-particle artificial life, deterministic counterfactual experiments and evolutionary discovery. One Rust/wgpu simulator, Python manager and browser observatory. This is not the Flutter UI toolkit.
 
-**Source integration candidate.** Feeding, predation and their new native shader tests require compilation and hardware validation. Previous native results apply to the previous build only. Existing Development remains the default; optional feeding is off.
+**Native test harness correction.** On the user’s v0.39 checkout the release build, 29 ordinary Rust tests and two targeted native feeding tests passed. Two native observation tests failed with an invalid queue. v0.39.1 isolates device requests by test case; the correction still requires a native rerun. Production code is unchanged. Existing Development remains the default; optional feeding is off. See `docs/NATIVE_TEST_HOTFIX_v0391.md`.
+
+**v0.40:** consistent global environment randomization with genome protection, aligned help controls, and independent FLUTTER intensity with brighter defaults. Global draws may switch between regulated turnover and energy-dependent survival, with compatible feedback settings. New named setups preserve the intensity; older named setups use legacy intensity 1. See `docs/OBSERVATION_v040.md`.
 
 ## Start
 
@@ -26,7 +28,7 @@ The local agent reported that `python` works on the current Windows checkout, wh
 - Population, energy reservoirs, feeding events and lifecycle history use lightweight telemetry. Detailed analysis is on demand by default. No continuous persistent recording unless requested. Runtime control files are temporary, not a fully disk-free implementation.
 - Video export renders exact ticks using a separate engine, ordered bounded stream, browser renderer, 2x supersampling and BT.709 H.264. Keep the rendering tab open. GPU contention can slow the live run. Edited live-physics runs and certain analytical overlays are not supported.
 
-Category Randomize samples ordinary settings within the selected category, including inheritance and mutation in Population & inheritance. Global Randomize preserves genomes and inheritance. Stored settings can vary even when their mechanism is inactive; advanced and incompatible settings are excluded. Undo restores the previous configuration.
+Category Randomize samples ordinary settings within the selected category, including inheritance and mutation in Population & inheritance. Global Randomize preserves genomes, inheritance, seeds, geometry and architecture while drawing all eligible non-genome fields, including the lifecycle regime. Stored settings can vary even when their mechanism is inactive; advanced and incompatible settings are excluded. Undo restores the previous configuration.
 
 ## Validate and measure
 

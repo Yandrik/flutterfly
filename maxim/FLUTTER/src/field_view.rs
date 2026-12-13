@@ -108,7 +108,17 @@ fn native_field_controls_and_projection(){
     let (cells,weights,mut fields)=initial_state(&base);let fine=(base.grid*base.grid) as usize;
     for f in &mut fields[..fine]{f.v[0]=800;f.v[2]=512;f.v[15]=128;}
     for f in &mut fields[fine..fine+fine/4]{f.v[6]=2048;}
-    let worlds=[World::new(Arc::new(Gpu::new(&adapters[index],&base)),&base,"baseline",&cells,&weights,&fields),World::new(Arc::new(Gpu::new(&adapters[index],&live)),&live,"runtime",&cells,&weights,&fields)];
+    // Baseline and runtime have different specialized pipelines. Do not request
+    // two devices from one adapter object; retain both independent instances.
+    let live_instance=wgpu::Instance::default();
+    let live_adapters=live_instance.enumerate_adapters(wgpu::Backends::all());
+    let base_adapter=adapters.get(index).expect("FLUTTER_TEST_ADAPTER out of range");
+    let live_adapter=live_adapters.get(index).expect("FLUTTER_TEST_ADAPTER out of range");
+    assert_eq!(format!("{:?}",base_adapter.get_info()),format!("{:?}",live_adapter.get_info()),"adapter changed between test instances");
+    eprintln!("field controls: {:?}",base_adapter.get_info());
+    let base_gpu=Arc::new(Gpu::new(base_adapter,&base));
+    let live_gpu=Arc::new(Gpu::new(live_adapter,&live));
+    let worlds=[World::new(base_gpu.clone(),&base,"baseline",&cells,&weights,&fields),World::new(live_gpu.clone(),&live,"runtime",&cells,&weights,&fields)];
     let project=Projection::new(&worlds[1],24);let values=project.schedule(&worlds[1],&live,24,1|4|64|32768).finish().bytes;
     for (plane,expected) in [800.0f32,512.0,512.0,128.0].iter().enumerate(){assert!(values[plane*fine*4..(plane+1)*fine*4].chunks_exact(4).all(|x|f32::from_le_bytes(x.try_into().unwrap())==*expected));}
     for tick in 0..8{submit_steps(&worlds,&[0],&base,tick,tick+1);submit_steps(&worlds,&[1],&live,tick,tick+1);}
@@ -126,14 +136,18 @@ fn native_field_controls_and_projection(){
 #[test]
 #[ignore="requires native GPU"]
 fn native_food_projection_matches_state(){
-    let adapters=wgpu::Instance::default().enumerate_adapters(wgpu::Backends::all());
     let index=std::env::var("FLUTTER_TEST_ADAPTER").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(0);
     for food in [0u32,1u32]{
         let o=Opt{grid:24,cap:129,initial:65,hidden_size:16,developmental_controller:1,food_particles:food,..Opt::default()};
         let (cells,weights,mut fields)=initial_state(&o);
         let fine=(o.grid*o.grid) as usize;
         for f in &mut fields[..fine]{f.v[0]=800;}
-        let w=World::new(Arc::new(Gpu::new(&adapters[index],&o)),&o,"food projection",&cells,&weights,&fields);
+        let instance=wgpu::Instance::default();
+        let adapters=instance.enumerate_adapters(wgpu::Backends::all());
+        let adapter=adapters.get(index).expect("FLUTTER_TEST_ADAPTER out of range");
+        eprintln!("food projection food={food}: {:?}",adapter.get_info());
+        let gpu=Arc::new(Gpu::new(adapter,&o));
+        let w=World::new(gpu.clone(),&o,"food projection",&cells,&weights,&fields);
         let mut pellets=vec![0u32;fine];
         if let Some(feed)=&w.feeding{
             for (i,p) in pellets.iter_mut().enumerate(){*p=(i as u32*37)%513;}
@@ -155,5 +169,7 @@ fn native_food_projection_matches_state(){
             }}
         }
         assert_eq!(before,w.read_cells_canonical(&o));
+        gpu.device.poll(wgpu::Maintain::Wait);
+        eprintln!("food projection case passed: food={food}");
     }
 }

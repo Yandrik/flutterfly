@@ -1,0 +1,1 @@
+PASS: horizontal 18px help at three widths, actual global controls, genome/seed preservation, lifecycle switching, undo, intensity geometry and legacy setup. Global varied: 56 rendered brightness: {'measures': [25706.176470588267, 82894.20784313725, 193549.88627450977], 'peer': True, 'kind': 'Canvas · optical fallback'}

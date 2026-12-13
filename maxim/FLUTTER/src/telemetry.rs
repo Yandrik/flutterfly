@@ -55,7 +55,6 @@ fn telemetry_shader_validates(){for feed in [false,true]{let m=naga::front::wgsl
 #[test]
 #[ignore="requires native GPU"]
 fn native_telemetry_matches_snapshot(){
-    let instance=wgpu::Instance::default();let adapters=instance.enumerate_adapters(wgpu::Backends::all());
     let index=std::env::var("FLUTTER_TEST_ADAPTER").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(0);
     for (h,dev,bank,corpse,food,predation) in [(8,0,0,0,0,0),(16,1,0,0,0,0),(16,1,1,1,0,0),(32,1,0,0,0,0),(16,1,0,1,1,1),(16,1,4,0,1,0),(8,0,0,0,0,1)]{
         let o=Opt{grid:24,initial:70,cap:129,hidden_size:h,developmental_controller:dev,genome_groups:bank,controller_mode:if bank>0{1}else{0},corpse_field:corpse,native_fields:dev,donation:0,food_particles:food,predation,..Opt::default()};
@@ -63,7 +62,14 @@ fn native_telemetry_matches_snapshot(){
         cells[0].births=u32::MAX;cells[1].births=100;cells[100].deaths=7;
         if bank==0{cells[128].immigrants=23;}
         fields[0].v[0]=i32::MAX;fields[1].v[0]=i32::MAX;fields[2].v[0]=i32::MAX;fields[3].v[15]=1234;
-        let w=World::new(Arc::new(Gpu::new(&adapters[index],&o)),&o,"telemetry",&cells,&weights,&fields);
+        // Fresh instance/adapter per device request; keep the GPU alive until all
+        // World and Reduction buffers have been dropped (reverse local drop order).
+        let instance=wgpu::Instance::default();
+        let adapters=instance.enumerate_adapters(wgpu::Backends::all());
+        let adapter=adapters.get(index).expect("FLUTTER_TEST_ADAPTER out of range");
+        eprintln!("telemetry H{h} dev={dev} bank={bank} corpse={corpse} food={food} predation={predation}: {:?}",adapter.get_info());
+        let gpu=Arc::new(Gpu::new(adapter,&o));
+        let w=World::new(gpu.clone(),&o,"telemetry",&cells,&weights,&fields);
         if let Some(feed)=&w.feeding {
             let mut state=vec![0u32;feeding::state_words(&o)];let fine=(o.grid*o.grid) as usize;
             if food!=0 {state[0]=256;state[fine-1]=4096;}
@@ -79,5 +85,7 @@ fn native_telemetry_matches_snapshot(){
         assert_eq!(totals.kills,if predation!=0{u32::MAX as u64+73}else{0});
         assert_eq!(totals.grazes,if food!=0{u32::MAX as u64+19}else{0});
         assert_eq!(before,w.read_cells_canonical(&o));
+        gpu.device.poll(wgpu::Maintain::Wait);
+        eprintln!("telemetry case passed: H{h} dev={dev} bank={bank} corpse={corpse} food={food} predation={predation}");
     }
 }

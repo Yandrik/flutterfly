@@ -2,12 +2,12 @@
 const assert=require('node:assert/strict'),E=require('../web/environments.js');
 const {catalog,configs,schema}=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
 let state=1234567;const deterministic=()=>{state=(Math.imul(state,1664525)+1013904223)>>>0;return state/4294967296;};
-const rows=[];for(const base of configs){let c=base;const seen=new Set();for(let i=0;i<120;i++){
+const rows=[],globalChanged=new Set(),globalSampled=new Set();for(const base of configs){let c=base;const seen=new Set();for(let i=0;i<120;i++){
  const next=i===0?()=>0:i===1?()=>.999999:deterministic;
  const r=E.randomize(c,catalog,null,schema,next);
  for(const k of [...E.protectedKeys,'grid','initial','capacity','seed','experiment_mode','perturb','weight_index','target_mode','slot','ticks','every'])assert.deepEqual(r.config[k],c[k],k);
- assert.equal(Boolean(r.config.turnover_rate),Boolean(c.turnover_rate));for(const key of r.sampled)assert(E.samplers[key],key);if(c.controller_mode===1||c.turnover_rate)assert.equal(r.config.immigration_period,c.immigration_period);assert(!('genomes' in r.picks));if(c.independent_steering)for(const key of ['affinity','chemotaxis','alignment_strength'])assert.equal(r.config[key],0);
- c=r.config;rows.push(c);seen.add(JSON.stringify(c));
+ if(!r.config.turnover_rate)assert(!r.config.population_pi&&!r.config.resource_thermostat&&r.config.quorum_eta_percent===100);for(const key of r.sampled)assert(E.samplers[key],key);if(r.config.controller_mode===1||r.config.turnover_rate)assert.equal(r.config.immigration_period,0);assert(!('genomes' in r.picks));if(c.independent_steering)for(const key of ['affinity','chemotaxis','alignment_strength'])assert.equal(r.config[key],0);
+ for(const key of Object.keys(c))if(c[key]!==r.config[key])globalChanged.add(key);for(const key of r.sampled)globalSampled.add(key);c=r.config;rows.push(c);seen.add(JSON.stringify(c));
  }assert(seen.size>100);for(const cat of catalog.categories){const r=E.randomize(base,catalog,cat.id,schema,deterministic);for(const key of Object.keys(base))if(!cat.keys.includes(key)&&key!=='cohort_percent')assert.deepEqual(r.config[key],base[key],key);rows.push(r.config);}}
 assert.notDeepEqual(E.randomize(configs[0],catalog,null,schema),E.randomize(configs[0],catalog,null,schema));
 const base=configs[0],active={...base,supply:100,resource_mode:2};
@@ -51,5 +51,7 @@ for(const base of configs){for(const cat of catalog.categories){
 }}
 for(const k of ['controller_mode','mutation_budget','mutation_rate','mutation_step','trait_mutation','daughter_noise','birth_density','turnover_target','turnover_rate','energy_gated_turnover','population_pi','immigration_period'])assert(changedByScope.population.has(k),k);
 for(const k of ['genome_groups','initial_weight_percent','founder_memory_percent'])assert(changedByScope.genomes.has(k),k);
+for(const [cat,keys] of Object.entries(changedByScope))if(cat!=='genomes')for(const key of keys)if(!['controller_mode','mutation_budget','mutation_rate','mutation_step','trait_mutation','daughter_noise'].includes(key))assert(globalChanged.has(key),'Missing global coverage: '+key);
+console.error('Global coverage: '+JSON.stringify([...globalChanged].sort()));
 console.error('Category coverage: '+JSON.stringify(Object.fromEntries(Object.entries(changedByScope).map(([k,v])=>[k,[...v].sort()]))));
 process.stdout.write(JSON.stringify(rows));
