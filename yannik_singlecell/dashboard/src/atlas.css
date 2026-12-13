@@ -37,7 +37,8 @@
   font-variant-numeric: tabular-nums;
 }
 
-.in-atlas :is(#view, #notice, #hud, #scale, #field-legend, #inspector, #drawer, #drawer-toggle, #specimen) { display: none; }
+.in-atlas :is(#view, #notice, #hud, #scale, #field-legend, #inspector, #drawer, #drawer-toggle, #specimen,
+  #population, #experiment, #fork-panel) { display: none; }
 /* Above the legend and zoom buttons, which share the bottom edge. */
 .in-atlas #toasts { left: calc((100vw - 400px) / 2); bottom: 140px; }
 

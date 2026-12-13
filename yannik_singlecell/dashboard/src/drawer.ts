@@ -4,6 +4,7 @@ import type { LinkState } from "./connection";
 import type {
   CheckpointInfo,
   ClientMessage,
+  ExperimentListEntry,
   FieldView,
   GpuInfo,
   LoadJob,
@@ -27,6 +28,10 @@ export interface DrawerActions {
   saveCheckpoint(name: string | undefined): void;
   refreshCheckpoints(): void;
   enterCinema(): void;
+  /** Pause and choose a cell to change. */
+  forkWorld(): void;
+  loadExperiment(id: string): void;
+  refreshExperiments(): void;
 }
 
 type NumericKey<T> = { [K in keyof T]: T[K] extends number ? K : never }[keyof T];
@@ -152,6 +157,17 @@ export class Drawer {
   private readonly playButton = h("button", { type: "button", class: "primary" }, "Pause");
   /** Everything that needs a live stream. */
   private readonly live: HTMLFieldSetElement[] = [];
+  /** Physics settings, which an experiment holds fixed so both worlds stay comparable. */
+  private readonly physicsSets: HTMLFieldSetElement[] = [];
+  private link: LinkState = "idle";
+  private experiment = false;
+  private readonly forkButton = h(
+    "button",
+    { type: "button", title: "Pause and change one cell in a copy of this world" },
+    "Fork world",
+  );
+  private readonly experimentList = h("ul", { class: "experiment-list" });
+  private readonly experimentNote = h("p", { class: "note" }, "No saved experiments yet.");
   private readonly styleSliders = new Map<NumericKey<RenderStyle>, Slider>();
   private readonly particles = new Toggle("Food particles", false, (food_particles) =>
     this.setPhysics({ food_particles }));
@@ -324,15 +340,13 @@ export class Drawer {
       this.visualization(),
       this.section("Video", true, ...videos.order),
       videos.list,
-      this.section(
+      this.physicsSection(
         "Physics",
-        true,
         this.sensor.el,
         ...PHYSICS_SPECS.map((spec) => this.physicsSlider(spec)),
       ),
-      this.section(
+      this.physicsSection(
         "Feeding",
-        true,
         this.particles.el,
         this.replaceEnergy.el,
         this.energyNote,
@@ -350,9 +364,8 @@ export class Drawer {
         h("p", { class: "note" }, "Energy applies to new pellets. Cells can eat other lineages on contact."),
         this.resetButton(),
       ),
-      this.section(
+      this.physicsSection(
         "Adhesion",
-        true,
         this.adhesion.el,
         this.physicsSlider(["adhesion_strength", "Strongest pull", 0, 2, 0.01, 2]),
         this.physicsSlider(["adhesion_base", "Stickiness of every pair", -1, 1, 0.01, 2]),
@@ -367,6 +380,7 @@ export class Drawer {
       ),
       this.world(),
       this.checkpointSection(),
+      this.experimentSection(),
       cinema,
       shortcuts(),
     );
@@ -378,7 +392,8 @@ export class Drawer {
   // --- State in ---------------------------------------------------------------------------------
 
   setLink(state: LinkState): void {
-    for (const fieldset of this.live) fieldset.disabled = state !== "open";
+    this.link = state;
+    this.paintLocks();
     const selected = this.gpuPills.querySelector<HTMLElement>('[aria-pressed="true"] .dot');
     if (selected) selected.dataset.state = state;
   }
@@ -430,6 +445,11 @@ export class Drawer {
   }
 
   setTelemetry(t: Telemetry): void {
+    const experiment = t.experiment != null;
+    if (experiment !== this.experiment) {
+      this.experiment = experiment;
+      this.paintLocks();
+    }
     if (performance.now() > this.pausedHeldUntil && this.paused !== t.paused) {
       this.paused = t.paused;
       this.paintPlay();
@@ -533,8 +553,32 @@ export class Drawer {
 
   // --- Sections ---------------------------------------------------------------------------------
 
+  setExperiments(list: ExperimentListEntry[]): void {
+    const sorted = [...list].sort((a, b) => b.saved_unix_ms - a.saved_unix_ms);
+    this.experimentNote.hidden = sorted.length > 0;
+    this.experimentList.replaceChildren(
+      ...sorted.map((e) => {
+        const load = h("button", { type: "button", title: `Load ${e.id}` }, "Load");
+        load.addEventListener("click", () => this.actions.loadExperiment(e.id));
+        const when = new Date(e.saved_unix_ms).toLocaleString();
+        return h(
+          "li",
+          {},
+          h(
+            "div",
+            {},
+            h("strong", {}, e.description || e.id),
+            h("span", { class: "note" }, `${e.preset_name} · fork at ${fmtInt(e.fork_tick)} · +${fmtInt(e.elapsed)} · ${when}`),
+          ),
+          load,
+        );
+      }),
+    );
+  }
+
   private playback(): HTMLElement {
     const step = h("button", { type: "button" }, "Step");
+    this.forkButton.addEventListener("click", () => this.actions.forkWorld());
     this.playButton.addEventListener("click", () => this.togglePause());
     this.rewindButton.disabled = true;
     this.rewindButton.addEventListener("click", () => this.rewind());
@@ -543,6 +587,7 @@ export class Drawer {
       "Playback",
       true,
       h("div", { class: "row" }, this.playButton, this.rewindButton, step),
+      h("div", { class: "row" }, this.forkButton),
       this.steps.el,
     );
   }
@@ -683,6 +728,38 @@ export class Drawer {
       this.checkpointDetail,
       h("div", { class: "row" }, this.loadButton, refresh),
     );
+  }
+
+  private experimentSection(): HTMLElement {
+    const refresh = h("button", { type: "button" }, "Refresh");
+    refresh.addEventListener("click", () => this.actions.refreshExperiments());
+    return this.section(
+      "Experiments",
+      true,
+      this.experimentNote,
+      this.experimentList,
+      h("div", { class: "row" }, refresh),
+    );
+  }
+
+  private physicsSection(title: string, ...children: HTMLElement[]): HTMLElement {
+    const fieldset = this.section(title, true, ...children) as HTMLFieldSetElement;
+    this.physicsSets.push(fieldset);
+    return fieldset;
+  }
+
+  /** Controls need a stream; physics is also held fixed while an experiment runs. */
+  private paintLocks(): void {
+    const open = this.link === "open";
+    for (const fieldset of this.live) {
+      const locked = this.experiment && this.physicsSets.includes(fieldset);
+      fieldset.disabled = !open || locked;
+      fieldset.title = locked ? "Physics is held fixed while an experiment runs" : "";
+    }
+    this.forkButton.disabled = this.experiment;
+    this.forkButton.title = this.experiment
+      ? "An experiment is running. End it first."
+      : "Pause and change one cell in a copy of this world";
   }
 
   private section(title: string, needsStream: boolean, ...children: HTMLElement[]): HTMLElement {

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ab_glyph = "0.2"
 anyhow.workspace = true
 axum.workspace = true
 blake3.workspace = true
@@ -14,6 +15,7 @@ jpeg-encoder.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sim-core = { path = "../sim-core" }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true

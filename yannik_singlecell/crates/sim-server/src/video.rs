@@ -3,9 +3,10 @@ use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sim_core::config::{CameraState, RenderConfig, RenderMode, SimConfig};
 use sim_core::{
@@ -13,9 +14,13 @@ use sim_core::{
     export_specimen, load_checkpoint, load_genome_bank, read_checkpoint_meta, save_checkpoint,
     seed_engine_from_genome_bank, transplant_specimen,
 };
+use sim_core::butterfly::{Intervention, WeightChoice, nearest_live_slot, target_of};
+use sim_core::experiment::Experiment;
 use tracing::{info, warn};
 
+use crate::comparison::{Composition, Output, Overlays, Shoot, shoot};
 use crate::protocol::{NetworkArgs, resolve_preset};
+use crate::videos::VideoWorld;
 
 /// Single keyframe in a choreographed hero video `storyboard.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,6 +136,146 @@ pub struct RenderVideoArgs {
     pub storyboard: Option<PathBuf>,
     pub crf: u32,
     pub x264_preset: String,
+    pub fork: ForkArgs,
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum CliIntervention {
+    Nudge,
+    Move,
+    Rotate,
+    Weight,
+    Adhesion,
+    Kill,
+    Clone,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum CliWorld {
+    #[default]
+    Main,
+    Fork,
+    SideBySide,
+    /// Two synchronized files, `<output>_original.mp4` and `<output>_altered.mp4`.
+    Separate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum CliOverlay {
+    None,
+    Labels,
+    Tick,
+    Population,
+    Graph,
+    Highlight,
+    Caption,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum CliFollowWorld {
+    #[default]
+    Original,
+    Altered,
+}
+
+/// Forking the world for a comparison video.
+#[derive(clap::Args, Clone, Debug, Default)]
+pub struct ForkArgs {
+    /// After warm-up, fork the world and make this change to one cell of the copy.
+    #[arg(long, value_enum)]
+    pub intervention: Option<CliIntervention>,
+    /// Slot of the cell to change (default: the live cell nearest the camera centre).
+    #[arg(long)]
+    pub slot: Option<u32>,
+    /// Counter-clockwise rotation of the polarity for `rotate`.
+    #[arg(long, default_value_t = 1.0, allow_hyphen_values = true)]
+    pub degrees: f32,
+    /// Offset in cell diameters for `nudge` (default 0.01) and `clone` (default 1).
+    #[arg(long, allow_hyphen_values = true)]
+    pub dx: Option<f32>,
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    pub dy: f32,
+    /// Destination of `move` in world texels, `X,Y`.
+    #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+    pub to: Vec<f32>,
+    /// Signed change of the weight or adhesion bias.
+    #[arg(long, default_value_t = 1, allow_hyphen_values = true)]
+    pub delta: i8,
+    /// Genome byte for `weight` (default: the thrust connection of the most active neuron).
+    #[arg(long)]
+    pub weight_index: Option<usize>,
+    /// Change a random core weight for `weight`, chosen with this seed.
+    #[arg(long, conflicts_with = "weight_index")]
+    pub weight_seed: Option<u64>,
+    /// Bias for `adhesion`: 0, 1, 2 = adhesion X, Y, Z; 3 = polarity bias.
+    #[arg(long, default_value_t = 0)]
+    pub channel: u8,
+    /// What the video shows.
+    #[arg(long, value_enum, default_value_t = CliWorld::Main)]
+    pub world: CliWorld,
+    /// Comma-separated overlays, or `none`. Default: all but `graph` side by side, none otherwise.
+    #[arg(long, value_enum, value_delimiter = ',')]
+    pub overlays: Option<Vec<CliOverlay>>,
+    /// The world `--follow-roi` tracks; both use its camera.
+    #[arg(long, value_enum, default_value_t = CliFollowWorld::Original)]
+    pub follow_world: CliFollowWorld,
+}
+
+impl ForkArgs {
+    fn intervention(&self) -> Result<Option<Intervention>> {
+        let Some(kind) = self.intervention else { return Ok(None) };
+        Ok(Some(match kind {
+            CliIntervention::Nudge => Intervention::Nudge { dx: self.dx.unwrap_or(0.01), dy: self.dy },
+            CliIntervention::Move => {
+                let [x, y] = self.to[..] else { anyhow::bail!("move needs --to X,Y") };
+                Intervention::Move { to: [x, y] }
+            }
+            CliIntervention::Rotate => Intervention::Rotate { degrees: self.degrees },
+            CliIntervention::Weight => Intervention::MutateWeight {
+                choice: match (self.weight_index, self.weight_seed) {
+                    (Some(index), _) => WeightChoice::Index { index },
+                    (None, Some(seed)) => WeightChoice::Random { seed },
+                    (None, None) => WeightChoice::Thrust,
+                },
+                delta: self.delta,
+            },
+            CliIntervention::Adhesion => {
+                Intervention::MutateAdhesion { channel: self.channel, delta: self.delta }
+            }
+            CliIntervention::Kill => Intervention::Kill,
+            CliIntervention::Clone => Intervention::Clone { dx: self.dx.unwrap_or(1.0), dy: self.dy },
+        }))
+    }
+
+    fn world(&self) -> VideoWorld {
+        match self.world {
+            CliWorld::Main => VideoWorld::Main,
+            CliWorld::Fork => VideoWorld::Fork,
+            CliWorld::SideBySide => VideoWorld::SideBySide,
+            CliWorld::Separate => VideoWorld::Separate,
+        }
+    }
+
+    fn overlays(&self, forked: bool) -> Overlays {
+        let Some(list) = &self.overlays else {
+            return if self.world == CliWorld::SideBySide { Overlays::comparison(forked) } else { Overlays::default() };
+        };
+        let on = |o| list.contains(&o);
+        Overlays {
+            labels: on(CliOverlay::Labels),
+            tick: on(CliOverlay::Tick),
+            population: on(CliOverlay::Population),
+            graph: on(CliOverlay::Graph),
+            highlight: on(CliOverlay::Highlight),
+            caption: on(CliOverlay::Caption),
+        }
+    }
+}
+
+/// `<stem><suffix>.mp4` next to `output`.
+fn sibling(output: &Path, suffix: &str) -> PathBuf {
+    let stem = output.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    output.with_file_name(format!("{stem}{suffix}.mp4"))
 }
 
 /// An `ffmpeg` process turning sRGB RGBA frames into an H.264 BT.709 MP4.
@@ -310,6 +455,32 @@ pub fn export_video(args: RenderVideoArgs) -> Result<()> {
         gpu.device.poll(wgpu::Maintain::Wait);
     }
 
+    // The comparison: the original stays in `engine`, the copy gets the change.
+    let world = args.fork.world();
+    let g_f32 = grid_size as f32;
+    let mut tracked_cx = args.cx.unwrap_or(g_f32 * 0.5).rem_euclid(g_f32);
+    let mut tracked_cy = args.cy.unwrap_or(g_f32 * 0.5).rem_euclid(g_f32);
+    let (mut fork, record, fork_tick) = match args.fork.intervention()? {
+        Some(action) => {
+            let state = Arc::new(engine.download_state());
+            let slot = match args.fork.slot {
+                Some(slot) => slot,
+                None => nearest_live_slot(&state, engine.config(), [tracked_cx, tracked_cy])
+                    .context("there is no live cell to change")?,
+            };
+            let target = target_of(&state, slot)?;
+            let exp = Experiment::create(&mut engine, state, &target, action)?;
+            info!(tick = exp.fork_tick(), slot, change = %exp.record.describe(), "Forked the world");
+            let (record, tick) = (exp.record, exp.fork_tick());
+            (Some(exp.into_fork()), Some(record), Some(tick))
+        }
+        None => {
+            ensure!(world == VideoWorld::Main, "--world {:?} needs --intervention", args.fork.world);
+            (None, None, None)
+        }
+    };
+    let overlays = args.fork.overlays(fork.is_some());
+
     let mut renderer = SimRenderer::new(
         gpu.device.clone(),
         gpu.queue.clone(),
@@ -328,33 +499,39 @@ pub fn export_video(args: RenderVideoArgs) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
+    let files: Vec<(Composition, PathBuf)> = match world {
+        VideoWorld::Main => vec![(Composition::Main, args.output.clone())],
+        VideoWorld::Fork => vec![(Composition::Fork, args.output.clone())],
+        VideoWorld::SideBySide => vec![(Composition::SideBySide, args.output.clone())],
+        VideoWorld::Separate => vec![
+            (Composition::Main, sibling(&args.output, "_original")),
+            (Composition::Fork, sibling(&args.output, "_altered")),
+        ],
+    };
+    let mut outputs = files
+        .iter()
+        .map(|(composition, path)| {
+            let encoder = Mp4Encoder::start(
+                path,
+                (args.width, args.height),
+                args.fps,
+                args.crf,
+                &args.x264_preset,
+            )?;
+            Ok(Output { composition: *composition, overlays, encoder })
+        })
+        .collect::<Result<Vec<_>>>()?;
 
-    let mut encoder = Mp4Encoder::start(
-        &args.output,
-        (args.width, args.height),
-        args.fps,
-        args.crf,
-        &args.x264_preset,
-    )?;
-
-    let g_f32 = grid_size as f32;
-    let mut tracked_cx = args.cx.unwrap_or(g_f32 * 0.5).rem_euclid(g_f32);
-    let mut tracked_cy = args.cy.unwrap_or(g_f32 * 0.5).rem_euclid(g_f32);
     let t0 = Instant::now();
-
-    for frame_idx in 0..args.frames {
-        let frac = if args.frames <= 1 {
-            0.0
-        } else {
-            frame_idx as f32 / (args.frames - 1) as f32
-        };
-
-        if frame_idx > 0 && args.ticks_per_frame > 0 {
-            engine.step(args.ticks_per_frame);
-            gpu.device.poll(wgpu::Maintain::Wait);
-        }
-
-        let (mut camera, render_cfg) = if let Some(sb) = &storyboard {
+    let frames = args.frames;
+    let follow_fork = args.fork.follow_world == CliFollowWorld::Altered;
+    let mut direct = |frame_idx: u32,
+                      main: &SimEngine,
+                      fork: Option<&SimEngine>,
+                      camera: &mut CameraState,
+                      style: &mut RenderConfig| {
+        let frac = if frames <= 1 { 0.0 } else { frame_idx as f32 / (frames - 1) as f32 };
+        let (cam, render_cfg) = if let Some(sb) = &storyboard {
             sb.sample(frac, g_f32)
         } else {
             let mut rcfg = RenderConfig::default();
@@ -373,26 +550,42 @@ pub fn export_video(args: RenderVideoArgs) -> Result<()> {
             cam.wrap(grid_size);
             (cam, rcfg)
         };
-
+        *camera = cam;
+        *style = render_cfg;
         if let Some(ext) = eval_extractor.as_mut() {
+            let tracked = if follow_fork { fork.context("no altered world to follow")? } else { main };
             let target = (tracked_cx, tracked_cy);
-            (tracked_cx, tracked_cy) = follow_organism(ext, &engine, target, camera.zoom);
+            (tracked_cx, tracked_cy) = follow_organism(ext, tracked, target, camera.zoom);
             camera.cx = tracked_cx;
             camera.cy = tracked_cy;
         }
-
-        let res = engine.resources();
-        let rgba = if args.supersample {
-            renderer.render_to_rgba8_supersampled(&res, &camera, &render_cfg, args.width, args.height)?
-        } else {
-            renderer.render_to_rgba8(&res, &camera, &render_cfg, args.width, args.height)?
-        };
-        encoder.write(&rgba)?;
-    }
-    encoder.finish()?;
+        Ok(())
+    };
+    let mut camera = CameraState::centered(grid_size);
+    let mut style = RenderConfig::default();
+    shoot(
+        Shoot {
+            main: &mut engine,
+            fork: fork.as_mut(),
+            renderer: &mut renderer,
+            outputs: &mut outputs,
+            frames,
+            ticks_per_frame: args.ticks_per_frame,
+            fps: args.fps,
+            size: (args.width, args.height),
+            supersample: args.supersample,
+            record,
+            fork_tick,
+            from_fork_point: record.is_some(),
+        },
+        &mut camera,
+        &mut style,
+        &mut direct,
+        &mut |_| true,
+    )?;
 
     info!(
-        output = ?args.output,
+        outputs = ?files.iter().map(|(_, p)| p).collect::<Vec<_>>(),
         frames = args.frames,
         elapsed_s = t0.elapsed().as_secs_f32(),
         supersample = args.supersample,

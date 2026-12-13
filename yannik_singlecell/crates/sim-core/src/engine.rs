@@ -85,6 +85,8 @@ pub struct SimResources<'a> {
 #[derive(Clone, Debug)]
 pub struct CellInspectInfo {
     pub slot_id: u32,
+    /// Stable identity of the cell in the slot, see [`fresh_cell_id`].
+    pub cell_id: u32,
     pub cell: Cell,
     /// All `rnn_hidden` activations.
     pub hidden: Vec<f32>,
@@ -779,6 +781,17 @@ fn texels(n: u32) -> u64 {
 // SimEngine
 // ================================================================================================
 
+/// `config` with the food supply held at the level `stats` shows: see [`SimEngine::freeze_supply`].
+pub fn frozen_supply(config: &SimConfig, stats: &SimStats) -> SimConfig {
+    let mut config = config.clone();
+    if !config.replace_energy {
+        config.oasis_power = stats.oasis_power_eff;
+        config.ambient_energy = stats.ambient_energy_eff;
+        config.thermostat_gamma = 0.0;
+    }
+    config
+}
+
 pub struct SimEngine {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
@@ -937,11 +950,18 @@ impl SimEngine {
     /// population slowly drifts, and once it hits `max_cells` births compete world-wide for slots
     /// (`SimStats::births_refused`), which couples distant regions as well.
     pub fn freeze_supply(&mut self) {
-        if self.config.replace_energy { return; }
-        let stats = self.read_stats();
-        self.config.oasis_power = stats.oasis_power_eff;
-        self.config.ambient_energy = stats.ambient_energy_eff;
-        self.config.thermostat_gamma = 0.0;
+        self.config = self.frozen_supply_config();
+    }
+
+    /// The config [`Self::freeze_supply`] would switch to, without switching.
+    pub fn frozen_supply_config(&self) -> SimConfig {
+        frozen_supply(&self.config, &self.read_stats())
+    }
+
+    /// Forgets the rewind history, freeing its memory. It starts again with the next
+    /// [`Self::step_with_rewind`].
+    pub fn clear_rewind(&mut self) {
+        self.rewind = Default::default();
     }
 
     /// Restarts from tick 0 with `config`, reallocating GPU memory only if its size changed and
@@ -978,6 +998,28 @@ impl SimEngine {
     /// Submits `steps` ticks. Returns without waiting for them, except that the CPU is throttled
     /// once the GPU is more than a few submissions behind.
     pub fn step(&mut self, steps: u32) {
+        self.step_recording(steps, None);
+    }
+
+    /// Count refused divisions even on ticks between experiment samples. Copy the
+    /// small stats block on the GPU each tick, then synchronize once per chunk.
+    pub fn step_counting_refusals(&mut self, mut steps: u32) -> u64 {
+        let staging = self.readback_buffer(STATS_SIZE * u64::from(steps.clamp(1, 1024)));
+        let mut refused = 0;
+        while steps > 0 {
+            let n = steps.min(1024);
+            self.step_recording(n, Some(&staging));
+            self.visit_mapped(&staging, STATS_SIZE * u64::from(n), &mut |bytes| {
+                for stats in bytemuck::cast_slice::<u8, SimStats>(bytes) {
+                    refused += u64::from(stats.births_refused());
+                }
+            });
+            steps -= n;
+        }
+        refused
+    }
+
+    fn step_recording(&mut self, steps: u32, record: Option<&wgpu::Buffer>) {
         // Short command buffers keep the desktop responsive with millions of cells or large networks.
         // A tick costs about as much as 400 weight words per cell plus the weights themselves.
         let cost = |words: u32| 400 + u64::from(words);
@@ -989,7 +1031,7 @@ impl SimEngine {
             let n = remaining.min(batch);
             remaining -= n;
             let mut encoder = self.encoder("sim step");
-            self.encode_ticks(&mut encoder, n);
+            self.encode_ticks(&mut encoder, n, record, steps - remaining - n);
             self.in_flight
                 .push_back(self.queue.submit([encoder.finish()]));
             if self.in_flight.len() > MAX_IN_FLIGHT
@@ -1003,7 +1045,7 @@ impl SimEngine {
 
     /// Records one tick. May be called repeatedly on the same encoder.
     pub fn step_into_encoder(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        self.encode_ticks(encoder, 1);
+        self.encode_ticks(encoder, 1, None, 0);
     }
 
     fn encoder(&self, label: &str) -> wgpu::CommandEncoder {
@@ -1011,7 +1053,13 @@ impl SimEngine {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
     }
 
-    fn encode_ticks(&mut self, encoder: &mut wgpu::CommandEncoder, n: u32) {
+    fn encode_ticks(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        n: u32,
+        record: Option<&wgpu::Buffer>,
+        first: u32,
+    ) {
         // Uniforms travel inside the command stream: `queue.write_buffer` would collapse several
         // ticks recorded into one submission onto the last tick's values.
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1038,6 +1086,11 @@ impl SimEngine {
                 UNIFORM_SIZE,
             );
             self.encode_tick(encoder, u);
+            if let Some(buffer) = record {
+                encoder.copy_buffer_to_buffer(
+                    &self.gpu.stats, 0, buffer, (u64::from(first) + i) * STATS_SIZE, STATS_SIZE,
+                );
+            }
         }
         self.tick = self.tick.wrapping_add(n);
     }
@@ -1221,11 +1274,16 @@ impl SimEngine {
                 hidden.extend(unpack2x16snorm(bytemuck::pod_read_unaligned(bytes)));
             });
         }
+        let mut cell_id = 0u32;
+        self.read_buffer(&self.gpu.cell_ids, u64::from(slot_id) * 4, 4, |bytes| {
+            cell_id = bytemuck::pod_read_unaligned(bytes);
+        });
         let [ax, ay] = unpack2x16snorm(cell.traits_packed[0]);
         let [az, raw_mu] = unpack2x16snorm(cell.traits_packed[1]);
         let target_density = 0.15 + 0.85 * (0.5 * raw_mu + 0.5);
         Some(CellInspectInfo {
             slot_id,
+            cell_id,
             cell,
             hidden,
             affinity: [ax, ay, az],
@@ -1879,6 +1937,29 @@ mod tests {
             .cells
             .iter()
             .filter(|c| c.flags_color & ALIVE_BIT != 0)
+    }
+
+    #[test]
+    fn butterfly_refusals_match_individual_ticks_without_changing_replay() {
+        let Some(gpu) = gpus().into_iter().next() else { return };
+        let cfg = SimConfig {
+            initial_pop: 1024,
+            max_cells: 1024,
+            target_pop: 1024,
+            divide_threshold: 0.1,
+            ..small()
+        };
+        let mut sim = engine(&gpu, &cfg);
+        let mut total = 0;
+        for _ in 0..35 {
+            sim.step(1);
+            total += u64::from(sim.read_stats().births_refused());
+        }
+        assert!(total > 0);
+        let expected = sim.compute_state_hash();
+        sim.reset(cfg).unwrap();
+        assert_eq!(sim.step_counting_refusals(35), total);
+        assert_eq!(sim.compute_state_hash(), expected);
     }
 
     #[test]

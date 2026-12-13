@@ -1,6 +1,7 @@
 import type {
   ArchiveResponse,
   CheckpointInfo,
+  ExperimentListEntry,
   GpuInfo,
   PresetInfo,
   RangeSpec,
@@ -26,6 +27,7 @@ async function getList<T>(path: string): Promise<T[]> {
 export const fetchGpus = () => getList<GpuInfo>("/api/gpus");
 export const fetchPresets = () => getList<PresetInfo>("/api/presets");
 export const fetchCheckpoints = () => getList<CheckpointInfo>("/api/checkpoints");
+export const fetchExperiments = () => getList<ExperimentListEntry>("/api/experiments");
 
 export async function fetchArchive(): Promise<ArchiveResponse> {
   const body = (await getJson("/api/archive", 20_000)) as Partial<ArchiveResponse> | null;

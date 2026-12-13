@@ -1,5 +1,4 @@
 import {
-  FRAME_HEADER_BYTES,
   parseFrameHeader,
   type ClientMessage,
   type FrameHeader,
@@ -149,7 +148,7 @@ export class Connection {
     }
     this.arrivals.push({ t: performance.now(), bytes: buf.byteLength });
     try {
-      const jpeg = new Uint8Array(buf, FRAME_HEADER_BYTES);
+      const jpeg = new Uint8Array(buf, header.bytes);
       const bitmap = await createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }));
       // Decodes can finish out of order, or after switching GPU. A large step back is the server
       // restarting its counter (e.g. after load_job), not a late frame.

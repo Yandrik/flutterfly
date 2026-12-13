@@ -1,3 +1,6 @@
+mod comparison;
+mod experiment;
+mod fork;
 mod jpeg;
 mod protocol;
 mod sweep;
@@ -37,7 +40,7 @@ use crate::protocol::{
 use crate::sweep::{Steer, StopRequest, SweepManager, SweepRequest};
 use crate::synthetic::{generate_synthetic_suite, render_crops_batch};
 use crate::video::{
-    BreedHeroArgs, HeadlessRunArgs, RenderVideoArgs, breed_hero_cli, export_specimen_cli,
+    BreedHeroArgs, ForkArgs, HeadlessRunArgs, RenderVideoArgs, breed_hero_cli, export_specimen_cli,
     export_video, run_headless_trial,
 };
 use crate::videos::{VideoManager, VideoRequest};
@@ -76,6 +79,8 @@ impl From<CliRenderMode> for RenderMode {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Measure how a single-cell edit spreads from a reproducible fork.
+    ButterflyExperiment(experiment::Args),
     /// List detected hardware WebGPU/Vulkan adapters.
     ListGpus,
 
@@ -210,6 +215,9 @@ enum Commands {
         /// libx264 encoder speed preset (`fast`, `medium`, `slow`).
         #[arg(long, default_value = "medium")]
         x264_preset: String,
+
+        #[command(flatten)]
+        fork: ForkArgs,
     },
 
     /// Extract a single organism specimen around `(cx, cy, radius)` from a `.flf` checkpoint into `.flsp`.
@@ -484,6 +492,14 @@ async fn api_presets() -> impl IntoResponse {
     axum::Json(builtin_presets())
 }
 
+async fn api_experiments(State(state): State<Arc<AppState>>) -> Response {
+    let dir = state.checkpoints_dir.clone();
+    match tokio::task::spawn_blocking(move || fork::list(&dir)).await {
+        Ok(list) => axum::Json(list).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 async fn api_checkpoints(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let dir = state.checkpoints_dir.clone();
     let list = tokio::task::spawn_blocking(move || list_checkpoints(&dir))
@@ -622,10 +638,12 @@ async fn api_video_start(
         return api_error(StatusCode::NOT_FOUND, format!("Unknown GPU {}", request.gpu_id));
     };
     let (reply_tx, reply_rx) = oneshot::channel();
-    let from_start = request.from_start;
-    let _ = worker.cmd_tx.send(WorkerCommand::CaptureScene { from_start, reply_tx });
-    let Ok(scene) = reply_rx.await else {
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, "GPU worker offline");
+    let capture = Box::new(request.clone());
+    let _ = worker.cmd_tx.send(WorkerCommand::CaptureScene { request: capture, reply_tx });
+    let scene = match reply_rx.await {
+        Ok(Ok(scene)) => scene,
+        Ok(Err(e)) => return api_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        Err(_) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "GPU worker offline"),
     };
     let videos = state.videos.clone();
     let started = tokio::task::spawn_blocking(move || {
@@ -738,15 +756,7 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
                                 }
                             }
                             Ok(cmd) => {
-                                let needs_reply = matches!(
-                                    cmd,
-                                    ClientMessage::Rewind
-                                        | ClientMessage::LoadJob { .. }
-                                        | ClientMessage::BreedSpecimen { .. }
-                                        | ClientMessage::SaveCheckpoint { .. }
-                                        | ClientMessage::InspectPixel { .. }
-                                );
-                                if needs_reply {
+                                if cmd.needs_reply() {
                                     let (reply_tx, reply_rx) = oneshot::channel();
                                     let _ = worker.cmd_tx.send(WorkerCommand::Client {
                                         msg: cmd,
@@ -802,6 +812,7 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
                             seq,
                             frame.width,
                             frame.height,
+                            frame.layout,
                             &frame.jpeg,
                         );
                         if ws_tx.send(Message::Binary(Bytes::from(payload))).await.is_err() {
@@ -866,6 +877,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::ButterflyExperiment(args) => experiment::run(args),
         Commands::ListGpus => {
             for info in GpuContext::list_adapters() {
                 println!(
@@ -902,6 +914,7 @@ async fn main() -> Result<()> {
             storyboard,
             crf,
             x264_preset,
+            fork,
         } => export_video(RenderVideoArgs {
             input,
             seed,
@@ -924,6 +937,7 @@ async fn main() -> Result<()> {
             storyboard,
             crf,
             x264_preset,
+            fork,
         }),
         Commands::ExportSpecimen {
             checkpoint,
@@ -1076,6 +1090,7 @@ async fn main() -> Result<()> {
                 .route("/api/gpus", get(api_gpus))
                 .route("/api/presets", get(api_presets))
                 .route("/api/checkpoints", get(api_checkpoints))
+                .route("/api/experiments", get(api_experiments))
                 .route("/api/archive", get(api_archive))
                 .route("/api/archive/media/{*path}", get(api_archive_media))
                 .route("/api/sweep", get(api_sweep))

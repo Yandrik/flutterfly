@@ -118,6 +118,35 @@ Frames are JPEGs, so detail costs bandwidth: a busy world at quality 88 takes ab
 
 Videos are rendered one after another and stay in `./videos` (`--videos-dir`), where the dashboard lists them for download until you delete them.
 
+During an experiment (see below) the dialog has more choices:
+
+- **World**: *Side by side* (the default), *Original*, *Altered*, or *Two files*, which writes `<name>_original.mp4` and `<name>_altered.mp4` with identical frame timing for editing.
+- **From** gains *Fork point*, which replays both worlds from the moment of the change.
+- **Overlays**: world labels, tick counter, populations, a population graph, a ring marking the changed cell, and a caption describing the change. Side by side shows labels, tick and populations by default, plus the ring and caption from the fork point. Single worlds stay clean.
+- **Follow in** chooses which world's organism the camera follows.
+
+#### Butterfly experiments in the dashboard
+
+**Fork world** (in the drawer) pauses the world. Right-click a cell, or use **Fork from this cell** on the cell card, to choose what to change:
+
+- **Nudge** by 1%, 10% or 100% of a cell diameter in any direction, or **Move** it to a point.
+- **Rotate** its polarity by some degrees, keeping its speed.
+- **Weight**: change one byte of its neural network: the thrust output, a reproducible random weight, or an exact index.
+- **Adhesion**: change its adhesion X, Y, Z or polarity bias.
+- **Kill** or **Clone** it. Cloning needs a free slot.
+
+The panel previews the exact change. **Fork & Play** copies the world, applies the change to the copy and runs both worlds in lockstep with the nutrient supply frozen at the fork, so they stay comparable. Without the change the two worlds would stay identical, tick for tick.
+
+The view splits into *Original* (cyan) and *Altered* (amber); **View** shows one of them full size instead. A graph below shows both populations since the fork. Right-clicking either half inspects that world. The bar above has these buttons:
+
+- **Replay** runs both worlds again from the fork.
+- **Try another** goes back to the fork point to choose a different change.
+- **Save** keeps the fork point and the change in `checkpoints/experiments/<name>/`. Saved experiments are listed in the drawer and reopen paused at the fork point.
+- **Video** opens the video dialog.
+- **End…** continues the original, makes the altered world the world, or returns to the fork point.
+
+Physics settings and rewind are locked during an experiment, and loading a world or breeding ends it.
+
 #### Rewind in the dashboard and native viewer
 
 Click **Rewind** or press `,` to pause at the previous snapshot. Use `.` to advance one tick or Space to resume. For example, from tick 1100 two rewinds take you to 1024 and then 512. Rewind restores the physics settings and keeps the current camera. Going back discards newer snapshots. On the dashboard this changes the shared world for everyone watching that GPU.
@@ -276,7 +305,57 @@ cargo run --release -p sim-server -- run \
 # Render a 2x supersampled 1920x1080 H.264 MP4 from a preset or .flf checkpoint
 cargo run --release -p sim-server -- render \
   --input clonal --output /tmp/preview.mp4 --gpu 0 --frames 360 --fps 60
+
+# After warm-up, rotate one cell by 1° and render both futures side by side
+cargo run --release -p sim-server -- render \
+  --input checkpoints/world.flf --intervention rotate --degrees 1 \
+  --world side-by-side --frames 1800 --fps 60 --ticks-per-frame 1 --output /tmp/comparison.mp4
 ```
+
+`--intervention` takes one of these values:
+
+- `nudge` with `--dx`/`--dy` in cell diameters;
+- `move` with `--to X,Y`;
+- `rotate` with `--degrees`;
+- `weight` with `--delta` and either `--weight-index` or `--weight-seed` (otherwise the thrust output);
+- `adhesion` with `--channel 0-3` and `--delta`;
+- `kill`;
+- `clone`.
+
+It changes the cell nearest `--cx`/`--cy`, or `--slot N`.
+
+`--world` takes `main`, `fork`, `side-by-side` or `separate`. `separate` writes `<stem>_original.mp4` and `<stem>_altered.mp4`.
+
+`--overlays` takes `none` or a list from `labels,tick,population,graph,highlight,caption`. `--follow-world original|altered` chooses which world's organism the camera follows.
+
+#### Single-cell butterfly experiments
+
+From `yannik_singlecell/`, run a survey or revisit a specific cell in a saved world.
+
+```sh
+cargo build --release -p sim-server
+target/release/sim-server butterfly-experiment --input search --samples 1,10,100,500 --output runs/search.json
+target/release/sim-server butterfly-experiment --input checkpoints/world.flf \
+  --slots 3345 --samples 1,10,50,100,200,300,500 --output runs/focus.json
+```
+
+`--input` accepts a preset name (default `search`), JSON config or checkpoint. Presets and configs warm up for 400 ticks. Checkpoints start at their saved tick. Override either with `--warmup N`. Sample offsets default to 1, 10, 100, 500, 1000 and 5000 ticks after the fork. The example stops at 500 because the default search world can reach capacity later with its food supply frozen. For a longer experiment, choose a checkpoint with population headroom and monitor refused births. Use a fresh output filename for each run. Allow room for two GPU worlds and two CPU snapshots.
+
+At the fork the runner holds field nutrient supply fixed, then verifies that two unedited runs have identical full state hashes at the fork and every sample. It stops on a mismatch. Each edit starts from that same snapshot and compares against cached control maps. The reported paired ticks per second time both controls on one GPU, including refusal tracking and excluding hashing, map extraction and rendering. Older checkpoints can use different shaders. The controls verify replay on the current engine and GPU only.
+
+By default the runner chooses live cells near an asymmetric concentration of neighbours (edge), in the densest and sparsest neighbourhoods, and near the most food if present. It scores 3×3 groups of tiles about two cell diameters wide with wrapped boundaries. These are proxies, so the same cell can qualify twice and the sparsest site can still have neighbours. Pass comma-separated live slot numbers in `--slots` to choose exact cells at the fork.
+
+For each target it tries seven independent edits.
+
+- Move right by 1%, 10% or 100% of one diameter, preserving velocity and wrapping at the boundary.
+- Rotate the polarity 1° counter-clockwise, keeping its length and the velocity.
+- Remove immediately without releasing a corpse or energy.
+- Change one signed byte by one step on the thrust output, choosing the strongest absolute hidden activation at the fork. This connection can still have little effect on the next tick.
+- Place a copy one diameter to the right with its own ID, copying energy, lineage, genome, hidden state and adhesion. A full world skips cloning without replacing a resident.
+
+**Reading the JSON.** The report records the frozen config, GPU, shader and fork hashes, control samples, target identity, exact change and per-sample differences. `density_l1` is the sum of absolute cell count differences on a 256×256 map divided by both populations combined, or zero for two empty worlds. A value of 1 means no shared occupied bins. `regional_density_l1` uses the same calculation on 16×16 regions to suppress motion within a region. Neither score measures a fraction of individual cells.
+
+`changed_bins` counts bins whose populations differ. Divide by `occupied_union` when nonzero for the affected share of occupied bins. The farthest changed bin uses wrapped distance from the original cell to the bin centre in world texels. A single cell crossing a bin boundary can move that distance abruptly. Velocity RMSE and dominant lineage changes use jointly occupied bins only. Equal quantized energies can break lineage ties by slot. Population delta is edited minus control. Treat `capacity_limited` trials cautiously because refused divisions introduce global competition. Each branch counts refusals on every tick, including between samples.
 
 ## Layout
 

@@ -64,7 +64,8 @@ h2, h3, p, dl, dd { margin: 0; }
   color: var(--ink);
 }
 
-#hud, #scale, #field-legend, #inspector, #drawer, #drawer-toggle, .toast {
+#hud, #scale, #field-legend, #inspector, #drawer, #drawer-toggle, .toast,
+#population, #experiment, #fork-panel {
   background: var(--panel);
   border: 1px solid var(--line);
   backdrop-filter: blur(16px) saturate(1.2);
@@ -132,7 +133,7 @@ h2, h3, p, dl, dd { margin: 0; }
 #scale {
   position: fixed;
   left: 14px;
-  bottom: 14px;
+  bottom: calc(14px + var(--bottom-inset, 0px));
   display: flex;
   align-items: center;
   gap: 14px;
@@ -153,7 +154,7 @@ h2, h3, p, dl, dd { margin: 0; }
 #field-legend {
   position: fixed;
   left: 14px;
-  bottom: 56px;
+  bottom: calc(56px + var(--bottom-inset, 0px));
   width: 260px;
   padding: 9px 12px;
   border-radius: var(--radius);
@@ -391,12 +392,131 @@ kbd {
 .bar-fill.positive { left: calc(50% + 1px); border-radius: 0 3px 3px 0; background: var(--pos); }
 .bar-fill.negative { right: 50%; border-radius: 3px 0 0 3px; background: var(--neg); }
 
+.inspector-actions { margin-top: -4px; }
+.world-tag { font-weight: 600; }
+.world-main { color: var(--original); }
+.world-fork { color: var(--altered); }
+
+/* --- Butterfly experiments --------------------------------------------------------------- */
+
+:root { --original: #5fd4e6; --altered: #f2a93b; }
+
+#experiment {
+  position: fixed;
+  top: 14px;
+  left: calc(var(--frame-x) + var(--frame-w) / 2);
+  transform: translateX(-50%);
+  max-width: calc(100vw - 28px - var(--right-inset, 0px));
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 12px;
+  border-radius: var(--radius);
+  z-index: 2;
+}
+#experiment button { min-height: 28px; padding: 0 9px; }
+.experiment-dots { display: inline-flex; gap: 3px; }
+.experiment-dots span { width: 8px; height: 8px; border-radius: 50%; background: var(--original); }
+.experiment-dots span + span { background: var(--altered); }
+.experiment-what { display: grid; min-width: 0; max-width: 340px; }
+.experiment-text { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.experiment-ticks { color: var(--ink-2); font-size: 11px; }
+.experiment-view .field-label { display: none; }
+.experiment-view .segmented button { min-height: 24px; }
+.experiment-view .segmented button:nth-child(2)[aria-pressed="true"] { background: rgb(95 212 230 / 0.16); color: var(--original); }
+.experiment-view .segmented button:nth-child(3)[aria-pressed="true"] { background: rgb(242 169 59 / 0.18); color: var(--altered); }
+.chip {
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.chip-warn { background: rgb(240 166 60 / 0.16); color: var(--warn); border: 1px solid rgb(240 166 60 / 0.4); }
+.menu-anchor { position: relative; }
+.menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  display: grid;
+  min-width: 250px;
+  padding: 4px;
+  border-radius: var(--radius);
+  background: var(--panel-solid);
+  border: 1px solid var(--line-strong);
+}
+#experiment .menu button {
+  display: grid;
+  justify-items: start;
+  gap: 1px;
+  min-height: 0;
+  padding: 7px 10px;
+  border: 0;
+  background: none;
+  text-align: left;
+}
+#experiment .menu button:hover { background: var(--raised-hover); }
+.menu button span { color: var(--ink-3); font-size: 12px; font-weight: 400; }
+
+#fork-panel {
+  position: fixed;
+  top: 62px;
+  right: calc(var(--right-inset, 0px) + 14px);
+  width: 300px;
+  max-height: calc(100vh - 76px - var(--bottom-inset, 0px));
+  overflow-y: auto;
+  border-radius: var(--radius);
+  background: rgb(15 19 26 / 0.92);
+  border-color: rgb(242 169 59 / 0.45);
+  z-index: 2;
+}
+#fork-panel header { display: flex; justify-content: space-between; align-items: center; padding: 8px 8px 6px 14px; }
+#fork-panel h2 { font-size: 13px; font-weight: 600; }
+.fork-body, .fork-params { display: grid; gap: 10px; }
+.fork-body { padding: 0 14px 14px; }
+#fork-panel .note { color: var(--ink-3); font-size: 12px; overflow-wrap: anywhere; }
+#fork-panel .note:empty { display: none; }
+.fork-preview-box { display: grid; gap: 3px; padding: 9px 10px; border-radius: 8px; background: var(--raised); }
+.fork-preview { font-weight: 600; overflow-wrap: anywhere; }
+.fork-detail { font-family: var(--mono); }
+.row.wrap { flex-wrap: wrap; }
+.row.wrap > * { flex: 1 1 auto; }
+
+#population {
+  position: fixed;
+  left: 12px;
+  right: calc(var(--right-inset, 0px) + 12px);
+  bottom: 12px;
+  height: var(--graph-h, 190px);
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+#population header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: 36px;
+  padding: 0 6px 0 12px;
+}
+#population header strong { font-weight: 600; }
+.population-legend { display: flex; align-items: baseline; gap: 6px; color: var(--ink-2); white-space: nowrap; }
+.population-legend .value { color: var(--ink); margin-right: 8px; }
+.swatch { display: inline-block; width: 14px; height: 3px; border-radius: 2px; background: var(--c); align-self: center; }
+.population-readout { flex: 1; text-align: right; color: var(--ink-3); font: 11px var(--mono); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#population canvas { flex: 1; min-height: 0; width: 100%; display: block; cursor: crosshair; }
+#population[data-size="collapsed"] canvas { display: none; }
+
 /* --- Toasts ------------------------------------------------------------------------------ */
 
 #toasts {
   position: fixed;
   left: calc(var(--frame-x) + var(--frame-w) / 2);
-  bottom: 18px;
+  bottom: calc(18px + var(--bottom-inset, 0px));
   transform: translateX(-50%);
   display: grid;
   justify-items: center;
@@ -424,7 +544,8 @@ kbd {
 /* --- Cinema mode -------------------------------------------------------------------------- */
 
 .cinema-button { display: flex; align-items: center; justify-content: center; gap: 9px; width: 100%; margin-top: 18px; }
-.cinema-mode :is(#modes, #notice, #hud, #scale, #field-legend, #inspector, #drawer, #drawer-toggle, #specimen),
+.cinema-mode :is(#modes, #notice, #hud, #scale, #field-legend, #inspector, #drawer, #drawer-toggle, #specimen,
+  #population, #experiment, #fork-panel),
 .cinema-mode .toast:not(.toast-hint) { display: none; }
 .toast-hint { padding: 7px 14px; color: var(--ink-2); animation: hint 2.8s ease-in forwards; }
 @keyframes hint { 0%, 60% { opacity: 1; } 100% { opacity: 0; } }
@@ -435,7 +556,9 @@ kbd {
   #hud { width: 200px; padding: 10px 12px; }
   .hud-secondary { display: none !important; }
   #drawer { background: rgb(15 19 26 / 0.94); }
-  #toasts { left: 50%; bottom: 60px; }
+  #toasts { left: 50%; bottom: calc(60px + var(--bottom-inset, 0px)); }
+  #experiment { top: auto; bottom: calc(var(--bottom-inset, 0px) + 100px); }
+  #fork-panel { width: min(300px, calc(100vw - 28px)); }
 }
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }

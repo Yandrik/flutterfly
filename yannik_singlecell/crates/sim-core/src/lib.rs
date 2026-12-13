@@ -1,7 +1,9 @@
+pub mod butterfly;
 pub mod checkpoint;
 pub mod config;
 pub mod engine;
 pub mod eval_map;
+pub mod experiment;
 pub mod gpu;
 pub mod layout;
 pub mod renderer;

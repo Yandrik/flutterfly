@@ -2699,6 +2699,7 @@ dependencies = [
 name = "sim-server"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "axum",
  "blake3",
@@ -2708,6 +2709,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sim-core",
+ "tiny-skia",
  "tokio",
  "tower-http",
  "tracing",
