@@ -5,6 +5,7 @@ mod analysis_wire;
 mod seam_probe;
 mod bank;
 mod evaluation_map;
+mod telemetry;
 mod checkpoint;
 use bytemuck::{Pod, Zeroable};
 use serde::Serialize;
@@ -186,6 +187,7 @@ struct Opt {
     analysis_min_ms: u32,
     analysis_on_demand: bool,
     no_report_file: bool,
+    live_telemetry: bool,
     interactive_queue_ticks: u32,
     grid: u32,
     initial: u32,
@@ -297,6 +299,7 @@ impl Default for Opt {
             analysis_min_ms: 0,
             analysis_on_demand: false,
             no_report_file: false,
+            live_telemetry: false,
             interactive_queue_ticks: 4,
             grid: 64,
             initial: 256,
@@ -664,6 +667,10 @@ fn parse() -> Result<Opt, String> {
         }
         if k == "--analysis-on-demand" {
             o.analysis_on_demand = true;
+            continue;
+        }
+        if k == "--live-telemetry" {
+            o.live_telemetry = true;
             continue;
         }
         if k == "--no-report-file" {
@@ -2635,7 +2642,7 @@ fn main() {
         return;
     }
     if env::args().any(|x| x == "--help") {
-        println!("flutter-wgpu --list-adapters | --limits | [--batch 1..32] [--checkpoint FILE] [--evaluation-map FILE] [--resume FILE] [--medium-flow 0..2] [--daughter-noise -1..100] [--genome-groups 0..64] [--cohort-percent 10,20,30,40 --genome-seed N --spatial-seed N --bank-input JSON --bank-output JSON] --adapters 0,0,0 --grid 64 --initial 256 --capacity 3072 --seed 42 --ticks 2000 --every 20 --out out --perturb position|weight|none --slot 0 --delta 0.001 [--intervention-tick 0 --weight-index 0 --target-mode 0..3] [--verify-weights] [--supply 75 --basal 10 --move-cost 6 --crowd 2 --max-age 0 --mutation-rate 0.005 --mutation-step 0.12 --signal-decay 16 --resource-mode 2 --donation 1 --uptake 64 --signal-diff 8 --pressure 0 --affinity 0 --chemotaxis 0 --reach 3 --source-period 3000 --source-radius 7 --reserve-diff 32 --reserve-decay 128 --morphogen-scale 0 --sensor-frame 0 --brain-period 1 --memory-percent 100 --birth-density 0 --controller-mode 0 --pulse-period 0 --signal-cost 0 --cic 0 --ambient 0 --immigration-period 0 --smooth-transport 0 --directional-signals 0 --hidden-size 64 --niche-strength 0 --chemistry-strength 0 --age-cost 0 --division-cost 0 --trait-mutation 0.06 --polar-signals 0 --alignment-strength 0 --polar-turn 15 --polar-decay 32 --native-fields 0 --mutation-budget -1] [--quorum-metabolism 0|1 --quorum-eta-percent 100..140 --corpse-field 0|1 --bilateral-sensing 0|1 --resource-thermostat 0|1 --population-pi 0|1] [--legacy-live-readback] [--full-cell-layout] [--compact-cell-layout] [--gpu-profile] [--legacy-submit] [--ungrouped-live] [--hash-genomes] [--final-only-files] [--stream-port PORT --analysis-min-ms N --analysis-on-demand --no-report-file --record-snapshots]");
+        println!("flutter-wgpu --list-adapters | --limits | [--batch 1..32] [--checkpoint FILE] [--evaluation-map FILE] [--resume FILE] [--medium-flow 0..2] [--daughter-noise -1..100] [--genome-groups 0..64] [--cohort-percent 10,20,30,40 --genome-seed N --spatial-seed N --bank-input JSON --bank-output JSON] --adapters 0,0,0 --grid 64 --initial 256 --capacity 3072 --seed 42 --ticks 2000 --every 20 --out out --perturb position|weight|none --slot 0 --delta 0.001 [--intervention-tick 0 --weight-index 0 --target-mode 0..3] [--verify-weights] [--supply 75 --basal 10 --move-cost 6 --crowd 2 --max-age 0 --mutation-rate 0.005 --mutation-step 0.12 --signal-decay 16 --resource-mode 2 --donation 1 --uptake 64 --signal-diff 8 --pressure 0 --affinity 0 --chemotaxis 0 --reach 3 --source-period 3000 --source-radius 7 --reserve-diff 32 --reserve-decay 128 --morphogen-scale 0 --sensor-frame 0 --brain-period 1 --memory-percent 100 --birth-density 0 --controller-mode 0 --pulse-period 0 --signal-cost 0 --cic 0 --ambient 0 --immigration-period 0 --smooth-transport 0 --directional-signals 0 --hidden-size 64 --niche-strength 0 --chemistry-strength 0 --age-cost 0 --division-cost 0 --trait-mutation 0.06 --polar-signals 0 --alignment-strength 0 --polar-turn 15 --polar-decay 32 --native-fields 0 --mutation-budget -1] [--quorum-metabolism 0|1 --quorum-eta-percent 100..140 --corpse-field 0|1 --bilateral-sensing 0|1 --resource-thermostat 0|1 --population-pi 0|1] [--legacy-live-readback] [--full-cell-layout] [--compact-cell-layout] [--gpu-profile] [--legacy-submit] [--ungrouped-live] [--hash-genomes] [--final-only-files] [--stream-port PORT --analysis-min-ms N --analysis-on-demand --live-telemetry --no-report-file --record-snapshots]");
         return;
     }
     let o = parse().unwrap_or_else(|e| panic!("{e}"));
@@ -2729,6 +2736,11 @@ fn main() {
     drop(c);
     drop(w);
     drop(f);
+    let telemetry: Vec<_> = if o.live_telemetry && stream.is_some() { worlds.iter().map(|w| telemetry::Reduction::new(w,&o)).collect() } else { Vec::new() };
+    let mut last_telemetry: Option<Instant> = None;
+    let mut telemetry_bytes=0u64;
+    let mut telemetry_samples=0u64;
+    let mut telemetry_seconds=0.0f64;
     let mut trace = Trace::default();
     // Group only worlds that share a device. Each world has private uniform and storage buffers.
     // Per-world compute pass order remains identical, with the same tick written before submission.
@@ -2962,6 +2974,12 @@ fn main() {
                 publish(&mut stream, 1, &bytes).expect("publish analytical frame");
                 wire_bytes += bytes.len() as u64 + 5;
                 analysis_stream_bytes += bytes.len() as u64 + 5;
+                if !telemetry.is_empty() {
+                    let totals:Vec<_>=snapshots.iter().map(telemetry::Totals::from_snapshot).collect();
+                    let packet=serde_json::to_vec(&serde_json::json!({"tick":tick,"worlds":totals})).unwrap();
+                    publish(&mut stream,3,&packet).expect("publish telemetry");
+                    telemetry_bytes+=packet.len() as u64+5; wire_bytes+=packet.len() as u64+5; telemetry_samples+=1; last_telemetry=Some(Instant::now());
+                }
             }
             // JSON files remain the scientific export / offline compatibility format.
             if save_frame {
@@ -3005,6 +3023,15 @@ fn main() {
                 println!("{summary}");
             }
             analysis_cpu += analysis_start.elapsed().as_secs_f64();
+        }
+        // Low-frequency, read-only totals do not serialize individual cells or fields.
+        if !telemetry.is_empty() && last_telemetry.map_or(true,|t|t.elapsed()>=Duration::from_secs(1)) {
+            let started=Instant::now();
+            let totals:Vec<_>=telemetry.iter().zip(&worlds).map(|(r,w)|r.sample(w)).collect();
+            let packet=serde_json::to_vec(&serde_json::json!({"tick":tick,"worlds":totals})).unwrap();
+            publish(&mut stream,3,&packet).expect("publish telemetry");
+            telemetry_bytes+=packet.len() as u64+5; wire_bytes+=packet.len() as u64+5; telemetry_samples+=1;
+            telemetry_seconds+=started.elapsed().as_secs_f64();last_telemetry=Some(Instant::now());
         }
         // Retire completed samples immediately instead of waiting for two newer samples.
         // FIFO order preserves the original sample ordering, including grouped devices.
@@ -3115,7 +3142,7 @@ fn main() {
     let analytics_ms = percentiles(&mut analytical_latency);
     let publish_age_ms = percentiles(&mut live_publish_age);
     let wall_seconds = start.elapsed().saturating_sub(paused_time).as_secs_f64();
-    let gpu_buffer_bytes = worlds.iter().map(World::allocated_bytes).sum::<u64>();
+    let gpu_buffer_bytes = worlds.iter().map(World::allocated_bytes).sum::<u64>()+telemetry.iter().map(telemetry::Reduction::bytes).sum::<u64>();
     let gpu_staging_bytes = devices
         .values()
         .map(|gpu| gpu.staging_allocated_bytes())
@@ -3137,7 +3164,7 @@ fn main() {
         "cpu_wall_stage_seconds":{"submit":perf[0],"analytics_read_and_decode":perf[1],
             "live_map_pack_and_publish":perf[2],"live_schedule":live_schedule_seconds,
             "queue_backpressure":perf[3]},
-        "counts":counts,
+        "counts":counts,"telemetry_samples":telemetry_samples,"telemetry_stream_bytes":telemetry_bytes,"telemetry_wall_seconds":telemetry_seconds,
         "live_readback_latency_ms_p50_p95_p99":live_ms,
         "live_ms_first_4096_p50_p95_p99":live_ms,
         "analytical_readback_latency_ms_p50_p95_p99":analytics_ms,

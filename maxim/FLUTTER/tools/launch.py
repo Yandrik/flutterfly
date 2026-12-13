@@ -137,7 +137,7 @@ class FrameStream:
         self.listener=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
         self.listener.bind(('127.0.0.1',0));self.listener.listen(1);self.listener.settimeout(.2)
         self.port=self.listener.getsockname()[1];self.token=secrets.token_hex(32)
-        self.closed=threading.Event();self.lock=threading.Condition();self.finished=False;self.frames={};self.counter=0;self.received_counts={1:0,2:0};self.received_bytes={1:0,2:0};self.conn=None;self.error=None
+        self.closed=threading.Event();self.lock=threading.Condition();self.finished=False;self.frames={};self.counter=0;self.received_counts={1:0,2:0,3:0};self.received_bytes={1:0,2:0,3:0};self.conn=None;self.error=None
         self.thread=threading.Thread(target=self.receive,daemon=True);self.thread.start()
     @staticmethod
     def exact(conn,n):
@@ -160,7 +160,7 @@ class FrameStream:
                 conn.settimeout(None)
                 while not self.closed.is_set():
                     kind,n=struct.unpack('<BI',self.exact(conn,5))
-                    if kind not in (1,2) or not 0<n<=512*1024*1024:raise ValueError('Invalid frame header')
+                    if kind not in (1,2,3) or not 0<n<=(65536 if kind==3 else 512*1024*1024):raise ValueError('Invalid frame header')
                     data=self.exact(conn,n)
                     with self.lock:
                         self.counter+=1;self.frames[kind]=(str(self.counter),data);self.received_counts[kind]+=1;self.received_bytes[kind]+=n;self.lock.notify_all()
@@ -209,6 +209,10 @@ class Manager:
                     st=(out/'latest.json').stat();d['frame_version']=str(st.st_mtime_ns);d['frame_bytes']=st.st_size
             except OSError:pass
         d['has_frame']=d['frame_version'] is not None
+        _,totals=stream.get(3) if stream else (None,None)
+        if totals is not None:
+            try:d['telemetry']=json.loads(totals)
+            except (ValueError,UnicodeError):pass
         if out and d['phase']=='running':
             if (out/'pause.request').exists():
                 d['phase']='paused' if (out/'paused.ack').exists() else 'pausing';d['message']='Paused at committed tick' if d['phase']=='paused' else 'Waiting for tick boundary'
@@ -548,7 +552,7 @@ class Manager:
         try:
             stream=FrameStream()
             with self.lock:self.stream=stream
-            args+=['--stream-port',str(stream.port)]
+            args+=['--stream-port',str(stream.port),'--live-telemetry']
             try:code=self.execute(args,folder/'simulation.log',cancel,out,stream)
             finally:stream.close()
             if cancel.is_set():self.update(phase='stopped',message='Stopped; last sample available for export')
@@ -573,10 +577,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local():return self.reply({'error':'Invalid host'},403)
         m=self.server.manager;u=urlsplit(self.path)
         if u.path in ('/','/index.html'):return self.reply((ROOT/'web'/'index.html').read_bytes(),kind='text/html; charset=utf-8')
-        assets={'/analysis-wire.js':('analysis-wire.js','text/javascript; charset=utf-8'),'/app.js':('app.js','text/javascript; charset=utf-8'),'/environments.js':('environments.js','text/javascript; charset=utf-8'),'/optics.js':('optics.js','text/javascript; charset=utf-8'),'/morphology.js':('morphology.js','text/javascript; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8')}
+        assets={'/discovery.js':('discovery.js','text/javascript; charset=utf-8'),'/analysis-wire.js':('analysis-wire.js','text/javascript; charset=utf-8'),'/app.js':('app.js','text/javascript; charset=utf-8'),'/environments.js':('environments.js','text/javascript; charset=utf-8'),'/optics.js':('optics.js','text/javascript; charset=utf-8'),'/morphology.js':('morphology.js','text/javascript; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8')}
         if u.path in assets:
             name,kind=assets[u.path];return self.reply((ROOT/'web'/name).read_bytes(),kind=kind)
-        if u.path=='/api/meta':return self.reply({'version':'0.31','environments':catalog(),'schema':{k:[v[0].__name__,*v[1:]] for k,v in SCHEMA.items()},'presets':[{'name':n,'description':d,'config':DEFAULT|p,'primary':i<len(ACTIVE_PRESETS)} for i,(n,d,p) in enumerate(PRESETS)],'initial':m.initial,'defaults':DEFAULT,'adapters':{i:v[2] for i,v in m.found.items()},'token':m.token,'architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4}})
+        if u.path=='/api/meta':return self.reply({'version':'0.32','environments':catalog(),'schema':{k:[v[0].__name__,*v[1:]] for k,v in SCHEMA.items()},'presets':[{'name':n,'description':d,'config':DEFAULT|p,'primary':i<len(ACTIVE_PRESETS)} for i,(n,d,p) in enumerate(PRESETS)],'initial':m.initial,'defaults':DEFAULT,'adapters':{i:v[2] for i,v in m.found.items()},'token':m.token,'architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4}})
         if u.path=='/api/universe':return self.reply(m.universe_status())
         if u.path=='/api/universe/searches':return self.reply(m.universe_searches())
         if u.path=='/api/checkpoints':return self.reply(m.checkpoints())
@@ -678,6 +682,7 @@ def main():
     if listing.returncode:raise RuntimeError('GPU enumeration failed')
     found=parse_adapters(listing.stdout)
     initial=(DEFAULT if a.legacy_start else REFERENCE_TEMPLATE).copy()
+    if not a.legacy_start and a.seed is None:initial['seed']=secrets.randbits(31)
     initial.update({k:getattr(a,k) for k in DEFAULT if getattr(a,k) is not None})
     if a.intervention_tick is None and (initial['perturb']=='none' or (initial['ticks'] and initial['ticks']<initial['intervention_tick'])):initial['intervention_tick']=0
     validate(initial,found)

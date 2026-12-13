@@ -18,7 +18,7 @@ def mock_engine():
     profile='--gpu-profile' in a
     if profile:a.remove('--gpu-profile')
     manual='--analysis-on-demand' in a;no_report='--no-report-file' in a
-    for flag in ('--analysis-on-demand','--no-report-file','--final-only-files'):
+    for flag in ('--analysis-on-demand','--no-report-file','--final-only-files','--live-telemetry'):
         if flag in a:a.remove(flag)
     c=dict(zip(a[::2],a[1::2]));n=int(c['--grid']);ticks=int(c['--ticks']);out=Path(c['--out']);pop=int(c['--initial'])
     if ticks==17:print('deliberate mock failure',flush=True);return 9
@@ -33,13 +33,18 @@ def mock_engine():
         if sock:sock.sendall(struct.pack('<BI',1,len(payload))+payload)
         if not sock or record:
             tmp=out/'latest.tmp';tmp.write_bytes(payload);os.replace(tmp,out/'latest.json')
-    frame(0)
+    def telemetry(t):
+        if not sock:return
+        worlds=[dict(population=pop,births=t,deaths=t,immigrants=0,total_energy=pop*2048,field_energy=4096,reserve_energy=0,corpse_units=0,mean_generation=0,mean_age=t)]*(1 if c.get('--experiment-mode')=='1' else 3)
+        payload=json.dumps(dict(tick=t,worlds=worlds)).encode();sock.sendall(struct.pack('<BI',3,len(payload))+payload)
+    frame(0);telemetry(0)
     if ticks==launch.SMOKE_TICKS or 0<ticks<500:
         frame(ticks)
         if not no_report:(out/'performance.json').write_text(json.dumps({'ticks':ticks,'gpu_profile':[{'profile':{'requested':profile}}]}))
         return 0
     for t in range(1,1000):
         time.sleep(.05)
+        telemetry(t)
         request=out/'analysis.request'
         # The manual policy's mock keeps the initial committed detail until a request,
         # pause or stop. Existing matched-world tests retain periodic detail.
@@ -77,6 +82,7 @@ class ManagerTest(unittest.TestCase):
         self.assertEqual(d['analysis_policy'],'manual');self.assertFalse(d['persistent']);self.assertFalse(d['save_diagnostics'])
         self.assertFalse((Path(self.tmp.name)/r).exists());self.assertFalse((temp/'simulation.log').exists());self.assertFalse((temp/'config.json').exists())
         t=self.req('/api/frame?run='+r)['tick'];time.sleep(.2);self.assertEqual(self.req('/api/frame?run='+r)['tick'],t)
+        live=self.req('/api/status')['telemetry'];self.assertGreater(live['tick'],t);self.assertGreater(live['worlds'][0]['births'],0);self.assertEqual(live['worlds'][0]['deaths'],live['worlds'][0]['births'])
         self.req('/api/analysis',{'run':r});time.sleep(.2);self.assertGreater(self.req('/api/frame?run='+r)['tick'],t)
         self.req('/api/stop',{});self.until('stopped');self.assertIsNone(self.req('/api/performance?run='+r)['report']);self.assertFalse((self.m.out/'performance.json').exists())
         with urlopen(self.url+'/api/report?run='+r) as resp:
@@ -161,6 +167,7 @@ class ManagerTest(unittest.TestCase):
         a=self.req('/api/start',c);r=a['run'];self.until('running')
         self.req('/api/pause',{});self.until('paused')
         t=self.req('/api/frame?run='+r)['tick'];time.sleep(.2);self.assertEqual(self.req('/api/frame?run='+r)['tick'],t)
+        live=self.req('/api/status')['telemetry'];self.assertGreater(live['tick'],t);self.assertGreater(live['worlds'][0]['births'],0);self.assertEqual(live['worlds'][0]['deaths'],live['worlds'][0]['births'])
         with urlopen(self.url+'/api/report?run='+r) as resp:
             z=zipfile.ZipFile(io.BytesIO(resp.read()));self.assertIsNone(z.testzip());self.assertIn('out/latest.json',z.namelist());self.assertEqual(json.loads(z.read('config.json'))['intervention_tick'],400)
         self.req('/api/resume',{});self.until('running');time.sleep(.2);self.assertGreater(self.req('/api/frame?run='+r)['tick'],t)

@@ -1,10 +1,16 @@
-# FLUTTER 0.31 — Ecological & Architectural Consolidation
+# FLUTTER 0.32 — Live Observatory
 
 Strange Attractors / Flutterfly: GPU neural particle-field artificial life, genome discovery and deterministic counterfactual experiments. This is the existing FLUTTER Rust/wgpu simulator, not the Flutter UI toolkit.
 
 **Status: source integration candidate, not a native-GPU-validated release.** The previous 0.21 dual-runtime implementation is retired from the application. There is one manager, one executable, one settings schema, one simulation kernel and one checkpoint/search workflow. The peer implementation is not launched. Historical GPU measurements apply to previous builds only.
 
-## New in 0.31 — Ecological & Architectural Consolidation
+## New in 0.32 — Live Observatory
+
+Ordinary live runs now send a small, independent totals packet about once per second; population, cumulative births/deaths/arrivals and energy pools update even when detailed snapshots are on demand. No additional persistent logging by default. **Overview** has energy-pool and individual reservoir graphs, and explicit CSV export. **Discover** on each canvas lists observed energy-rich/persistent holders, fast movers and dense groups; it does not invent predators or organisms. Category randomization samples each eligible active field, with protected/inactive/experimental reasons visible. Global randomization still excludes genome settings and seeds. Fresh launches use an entropy-selected world seed; **Reroll & start** changes the seed(s) and starts with all other settings unchanged. The established shared-genome Development configuration remains the baseline; **Allow evolution** now ensures nonzero mutation. See [implementation, peer feeding audit and native acceptance gates](docs/OBSERVATORY_v032.md).
+
+Native Rust/GPU validation pending. Simulation WGSL and configuration presets unchanged. Preserve older builds for their checkpoint fingerprints.
+
+## New in 0.31 — Ecological & Architectural Consolidation (historical)
 
 **Native compilation and hardware validation pending.** Development retains its previous intended rules; the new **Coupled ecology · experimental** preset activates five independently ablatable mechanisms: quorum nutrient conversion, corpse chemistry, bilateral sensing, adaptive nutrient supply and PI population regulation. No additional recurrent neurons or forced cohesion. The peer equations are adapted to the FLUTTER integer field model, not an exact peer port. 140% peak conversion intentionally permits energy amplification; 100% is the conservative control. Corpse chemistry replaces the otherwise unused donation plane and is separately accounted from energy.
 

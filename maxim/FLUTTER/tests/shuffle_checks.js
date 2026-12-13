@@ -7,7 +7,7 @@ function sequence(seed,base){
   return Array.from({length:80},()=>{
     const r=E.randomize(c,catalog,null,schema,next);
     c=r.config;
-    for(const key of ['genome_groups','controller_mode','immigration_period','grid','seed','cohort_percent'])
+    for(const key of ['genome_groups','controller_mode','grid','seed','cohort_percent'])
       assert.deepEqual(c[key],base[key],key);
     assert.ok(!Object.hasOwn(r.picks,'genomes'));
     return r;

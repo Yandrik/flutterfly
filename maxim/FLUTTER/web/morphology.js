@@ -9,7 +9,7 @@ function randomCounts(n,m,seed){let x=(seed>>>0)||1;const c=new Uint32Array(m*m)
 // Bounded LRU: no change to the reference samples or returned metric.
 const nullCache=new Map();
 function uniformNull(n,m,threshold){const key=`${n}:${m}:${threshold}`;if(nullCache.has(key)){const v=nullCache.get(key);nullCache.delete(key);nullCache.set(key,v);return v;}let value=0;for(const seed of [101,202,303])value+=components(randomCounts(n,m,seed),m,threshold).reduce((s,g)=>s+g.mass,0)/Math.max(1,n)/3;nullCache.set(key,value);if(nullCache.size>128)nullCache.delete(nullCache.keys().next().value);return value;}
-function analyze(points,grid,prev=null,tick=0){
+function analyze(points,grid,prev=null,tick=0,options={}){
  const m=Math.min(64,Math.max(4,Math.floor(grid/2))),n=points.length,mean=n/(m*m),threshold=Math.max(3,Math.ceil(mean+2*Math.sqrt(mean))),counts=new Uint32Array(m*m),pointBins=new Uint32Array(n);
  for(let i=0;i<n;i++){const p=points[i],x=Math.min(m-1,Math.max(0,Math.floor(p.x/grid*m))),y=Math.min(m-1,Math.max(0,Math.floor(p.y/grid*m)));pointBins[i]=y*m+x;counts[pointBins[i]]++;}
  const groups=components(counts,m,threshold),owners=new Int32Array(m*m).fill(-1);groups.forEach((g,j)=>{g.members=new Set();g.founders=new Map();g.sx=0;g.sy=0;g.speed=0;g.cx=0;g.cy=0;g.dx=0;g.dy=0;for(const b of g.bins)owners[b]=j;});
@@ -18,7 +18,7 @@ function analyze(points,grid,prev=null,tick=0){
  groups.forEach((g,i)=>{const tally=new Map();for(const k of g.members){const j=oldOwner.get(k);if(j!==undefined)tally.set(j,(tally.get(j)||0)+1);}for(const [j,v] of tally){const score=v/(g.members.size+old[j].members.size-v);if(score>=.25)matches.push({i,j,score});}});
  matches.sort((a,b)=>b.score-a.score||a.i-b.i||a.j-b.j);const used=new Set(),assigned=new Set();for(const {i,j,score} of matches){if(used.has(j)||assigned.has(i))continue;const g=groups[i],o=old[j];g.id=o.id;g.first=o.first;g.observations=o.observations+1;g.overlap=score;used.add(j);assigned.add(i);}
  for(const g of groups){if(g.id===undefined){g.id=next++;g.first=tick;g.observations=1;g.overlap=0;}g.duration=tick-g.first;g.polarization=g.speed?Math.hypot(g.sx,g.sy)/g.speed:0;g.meanSpeed=g.speed/g.mass;g.dominance=Array.from(g.founders.values()).reduce((a,b)=>Math.max(a,b),0)/g.mass;g.x=((Math.atan2(g.dx,g.cx)/(2*Math.PI)+1)%1)*grid;g.y=((Math.atan2(g.dy,g.cy)/(2*Math.PI)+1)%1)*grid;}
- const fraction=groups.reduce((s,g)=>s+g.mass,0)/Math.max(1,n);const nullFraction=uniformNull(n,m,threshold);
+ const fraction=groups.reduce((s,g)=>s+g.mass,0)/Math.max(1,n);const nullFraction=options.nullReference===false?null:uniformNull(n,m,threshold);
  const vm=Math.max(1,Math.floor(grid/4)),occupied=new Set();for(const p of points)occupied.add(Math.floor(((p.y%grid+grid)%grid)*vm/grid)*vm+Math.floor(((p.x%grid+grid)%grid)*vm/grid));const voidFraction=1-occupied.size/(vm*vm),voidNull=n===0?1:(1-1/(vm*vm))**n;
  return {m,threshold,groups,next,fraction,nullFraction,voidFraction,voidNull,founders:histogram(points,'founder'),generations:histogram(points,'generation'),tick,population:n};
 }
