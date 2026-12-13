@@ -190,3 +190,125 @@ export function fillSelect(
   );
   if (options.some((o) => o.value === previous)) select.value = previous;
 }
+
+const RANGE_POSITIONS = 1000;
+
+export interface RangeSliderOptions {
+  label: string;
+  value: readonly [number, number];
+  /** Value at a slider position in 0..1, and back. */
+  fromPosition: (p: number) => number;
+  toPosition: (v: number) => number;
+  /** Smallest and largest value, for typing. */
+  min: number;
+  max: number;
+  /** Decimals of a value. */
+  digits: number;
+  onInput: (v: [number, number]) => void;
+}
+
+/** Two-thumb slider for a low-to-high range, with the ends also typeable. */
+export class RangeSlider {
+  readonly el: HTMLElement;
+  private readonly track = h("div", { class: "range2-track" });
+  private readonly lowThumb: HTMLInputElement;
+  private readonly highThumb: HTMLInputElement;
+  private readonly lowText: HTMLInputElement;
+  private readonly highText: HTMLInputElement;
+  private value: [number, number];
+
+  constructor(private readonly opts: RangeSliderOptions) {
+    this.value = [opts.value[0], opts.value[1]];
+    const id = `range-${nextId++}`;
+    const thumb = (end: string) =>
+      h("input", { type: "range", min: 0, max: RANGE_POSITIONS, step: 1, "aria-label": `${opts.label}, ${end}` });
+    const text = (end: string) =>
+      h("input", {
+        type: "number",
+        min: opts.min,
+        max: opts.max,
+        step: opts.digits > 0 ? 10 ** -opts.digits : 1,
+        "aria-label": `${opts.label}, ${end}`,
+      });
+    this.lowThumb = thumb("low");
+    this.highThumb = thumb("high");
+    this.lowText = text("low");
+    this.highText = text("high");
+    this.lowThumb.id = id;
+    this.track.append(this.lowThumb, this.highThumb);
+    this.el = h(
+      "div",
+      { class: "range2" },
+      h("label", { for: id }, opts.label),
+      h("span", { class: "range2-ends" }, this.lowText, h("span", { "aria-hidden": "true" }, "–"), this.highText),
+      this.track,
+    );
+    const fromThumb = (input: HTMLInputElement) => this.round(opts.fromPosition(input.valueAsNumber / RANGE_POSITIONS));
+    // The moved thumb keeps its own position: snapping it to the rounded value would undo small steps.
+    this.lowThumb.addEventListener("input", () => {
+      if (this.lowThumb.valueAsNumber > this.highThumb.valueAsNumber) this.lowThumb.valueAsNumber = this.highThumb.valueAsNumber;
+      this.set([Math.min(fromThumb(this.lowThumb), this.value[1]), this.value[1]], this.lowThumb);
+    });
+    this.highThumb.addEventListener("input", () => {
+      if (this.highThumb.valueAsNumber < this.lowThumb.valueAsNumber) this.highThumb.valueAsNumber = this.lowThumb.valueAsNumber;
+      this.set([this.value[0], Math.max(fromThumb(this.highThumb), this.value[0])], this.highThumb);
+    });
+    this.lowText.addEventListener("change", () => {
+      const v = this.typed(this.lowText);
+      this.set(v === null ? this.value : [v, Math.max(v, this.value[1])]);
+    });
+    this.highText.addEventListener("change", () => {
+      const v = this.typed(this.highText);
+      this.set(v === null ? this.value : [Math.min(v, this.value[0]), v]);
+    });
+    this.paint();
+  }
+
+  get current(): [number, number] {
+    return [this.value[0], this.value[1]];
+  }
+
+  set disabled(off: boolean) {
+    for (const input of [this.lowThumb, this.highThumb, this.lowText, this.highText]) input.disabled = off;
+  }
+
+  /** Shows a value without reporting it. */
+  show(value: readonly [number, number]): void {
+    if (value[0] === this.value[0] && value[1] === this.value[1]) return;
+    this.value = [value[0], value[1]];
+    this.paint();
+  }
+
+  private set(value: [number, number], moved?: HTMLInputElement): void {
+    const changed = value[0] !== this.value[0] || value[1] !== this.value[1];
+    this.value = value;
+    this.paint(moved);
+    if (changed) this.opts.onInput(this.current);
+  }
+
+  private typed(input: HTMLInputElement): number | null {
+    const v = input.valueAsNumber;
+    return Number.isFinite(v) ? this.round(clamp(v, this.opts.min, this.opts.max)) : null;
+  }
+
+  private round(v: number): number {
+    const f = 10 ** this.opts.digits;
+    return clamp(Math.round(v * f) / f, this.opts.min, this.opts.max);
+  }
+
+  private paint(moved?: HTMLInputElement): void {
+    const [lo, hi] = this.value;
+    const pos = (v: number) => clamp(this.opts.toPosition(v), 0, 1);
+    if (moved !== this.lowThumb) this.lowThumb.valueAsNumber = Math.round(pos(lo) * RANGE_POSITIONS);
+    if (moved !== this.highThumb) this.highThumb.valueAsNumber = Math.round(pos(hi) * RANGE_POSITIONS);
+    // Both thumbs at the right end: only the low one can still move, so it goes on top.
+    this.lowThumb.classList.toggle("top", pos(lo) > 0.5);
+    this.track.style.setProperty("--lo", String(pos(lo)));
+    this.track.style.setProperty("--hi", String(pos(hi)));
+    const text = (v: number) => v.toFixed(this.opts.digits);
+    if (document.activeElement !== this.lowText) this.lowText.value = text(lo);
+    if (document.activeElement !== this.highText) this.highText.value = text(hi);
+    this.lowThumb.setAttribute("aria-valuetext", text(lo));
+    this.highThumb.setAttribute("aria-valuetext", text(hi));
+  }
+}

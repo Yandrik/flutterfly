@@ -228,6 +228,29 @@ export interface SweepRequest {
   fast: boolean;
   world: string | null;
   pause_live: boolean;
+  /** Where cells get energy; none keeps the dissolved field alone. */
+  energy?: EnergySource;
+  /** Search ranges that differ from the defaults of `search_ranges.json`. */
+  ranges?: Record<string, SearchRange>;
+}
+
+export type EnergySource = "fields" | "food" | "mix";
+export type ChoiceValue = string | number | boolean;
+/** `[low, high]`, chirality also `[low, high, zero_share]`, or the allowed options of a choice. */
+export type SearchRange = number[] | ChoiceValue[];
+
+/** One searched lever of `search_ranges.json` (`/api/sweep/space`). */
+export interface RangeSpec {
+  key: string;
+  label: string;
+  group: string;
+  kind: "linear" | "log" | "int" | "int_log" | "choice" | "chirality" | "scale";
+  requires?: "food" | "food_oases" | "predation";
+  options?: { value: ChoiceValue; label: string; weight: number }[];
+  default: SearchRange;
+  limits?: [number, number];
+  digits?: number;
+  zero_share?: number;
 }
 
 export interface SweepProgress {
@@ -383,6 +406,8 @@ export interface LoadJob {
   initial_state_hash?: string;
   /** Neurons per cell of a `preset` world. */
   rnn_hidden?: number;
+  /** Physics of a `preset` world; the preset's own values when left out. */
+  physics?: Physics;
 }
 
 /** Cuts an organism out of a checkpoint and transplants copies of it into a new, larger world. */

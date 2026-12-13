@@ -3,6 +3,7 @@ import type {
   CheckpointInfo,
   GpuInfo,
   PresetInfo,
+  RangeSpec,
   Steer,
   SweepRequest,
   SweepStatus,
@@ -59,6 +60,8 @@ async function request<T>(method: string, path: string, body?: unknown, timeoutM
   return data;
 }
 
+export const fetchSweepSpace = () =>
+  request<{ params: RangeSpec[] }>("GET", "/api/sweep/space").then((s) => s.params);
 export const fetchSweep = () => request<SweepStatus>("GET", "/api/sweep");
 export const startSweep = (sweep: SweepRequest) => request<SweepStatus>("POST", "/api/sweep/start", sweep);
 export const stopSweep = (force: boolean) => request<SweepStatus>("POST", "/api/sweep/stop", { force });

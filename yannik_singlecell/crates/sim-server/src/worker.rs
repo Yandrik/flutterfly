@@ -778,6 +778,7 @@ fn handle_client_command(
             genome_bank_id,
             initial_state_hash,
             rnn_hidden,
+            physics,
         } => {
             if let Some(ckpt_id) = checkpoint_id.filter(|s| !s.is_empty()) {
                 // Sanitize filename to prevent path traversal
@@ -827,7 +828,12 @@ fn handle_client_command(
                         },
                         _ => network,
                     };
-                    resolve_preset(&preset_name, seed).and_then(|cfg| network.apply(cfg))
+                    resolve_preset(&preset_name, seed).and_then(|mut cfg| {
+                        if let Some(p) = &physics {
+                            p.apply_to(&mut cfg);
+                        }
+                        network.apply(cfg)
+                    })
                 };
                 let launch = target_cfg_res.and_then(|cfg| {
                     let mut genomes = Vec::new();

@@ -151,6 +151,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="override any SimConfig field including Approach A/B/C extensions (repeatable)",
     )
     sweep.add_argument(
+        "--ranges",
+        type=Path,
+        default=None,
+        metavar="JSON",
+        help="JSON object of search ranges replacing those of search_ranges.json, e.g. "
+        '{"motor_strength": [0.1, 0.3], "predation": [true, false]}',
+    )
+    sweep.add_argument(
         "--dense",
         action="store_true",
         help="connect every neuron to all others instead of at most 32",
@@ -477,7 +485,17 @@ def _build_search_space(args: argparse.Namespace) -> SearchSpace:
         initial_pop=None if initial_pop is None else int(initial_pop),
         clonal_founders=args.clonal_founders,
         overrides=overrides,
+        ranges=_load_ranges(getattr(args, "ranges", None)),
     )
+
+
+def _load_ranges(path: Path | None) -> dict[str, object]:
+    if path is None:
+        return {}
+    data = json.loads(Path(path).read_text())
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: search ranges must be a JSON object")
+    return data
 
 
 def _sweep(args: argparse.Namespace) -> int:

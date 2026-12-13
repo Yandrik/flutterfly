@@ -540,6 +540,14 @@ async fn api_sweep(
     }
 }
 
+async fn api_sweep_space() -> Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        crate::sweep::SEARCH_RANGES,
+    )
+        .into_response()
+}
+
 async fn api_sweep_start(
     State(state): State<Arc<AppState>>,
     axum::Json(request): axum::Json<SweepRequest>,
@@ -1042,6 +1050,7 @@ async fn main() -> Result<()> {
                 .route("/api/archive", get(api_archive))
                 .route("/api/archive/media/{*path}", get(api_archive_media))
                 .route("/api/sweep", get(api_sweep))
+                .route("/api/sweep/space", get(api_sweep_space))
                 .route("/api/sweep/start", post(api_sweep_start))
                 .route("/api/sweep/stop", post(api_sweep_stop))
                 .route("/api/sweep/steer", put(api_sweep_steer))

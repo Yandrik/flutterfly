@@ -7,7 +7,8 @@ import json
 import math
 import random
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import cached_property
 
 from pathlib import Path
 
@@ -34,6 +35,8 @@ MIN_AMBIENT_WITHOUT_OASES = 0.004
 # Complete schema of overrideable `SimConfig` fields (crates/sim-core/src/config.rs).
 _INIT_MODES = ("uniform", "clonal", "genome_bank")
 _SENSOR_FRAMES = ("polarity", "cartesian")
+_FOOD_SPAWNS = ("uniform", "fixed", "moving", "relocating")
+_BOOL_FIELDS = frozenset({"food_particles", "replace_energy", "predation"})
 _STRUCTURAL_FIELDS = frozenset({"grid_size", "target_pop", "max_cells", "initial_pop"})
 _MANAGED_FIELDS = frozenset({"preset_name", "seed"})
 _INT_FIELDS = frozenset(
@@ -45,6 +48,8 @@ _INT_FIELDS = frozenset(
         "num_oases",
         "rnn_hidden",
         "rnn_fan_in",
+        "food_oasis_count",
+        "food_oasis_lifetime",
     }
 )
 #: Fan-in of `rnn_fan_in = 0` (`DEFAULT_FAN_IN` in crates/sim-core/src/rnn.rs).
@@ -102,14 +107,23 @@ _FLOAT_FIELDS = frozenset(
         "epigenetic_asym_sigma",
         "init_weight_std",
         "lineage_drift_prob",
+        "food_spawn_rate",
+        "food_energy",
+        "food_oasis_radius",
+        "food_oasis_speed",
+        "predation_ratio",
+        "predation_efficiency",
     }
 )
 _ENUM_FIELDS: dict[str, tuple[str, ...]] = {
     "init_mode": _INIT_MODES,
     "sensor_frame": _SENSOR_FRAMES,
+    "food_spawn": _FOOD_SPAWNS,
 }
 _POSITIVE_FLOAT_FIELDS = frozenset({"cell_diameter_texels", "dt"})
-SIM_CONFIG_FIELDS = _INT_FIELDS | _FLOAT_FIELDS | frozenset(_ENUM_FIELDS) | {"decay_morphogens"}
+SIM_CONFIG_FIELDS = (
+    _INT_FIELDS | _FLOAT_FIELDS | _BOOL_FIELDS | frozenset(_ENUM_FIELDS) | {"decay_morphogens"}
+)
 
 
 @dataclass(frozen=True)
@@ -120,6 +134,10 @@ class Param:
     decode: Callable[[float], object]
     encode: Callable[[object], float]
     discrete: bool = False
+    #: Only matters while pellets (`food`), pellet oases (`food_oases`) or `predation` are on.
+    requires: str | None = None
+    #: The range holds a single value, so mutations leave it alone.
+    fixed: bool = False
 
 
 def _sig(x: float) -> float:
@@ -135,19 +153,49 @@ def _log(name: str, lo: float, hi: float) -> Param:
     return Param(name, lambda u: _sig(lo * math.exp(u * ratio)), lambda v: math.log(v / lo) / ratio)
 
 
+def _int(name: str, lo: int, hi: int) -> Param:
+    span = hi - lo + 1
+    return Param(
+        name,
+        lambda u: min(hi, lo + int(u * span)),
+        lambda v: (float(v) - lo + 0.5) / span,
+    )
+
+
+def _int_log(name: str, lo: int, hi: int) -> Param:
+    ratio = math.log(hi / lo)
+    return Param(
+        name,
+        lambda u: max(lo, min(hi, round(lo * math.exp(u * ratio)))),
+        lambda v: math.log(max(float(v), 1e-9) / lo) / ratio,
+    )
+
+
 def _choice(name: str, *options: object) -> Param:
     n = len(options)
     return Param(
         name,
         lambda u: options[min(int(u * n), n - 1)],
-        lambda v: (options.index(v) + 0.5) / n,
+        lambda v: (_index(options, v) + 0.5) / n,
         discrete=True,
     )
 
 
-def _morphogen_decay() -> Param:
+def _same(a: object, b: object) -> bool:
+    """Equality that keeps `False` apart from `0` and `1` apart from `True`."""
+    return type(a) is type(b) and a == b
+
+
+def _index(options: Sequence[object], value: object) -> int:
+    for i, option in enumerate(options):
+        if _same(option, value):
+            return i
+    raise ValueError(f"{value!r} is not among {options!r}")
+
+
+def _morphogen_decay(lo: float = 0.35, hi: float = 2.5) -> Param:
     """Scales all eight decay rates together, which keeps the short-to-long range ordering."""
-    lo, ratio = 0.35, math.log(2.5 / 0.35)
+    ratio = math.log(hi / lo)
     return Param(
         "decay_morphogens",
         lambda u: [_sig(d * lo * math.exp(u * ratio)) for d in _DEFAULT_MORPHOGEN_DECAY],
@@ -155,28 +203,39 @@ def _morphogen_decay() -> Param:
     )
 
 
-def _chirality(limit: float = 0.6, zero_share: float = 0.6) -> Param:
-    """Exactly 0 (mirror-symmetric physics) for most of the range, signed at both ends."""
-    side = (1.0 - zero_share) / 2.0
+def _chirality(lo: float = -0.6, hi: float = 0.6, zero_share: float = 0.6) -> Param:
+    """Exactly 0 (mirror-symmetric physics) for `zero_share` of the range, signed at the ends.
+
+    Each signed end gets a share of the rest in proportion to its length. A range that does not
+    reach 0 is plain linear.
+    """
+    if lo > 0.0 or hi < 0.0:
+        return _linear("chirality_scale", lo, hi)
+    neg, pos = -lo, hi
+    signed = (1.0 - zero_share) if neg + pos > 0.0 else 0.0
+    sn = signed * neg / (neg + pos) if signed else 0.0
+    sp = signed * pos / (neg + pos) if signed else 0.0
 
     def decode(u: float) -> float:
-        if u < side:
-            return _sig(-limit * (side - u) / side)
-        if u > 1.0 - side:
-            return _sig(limit * (u - 1.0 + side) / side)
+        if sn and u < sn:
+            return _sig(lo * (sn - u) / sn)
+        if sp and u > 1.0 - sp:
+            return _sig(hi * (u - 1.0 + sp) / sp)
         return 0.0
 
     def encode(v: float) -> float:
         if v == 0.0:
-            return 0.5
-        return side - side * -v / limit if v < 0.0 else 1.0 - side + side * v / limit
+            return sn + (1.0 - sn - sp) / 2.0
+        if v < 0.0:
+            return sn - sn * v / lo if lo else -1.0
+        return 1.0 - sp + sp * v / hi if hi else 2.0
 
     return Param("chirality_scale", decode, encode)
 
 
 def _target_pop_param(lo: int = MIN_TARGET_POP, hi: int = MAX_TARGET_POP) -> Param:
     if lo == hi:
-        return Param("target_pop", lambda _u, v=lo: v, lambda _v: 0.5, discrete=True)
+        return Param("target_pop", lambda _u, v=lo: v, lambda _v: 0.5, discrete=True, fixed=True)
     span = hi - lo
     step = 1000 if span >= 10_000 else (100 if span >= 1_000 else 1)
 
@@ -187,35 +246,122 @@ def _target_pop_param(lo: int = MIN_TARGET_POP, hi: int = MAX_TARGET_POP) -> Par
     return Param("target_pop", decode_pop, lambda v: (float(v) - lo) / span)
 
 
+# --- Ranges -------------------------------------------------------------------------------------
+
+#: Every searched lever with its default range and limits, in Sobol dimension order. Shared with
+#: sim-server (which checks the dashboard's ranges against it) and the dashboard (which draws it).
+RANGE_SPECS: tuple[dict, ...] = tuple(
+    json.loads(Path(__file__).with_name("search_ranges.json").read_text())["params"]
+)
+_SPEC_BY_KEY: dict[str, dict] = {spec["key"]: spec for spec in RANGE_SPECS}
+_INT_KINDS = frozenset({"int", "int_log"})
+
+
+def validate_range(key: str, value: object) -> tuple:
+    """Checks a sweep range against `search_ranges.json`.
+
+    A choice takes the list of allowed options, anything else `[low, high]` within its limits,
+    chirality optionally `[low, high, zero_share]`. `low == high` pins the value.
+    """
+    spec = _SPEC_BY_KEY.get(key)
+    if spec is None:
+        raise ValueError(f"{key!r} is not a searched parameter")
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence) or not value:
+        raise ValueError(f"the range of {key} must be a non-empty list, got {value!r}")
+    if spec["kind"] == "choice":
+        allowed = [o["value"] for o in spec["options"]]
+        chosen: list[object] = []
+        for item in value:
+            if not any(_same(item, a) for a in allowed):
+                raise ValueError(f"{key} has no option {item!r} (options: {allowed})")
+            if not any(_same(item, c) for c in chosen):
+                chosen.append(item)
+        return tuple(chosen)
+    size = (2, 3) if spec["kind"] == "chirality" else (2,)
+    if len(value) not in size:
+        raise ValueError(f"the range of {key} must be [low, high], got {value!r}")
+    numbers: list[float] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
+            raise ValueError(f"the range of {key} must hold finite numbers, got {item!r}")
+        numbers.append(float(item))
+    lo, hi = numbers[:2]
+    lim_lo, lim_hi = spec["limits"]
+    if not lim_lo <= lo <= hi <= lim_hi:
+        raise ValueError(f"{key} needs {lim_lo} <= low <= high <= {lim_hi}, got {lo}..{hi}")
+    if spec["kind"] in _INT_KINDS:
+        if not (lo.is_integer() and hi.is_integer()):
+            raise ValueError(f"the range of {key} must hold whole numbers, got {lo}..{hi}")
+        return (int(lo), int(hi))
+    if len(numbers) == 3 and not 0.0 <= numbers[2] <= 1.0:
+        raise ValueError(f"the zero share of {key} must be within 0..1, got {numbers[2]}")
+    return tuple(numbers)
+
+
+def _build_param(spec: Mapping, chosen: Sequence | None = None) -> Param:
+    """The lever of `spec`, over `chosen` (a validated range) or its default range."""
+    key, kind = spec["key"], spec["kind"]
+    span = spec["default"] if chosen is None else chosen
+    if kind == "choice":
+        options = [
+            o["value"]
+            for o in spec["options"]
+            if any(_same(o["value"], c) for c in span)
+            for _ in range(o["weight"])
+        ]
+        param = _choice(key, *options)
+        return replace(
+            param,
+            requires=spec.get("requires"),
+            fixed=len({json.dumps(o) for o in options}) == 1,
+        )
+    lo, hi = span[0], span[1]
+    if kind == "chirality":
+        zero = span[2] if len(span) > 2 else spec["zero_share"]
+        param = _chirality(lo, hi, zero)
+    elif lo == hi:
+        param = _linear(key, lo, lo + 1.0)
+    elif kind == "linear" or (kind == "log" and lo <= 0.0):
+        param = _linear(key, lo, hi)
+    elif kind == "log":
+        param = _log(key, lo, hi)
+    elif kind == "int" or (kind == "int_log" and lo <= 0):
+        param = _int(key, int(lo), int(hi))
+    elif kind == "int_log":
+        param = _int_log(key, int(lo), int(hi))
+    elif kind == "scale":
+        param = _morphogen_decay(lo, hi)
+    else:
+        raise ValueError(f"unknown kind {kind!r} of {key}")
+    if lo == hi:
+        value = param.decode(0.0)
+        if kind == "scale":
+            value = _morphogen_decay(lo, lo * 2.0).decode(0.0)
+        elif kind in _INT_KINDS:
+            value = int(lo)
+        param = Param(key, lambda _u, v=value: copy.deepcopy(v), lambda _v: 0.5, fixed=True)
+    return replace(param, requires=spec.get("requires"))
+
+
 PARAMS: tuple[Param, ...] = (
-    _choice("init_mode", "clonal", "clonal", "uniform"),
-    _choice("sensor_frame", "polarity", "polarity", "cartesian"),
-    _choice("num_oases", 0, 0, 0, 0, 1, 2, 4),
-    _log("oasis_power", 0.03, 0.18),
-    _log("oasis_radius", 18.0, 80.0),
-    _log("ambient_energy", 0.003, 0.015),
-    _log("uptake_max", 0.030, 0.095),
-    _linear("diff_fine", 0.65, 0.98),
-    _linear("diff_med", 0.60, 1.00),
-    _linear("diff_coarse", 0.65, 1.00),
-    _morphogen_decay(),
-    _linear("lenia_strength", 0.45, 1.40),
-    _linear("lenia_dog_weight", 0.0, 0.65),
-    _log("lenia_sigma", 0.30, 0.80),
-    _linear("crowd_max", 0.95, 1.35),
-    _linear("crowd_repulsion", 1.10, 2.20),
-    _log("motor_strength", 0.08, 0.40),
-    _linear("polarity_relax", 0.0, 0.10),
-    _chirality(),
-    _linear("drag", 0.55, 0.90),
-    _log("cost_basal", 0.007, 0.020),
-    _log("emit_strength", 0.15, 0.60),
-    _log("quorum_km", 0.25, 1.10),
-    _log("affinity_gain", 1.80, 4.50),
-    _linear("affinity_bias", 0.15, 0.58),
-    _log("mutations_per_genome", 0.15, 1.20),
+    *(_build_param(spec) for spec in RANGE_SPECS),
     _target_pop_param(),
 )
+
+
+def _active(param: Param, config: Mapping[str, object]) -> bool:
+    """Whether the lever does anything in a world with `config`."""
+    food = bool(config.get("food_particles", False))
+    match param.requires:
+        case None:
+            return True
+        case "food":
+            return food
+        case "food_oases":
+            return food and config.get("food_spawn", "uniform") != "uniform"
+        case "predation":
+            return bool(config.get("predation", False))
+    return True
 
 
 def _validate_extra_json_value(key: str, value: object) -> object:
@@ -249,6 +395,10 @@ def validate_sim_override(
         if not allow_unknown:
             raise ValueError(f"unknown SimConfig field {key!r}")
         return _validate_extra_json_value(key, value)
+    if key in _BOOL_FIELDS:
+        if not isinstance(value, bool):
+            raise ValueError(f"{key} must be true or false, got {value!r}")
+        return value
     if key in _ENUM_FIELDS:
         allowed = _ENUM_FIELDS[key]
         if not isinstance(value, str) or value not in allowed:
@@ -366,6 +516,8 @@ class SearchSpace:
     overrides: Mapping[str, object] = field(default_factory=dict)
     #: When False (default), unknown `SimConfig` keys (e.g. Approach A/B/C knobs) pass through.
     strict_schema: bool = False
+    #: Ranges that replace the defaults of `search_ranges.json` (see `validate_range`).
+    ranges: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         validate_sim_override("grid_size", self.grid_size)
@@ -402,12 +554,54 @@ class SearchSpace:
         if fan_in > hidden:
             raise ValueError(f"rnn_fan_in ({fan_in}) cannot exceed rnn_hidden ({hidden})")
         object.__setattr__(self, "overrides", cleaned)
+        ranges = {key: validate_range(key, value) for key, value in self.ranges.items()}
+        object.__setattr__(self, "ranges", ranges)
 
-    @property
+    @cached_property
     def params(self) -> tuple[Param, ...]:
-        if (self.min_target_pop, self.max_target_pop) == (MIN_TARGET_POP, MAX_TARGET_POP):
+        if not self.ranges and (self.min_target_pop, self.max_target_pop) == (
+            MIN_TARGET_POP,
+            MAX_TARGET_POP,
+        ):
             return PARAMS
-        return (*PARAMS[:-1], _target_pop_param(self.min_target_pop, self.max_target_pop))
+        return (
+            *(_build_param(spec, self.ranges.get(spec["key"])) for spec in RANGE_SPECS),
+            _target_pop_param(self.min_target_pop, self.max_target_pop),
+        )
+
+    def free(self, config: Mapping[str, object]) -> list[Param]:
+        """Levers a mutation may change in a world with `config`."""
+        return [
+            p
+            for p in self.params
+            if p.name not in self.overrides and not p.fixed and _active(p, config)
+        ]
+
+    def project(self, config: dict, rng: random.Random) -> None:
+        """Pulls an older config into this space: fills searched levers it lacks and moves the
+        levers that have a chosen range into it. Default ranges keep the values they have."""
+        for param in self.params:
+            name = param.name
+            if name not in config:
+                config[name] = param.decode(rng.random())
+                continue
+            if name not in self.ranges:
+                continue
+            value = config[name]
+            if param.fixed:
+                config[name] = param.decode(0.5)
+            elif param.discrete:
+                try:
+                    param.encode(value)
+                except ValueError:
+                    config[name] = param.decode(rng.random())
+            else:
+                try:
+                    u = param.encode(value)
+                except (TypeError, ValueError, ZeroDivisionError, IndexError):
+                    u = rng.random()
+                if not -1e-9 <= u <= 1.0 + 1e-9:
+                    config[name] = param.decode(min(max(u, 0.0), 1.0))
 
 
 DEFAULT_SPACE = SearchSpace()
@@ -439,7 +633,11 @@ def finalize_config(
     cfg = copy.deepcopy(config)
     if space.overrides:
         cfg.update(copy.deepcopy(dict(space.overrides)))
-    if cfg["num_oases"] == 0 and "ambient_energy" not in space.overrides:
+    if (
+        cfg["num_oases"] == 0
+        and "ambient_energy" not in space.overrides
+        and "ambient_energy" not in space.ranges
+    ):
         cfg["ambient_energy"] = max(cfg["ambient_energy"], MIN_AMBIENT_WITHOUT_OASES)
     if space.min_target_pop == space.max_target_pop:
         cfg["target_pop"] = space.min_target_pop
@@ -500,12 +698,8 @@ def mutate(
         child["target_pop"] = max(
             space.min_target_pop, min(space.max_target_pop, int(child["target_pop"]))
         )
-    mutable = [
-        p
-        for p in space.params
-        if p.name not in space.overrides
-        and not (p.name == "target_pop" and space.min_target_pop == space.max_target_pop)
-    ]
+    space.project(child, rng)
+    mutable = space.free(child)
     count = min(len(mutable), rng.randint(2, 5))
     for param in rng.sample(mutable, count):
         old = child[param.name]
@@ -609,12 +803,8 @@ def blend_configs(
     out = copy.deepcopy(cfg_a)
     continuous = [
         p
-        for p in space.params
-        if not p.discrete
-        and p.name not in space.overrides
-        and p.name in cfg_a
-        and p.name in cfg_b
-        and not (p.name == "target_pop" and space.min_target_pop == space.max_target_pop)
+        for p in space.free(cfg_a)
+        if not p.discrete and p.name in cfg_a and p.name in cfg_b
     ]
     if not continuous:
         return out
