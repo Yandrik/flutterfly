@@ -343,6 +343,205 @@ pub fn target_of(state: &EngineState, slot: u32) -> Result<Target> {
     Ok(Target { tick: state.tick, slot, cell_id: state.cell_ids[slot as usize] })
 }
 
+/// The kinds of change [`RandomTries`] chooses from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TryKind {
+    Nudge,
+    Move,
+    Rotate,
+    Weight,
+    Adhesion,
+    Kill,
+    Clone,
+}
+
+impl TryKind {
+    pub const ALL: [TryKind; 7] = [
+        TryKind::Nudge,
+        TryKind::Move,
+        TryKind::Rotate,
+        TryKind::Weight,
+        TryKind::Adhesion,
+        TryKind::Kill,
+        TryKind::Clone,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TryKind::Nudge => "nudge",
+            TryKind::Move => "move",
+            TryKind::Rotate => "rotate",
+            TryKind::Weight => "weight",
+            TryKind::Adhesion => "adhesion",
+            TryKind::Kill => "kill",
+            TryKind::Clone => "clone",
+        }
+    }
+
+    pub fn of(action: &Intervention) -> Self {
+        match action {
+            Intervention::Nudge { .. } => TryKind::Nudge,
+            Intervention::Move { .. } => TryKind::Move,
+            Intervention::Rotate { .. } => TryKind::Rotate,
+            Intervention::MutateWeight { .. } => TryKind::Weight,
+            Intervention::MutateAdhesion { .. } => TryKind::Adhesion,
+            Intervention::Kill => TryKind::Kill,
+            Intervention::Clone { .. } => TryKind::Clone,
+        }
+    }
+}
+
+impl std::str::FromStr for TryKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        TryKind::ALL
+            .into_iter()
+            .find(|k| k.name().eq_ignore_ascii_case(s.trim()))
+            .ok_or_else(|| {
+                let names: Vec<_> = TryKind::ALL.iter().map(|k| k.name()).collect();
+                format!("unknown kind '{s}', expected one of {}", names.join(", "))
+            })
+    }
+}
+
+/// Reproducible random changes to random live cells of one fork state.
+///
+/// Try `index` depends only on the seed, the state and the kinds, never on which tries were drawn
+/// before it, so any number of workers can draw tries in any order. Sizes are log-uniform, so a
+/// run covers changes from imperceptible to large:
+///
+/// - nudge: 0.1% to 100% of a diameter in a random direction;
+/// - move: 1 to 20 diameters away;
+/// - rotate: 0.1° to 30° either way;
+/// - weight: a random core weight, changed by ±1 to ±8;
+/// - adhesion: a random adhesion or polarity bias, changed by ±1 to ±8;
+/// - kill;
+/// - clone: one diameter away in a random direction.
+#[derive(Clone, Debug)]
+pub struct RandomTries {
+    seed: u64,
+    tick: u32,
+    live: Vec<u32>,
+    kinds: Vec<TryKind>,
+}
+
+impl RandomTries {
+    /// Kinds that cannot apply to `state` are left out: adhesion when contact adhesion is off,
+    /// clone when the world is full.
+    pub fn new(state: &EngineState, cfg: &SimConfig, seed: u64, kinds: &[TryKind]) -> Result<Self> {
+        let live: Vec<u32> = (0..state.cells.len() as u32)
+            .filter(|&slot| is_alive(&state.cells[slot as usize]))
+            .collect();
+        ensure!(!live.is_empty(), "the world has no live cell to change");
+        let mut kinds = kinds.to_vec();
+        kinds.sort_unstable();
+        kinds.dedup();
+        let full = live.len() == state.cells.len();
+        kinds.retain(|k| match k {
+            TryKind::Adhesion => cfg.adhesion,
+            TryKind::Clone => !full,
+            _ => true,
+        });
+        ensure!(
+            !kinds.is_empty(),
+            "none of the chosen kinds can apply (adhesion needs contact adhesion, clone a free slot)"
+        );
+        Ok(Self { seed, tick: state.tick, live, kinds })
+    }
+
+    /// The kinds tries choose from, after leaving out those that cannot apply.
+    pub fn kinds(&self) -> &[TryKind] {
+        &self.kinds
+    }
+
+    /// Try `index`: a live cell of `state` and what to change about it.
+    pub fn get(&self, state: &EngineState, cfg: &SimConfig, index: u32) -> Result<(Target, Intervention)> {
+        ensure!(state.tick == self.tick, "the tries were drawn for tick {}", self.tick);
+        let mut draw = Draw { key: [self.seed as u32, (self.seed >> 32) as u32 ^ 0x52a9_d1e3, index], n: 0 };
+        let slot = self.live[draw.below(self.live.len())];
+        let target = target_of(state, slot)?;
+        let kind = self.kinds[draw.below(self.kinds.len())];
+        let delta = |draw: &mut Draw| (1 + draw.below(8) as i8) * draw.sign() as i8;
+        let action = match kind {
+            TryKind::Nudge => {
+                let d = significant(draw.log_uniform(0.001, 1.0));
+                let (s, c) = draw.direction();
+                Intervention::Nudge { dx: (d * c) as f32, dy: (d * s) as f32 }
+            }
+            TryKind::Move => {
+                let d = (draw.log_uniform(1.0, 20.0) * 100.0).round() / 100.0;
+                let (s, c) = draw.direction();
+                let r = d * f64::from(cfg.cell_diameter_texels);
+                let p = state.cells[slot as usize].pos.map(f64::from);
+                Intervention::Move { to: wrapped(cfg, [(p[0] + r * c) as f32, (p[1] + r * s) as f32]) }
+            }
+            TryKind::Rotate => {
+                let degrees = (draw.log_uniform(0.1, 30.0) * 100.0).round() / 100.0 * draw.sign();
+                Intervention::Rotate { degrees: degrees as f32 }
+            }
+            TryKind::Weight => Intervention::MutateWeight {
+                choice: WeightChoice::Random { seed: u64::from(draw.next()) },
+                delta: delta(&mut draw),
+            },
+            TryKind::Adhesion => Intervention::MutateAdhesion {
+                channel: draw.below(RNN_ADHESION_OUTPUTS as usize) as u8,
+                delta: delta(&mut draw),
+            },
+            TryKind::Kill => Intervention::Kill,
+            TryKind::Clone => {
+                let (s, c) = draw.direction();
+                let r = |v: f64| ((v * 1000.0).round() / 1000.0) as f32;
+                Intervention::Clone { dx: r(c), dy: r(s) }
+            }
+        };
+        Ok((target, action))
+    }
+}
+
+/// A stream of hashed numbers for one try.
+struct Draw {
+    key: [u32; 3],
+    n: u32,
+}
+
+impl Draw {
+    fn next(&mut self) -> u32 {
+        let r = pcg4d([self.key[0], self.key[1], self.key[2], self.n]);
+        self.n += 1;
+        r[0]
+    }
+
+    /// Uniform in `0..n`.
+    fn below(&mut self, n: usize) -> usize {
+        ((u64::from(self.next()) * n as u64) >> 32) as usize
+    }
+
+    fn unit(&mut self) -> f64 {
+        f64::from(self.next()) / 4_294_967_296.0
+    }
+
+    fn log_uniform(&mut self, lo: f64, hi: f64) -> f64 {
+        lo * (hi / lo).powf(self.unit())
+    }
+
+    fn sign(&mut self) -> f64 {
+        if self.next() & 1 == 0 { 1.0 } else { -1.0 }
+    }
+
+    /// Sine and cosine of a whole number of degrees.
+    fn direction(&mut self) -> (f64, f64) {
+        (self.below(360) as f64).to_radians().sin_cos()
+    }
+}
+
+/// `v` rounded to three significant digits.
+fn significant(v: f64) -> f64 {
+    let scale = 10f64.powi(2 - v.abs().log10().floor() as i32);
+    (v * scale).round() / scale
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,5 +684,60 @@ mod tests {
             assert_eq!(serde_json::from_str::<InterventionRecord>(&text).unwrap(), record);
             assert!(!record.describe().is_empty());
         }
+    }
+
+    #[test]
+    fn random_tries_are_reproducible_live_and_cover_every_kind() {
+        let (mut state, mut cfg) = fixture();
+        cfg.adhesion = true;
+        state.cells[0] = state.cells[2];
+        state.cells[0].pos = [10., 10.];
+        state.cell_ids[0] = 77;
+        state.stats.live_count = 2;
+        state.stats.free_count = 1;
+        let tries = RandomTries::new(&state, &cfg, 9, &TryKind::ALL).unwrap();
+        assert_eq!(tries.kinds(), TryKind::ALL);
+        let all: Vec<_> = (0..400).map(|i| tries.get(&state, &cfg, i).unwrap()).collect();
+        // Drawing backwards gives the same tries: each depends on its index alone.
+        for i in (0..400).rev() {
+            assert_eq!(tries.get(&state, &cfg, i).unwrap(), all[i as usize]);
+        }
+        let other = RandomTries::new(&state, &cfg, 10, &TryKind::ALL).unwrap();
+        assert_ne!(other.get(&state, &cfg, 0).unwrap(), all[0]);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut slots = std::collections::BTreeSet::new();
+        for (target, action) in &all {
+            assert!(is_alive(&state.cells[target.slot as usize]));
+            slots.insert(target.slot);
+            seen.insert(TryKind::of(action));
+            let record = resolve(&state, &cfg, target, *action).unwrap();
+            assert!(!record.describe().is_empty());
+            match *action {
+                Intervention::Nudge { dx, dy } => assert!((0.000_99..=1.0).contains(&dx.hypot(dy))),
+                Intervention::Rotate { degrees } => assert!((0.1..=30.0).contains(&degrees.abs())),
+                Intervention::MutateWeight { delta, .. } | Intervention::MutateAdhesion { delta, .. } => {
+                    assert!((1..=8).contains(&delta.abs()))
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(seen.len(), TryKind::ALL.len());
+        assert_eq!(slots, [0, 2].into());
+    }
+
+    #[test]
+    fn random_tries_leave_out_kinds_that_cannot_apply() {
+        let (mut state, mut cfg) = fixture();
+        cfg.adhesion = false;
+        let tries = RandomTries::new(&state, &cfg, 1, &[TryKind::Adhesion, TryKind::Kill]).unwrap();
+        assert_eq!(tries.kinds(), [TryKind::Kill]);
+        assert!(RandomTries::new(&state, &cfg, 1, &[TryKind::Adhesion]).is_err());
+        for c in &mut state.cells {
+            c.flags_color = ALIVE_BIT;
+        }
+        let tries = RandomTries::new(&state, &cfg, 1, &[TryKind::Clone, TryKind::Rotate]).unwrap();
+        assert_eq!(tries.kinds(), [TryKind::Rotate]);
+        assert_eq!("Weight".parse::<TryKind>().unwrap(), TryKind::Weight);
+        assert!("teleport".parse::<TryKind>().is_err());
     }
 }

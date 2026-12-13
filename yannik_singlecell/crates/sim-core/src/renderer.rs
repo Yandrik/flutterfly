@@ -68,6 +68,17 @@ const EMBEDDED_SHADERS: [(&str, &str); 6] = [
 
 type ShaderSources = [String; EMBEDDED_SHADERS.len()];
 
+fn hash_shaders<'a>(sources: impl Iterator<Item = &'a str>) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for ((name, _), source) in EMBEDDED_SHADERS.iter().zip(sources) {
+        for part in [name.as_bytes(), source.as_bytes()] {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 /// `RenderUniforms` plus a renderer-private tail (`FrameUniforms` in WGSL).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -664,14 +675,12 @@ impl SimRenderer {
 
     /// BLAKE3 hex digest of the active render WGSL sources.
     pub fn shader_hash(&self) -> String {
-        let mut hasher = blake3::Hasher::new();
-        for ((name, _), source) in EMBEDDED_SHADERS.iter().zip(&self.sources) {
-            for part in [name.as_bytes(), source.as_bytes()] {
-                hasher.update(&(part.len() as u64).to_le_bytes());
-                hasher.update(part);
-            }
-        }
-        hasher.finalize().to_hex().to_string()
+        hash_shaders(self.sources.iter().map(String::as_str))
+    }
+
+    /// [`Self::shader_hash`] of a renderer using the built-in shaders, without a GPU.
+    pub fn embedded_shader_hash() -> String {
+        hash_shaders(EMBEDDED_SHADERS.iter().map(|(_, source)| *source))
     }
 
     fn render_offscreen(

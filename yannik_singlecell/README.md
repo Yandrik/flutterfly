@@ -328,6 +328,30 @@ It changes the cell nearest `--cx`/`--cy`, or `--slot N`.
 
 `--overlays` takes `none` or a list from `labels,tick,population,graph,highlight,caption`. `--follow-world original|altered` chooses which world's organism the camera follows.
 
+#### Random tries
+
+`random-tries` forks one world N times. Each try changes a random live cell in a random way, runs to each measuring point and compares with the unchanged world:
+
+```sh
+target/release/sim-server random-tries --input checkpoints/world.flf --tries 1000 \
+  --workers-per-gpu 4 --seed 7 --output runs/tries-world
+```
+
+- **Changes and sizes**: sizes are log-uniform, from imperceptible to large.
+  - nudge 0.1–100% of a diameter;
+  - move 1–20 diameters;
+  - rotate ±0.1–30°;
+  - a random neural weight or adhesion bias ±1–8;
+  - kill;
+  - clone.
+
+  `--kinds` limits the choice.
+- **Measuring points**: `--samples` (default `100,500,2000`).
+- **Reproducible**: try *i* depends only on `--seed`, the fork and the kinds, so the number of workers (`--gpus 0,1`, `--workers-per-gpu N`) does not change the results.
+- **Score**: regional density difference at the last measuring point. A try that becomes bit-identical to the unchanged world again is *absorbed*. One whose world dies out is *extinct*. Both stop early.
+- **Output** in the folder: `run.json`, `origin.flf` (the fork point), `tries.jsonl` (one line per try, written as it finishes) and `summary.json` (rankings and divergence by kind and size). Running the command again on the folder continues the run, and a larger `--tries` adds tries. Other settings cannot change.
+- **Saved experiments**: the `--save-top` (default 10) most divergent tries are saved as experiments in `checkpoints/experiments/` (`--checkpoints-dir`). Open them from the dashboard to watch or render them.
+
 #### Single-cell butterfly experiments
 
 From `yannik_singlecell/`, run a survey or revisit a specific cell in a saved world.

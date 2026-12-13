@@ -5,6 +5,7 @@ mod jpeg;
 mod protocol;
 mod sweep;
 mod synthetic;
+mod tries;
 mod video;
 mod videos;
 mod worker;
@@ -81,6 +82,9 @@ impl From<CliRenderMode> for RenderMode {
 enum Commands {
     /// Measure how a single-cell edit spreads from a reproducible fork.
     ButterflyExperiment(experiment::Args),
+    /// Fork one world N times, change a random cell in a random way each time, and rank how far
+    /// the futures diverge.
+    RandomTries(tries::Args),
     /// List detected hardware WebGPU/Vulkan adapters.
     ListGpus,
 
@@ -878,6 +882,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::ButterflyExperiment(args) => experiment::run(args),
+        Commands::RandomTries(args) => tries::run(args),
         Commands::ListGpus => {
             for info in GpuContext::list_adapters() {
                 println!(

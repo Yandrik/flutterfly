@@ -1,6 +1,6 @@
 use crate::protocol::resolve_preset;
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sim_core::butterfly::{Intervention, WeightChoice, apply, resolve, target_of};
 use sim_core::layout::ALIVE_BIT;
@@ -138,19 +138,20 @@ fn targets(state: &EngineState, cfg: &SimConfig, slots: &[usize]) -> Result<Vec<
     Ok(chosen)
 }
 
-#[derive(Serialize)]
-struct Difference {
-    density_l1: f64,
-    regional_density_l1: f64,
-    changed_bins: usize,
-    occupied_union: usize,
-    farthest_changed_bin_texels: f32,
-    velocity_rmse_shared: f64,
-    lineage_changes_shared: usize,
-    population_delta: i64,
+/// How an edited world differs from its control at one moment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Difference {
+    pub density_l1: f64,
+    pub regional_density_l1: f64,
+    pub changed_bins: usize,
+    pub occupied_union: usize,
+    pub farthest_changed_bin_texels: f32,
+    pub velocity_rmse_shared: f64,
+    pub lineage_changes_shared: usize,
+    pub population_delta: i64,
 }
 
-fn difference(a: &EvalMap, b: &EvalMap, origin: [f32; 2]) -> Difference {
+pub(crate) fn difference(a: &EvalMap, b: &EvalMap, origin: [f32; 2]) -> Difference {
     // Sum signed differences before taking absolute values. Movement within a
     // region cancels out, separating fine rearrangements from larger shifts.
     const SIDE: usize = 16;
@@ -202,6 +203,27 @@ fn difference(a: &EvalMap, b: &EvalMap, origin: [f32; 2]) -> Difference {
     }
 }
 
+/// An engine running `input` (a preset name, JSON config or `.flf` checkpoint), warmed up by
+/// `warmup` ticks: by default 400 for presets and configs, none for checkpoints.
+pub(crate) fn warm_up(gpu: &GpuContext, input: &str, warmup: Option<u32>) -> Result<(SimEngine, u32)> {
+    let path = Path::new(input);
+    let checkpoint = path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("flf"));
+    let cfg = if checkpoint {
+        read_checkpoint_meta(path)?.config
+    } else {
+        resolve_preset(input, None)?
+    };
+    let mut engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), cfg)?;
+    if checkpoint {
+        load_checkpoint(&mut engine, path)?;
+    }
+    let warmup = warmup.unwrap_or(if checkpoint { 0 } else { 400 });
+    engine.step(warmup);
+    Ok((engine, warmup))
+}
+
 pub fn run(args: Args) -> Result<()> {
     ensure!(
         !args.samples.is_empty()
@@ -210,23 +232,9 @@ pub fn run(args: Args) -> Result<()> {
         "samples must be strictly increasing positive offsets"
     );
     ensure!(!args.output.exists(), "output already exists");
-    let path = Path::new(&args.input);
-    let checkpoint = path
-        .extension()
-        .is_some_and(|s| s.eq_ignore_ascii_case("flf"));
-    let cfg = if checkpoint {
-        read_checkpoint_meta(path)?.config
-    } else {
-        resolve_preset(&args.input, None)?
-    };
     let gpu = GpuContext::new_headless(args.gpu)?;
     let new_engine = |cfg| SimEngine::new(gpu.device.clone(), gpu.queue.clone(), cfg);
-    let mut original = new_engine(cfg)?;
-    if checkpoint {
-        load_checkpoint(&mut original, path)?;
-    }
-    let warmup = args.warmup.unwrap_or(if checkpoint { 0 } else { 400 });
-    original.step(warmup);
+    let (mut original, warmup) = warm_up(&gpu, &args.input, args.warmup)?;
     original.freeze_supply();
     let cfg = original.config().clone();
     let origin = original.download_state();
