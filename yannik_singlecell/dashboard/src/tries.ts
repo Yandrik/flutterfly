@@ -1,4 +1,4 @@
-import { continueTries, deleteTries, fetchTries, fetchTriesDetail, startTries, stopTries } from "./api";
+import { continueTries, deleteTries, fetchGpus, fetchTries, fetchTriesDetail, startTries, stopTries } from "./api";
 import { Segmented, Toggle } from "./controls";
 import type { Telemetry, TriesDetail, TriesRun, TryKind, TryResult } from "./protocol";
 import { fmtInt, h, loadPref, savePref, setText } from "./util";
@@ -71,6 +71,11 @@ export class TriesPanel {
   private paintedRuns = "";
   private paintedDetail = "";
   private readonly triesInput: HTMLInputElement;
+  /** GPUs this server runs, and those chosen to run tries on (null: the one being viewed). */
+  private available: { id: number; name: string }[] = [];
+  private gpus: Set<number> | null = null;
+  private readonly gpuPills = h("div", { class: "segmented", role: "group", "aria-label": "GPUs for random tries" });
+  private readonly gpuField = h("div", { class: "field", hidden: true }, h("span", { class: "field-label" }, "GPUs"), this.gpuPills);
   private readonly kindButtons = new Map<TryKind, HTMLButtonElement>();
   private readonly startButton = h("button", { type: "button", class: "primary" }, "Start random tries");
   private readonly runList = h("div", { class: "tries-runs" });
@@ -118,7 +123,8 @@ export class TriesPanel {
       h("label", { class: "field" }, h("span", { class: "field-label" }, "Tries"), this.triesInput),
       new Segmented("Length of each try", LENGTHS, this.prefs.length, (length) => this.update({ length })).el,
       h("div", { class: "field" }, h("span", { class: "field-label" }, "Kinds of change"), kinds),
-      new Segmented("Tries at once on the GPU", WORKERS, this.prefs.workers, (workers) => this.update({ workers })).el,
+      this.gpuField,
+      new Segmented("Tries at once per GPU", WORKERS, this.prefs.workers, (workers) => this.update({ workers })).el,
       new Toggle("Pause the live world meanwhile", this.prefs.pauseLive, (pauseLive) => this.update({ pauseLive })).el,
       this.startButton,
       this.runList,
@@ -127,11 +133,60 @@ export class TriesPanel {
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) void this.poll();
     });
+    void this.loadGpus();
     void this.poll();
   }
 
   setTelemetry(t: Telemetry): void {
+    const first = this.telemetry === null || this.telemetry.gpu_id !== t.gpu_id;
     this.telemetry = t;
+    if (first) this.paintGpus();
+  }
+
+  /** The GPUs a run goes on: the chosen ones, or the one being viewed. */
+  private chosenGpus(): number[] {
+    const known = new Set(this.available.map((g) => g.id));
+    const chosen = [...(this.gpus ?? [])].filter((g) => known.has(g)).sort((a, b) => a - b);
+    if (chosen.length) return chosen;
+    return this.telemetry ? [this.telemetry.gpu_id] : [];
+  }
+
+  private async loadGpus(): Promise<void> {
+    try {
+      const gpus = await fetchGpus();
+      this.available = gpus.map((g) => ({ id: g.gpu_id, name: g.name }));
+      this.paintGpus();
+    } catch {
+      // Shown again on the next poll.
+    }
+  }
+
+  private paintGpus(): void {
+    // One GPU needs no choice.
+    this.gpuField.hidden = this.available.length < 2;
+    const key = this.available.map((g) => `${g.id}:${g.name}`).join("|");
+    if (this.gpuPills.dataset.key !== key) {
+      this.gpuPills.dataset.key = key;
+      this.gpuPills.replaceChildren(
+        ...this.available.map((g) => {
+          const pill = h("button", { type: "button", "data-gpu": g.id, title: g.name }, `GPU ${g.id}`);
+          pill.addEventListener("click", () => {
+            const chosen = new Set(this.chosenGpus());
+            if (chosen.has(g.id) && chosen.size > 1) chosen.delete(g.id);
+            else chosen.add(g.id);
+            this.gpus = chosen;
+            this.paintGpus();
+          });
+          return pill;
+        }),
+      );
+    }
+    const chosen = new Set(this.chosenGpus());
+    for (const pill of this.gpuPills.querySelectorAll("button")) {
+      pill.setAttribute("aria-pressed", String(chosen.has(Number(pill.dataset.gpu))));
+    }
+    const names = new Set(this.available.filter((g) => chosen.has(g.id)).map((g) => g.name));
+    this.gpuPills.title = names.size > 1 ? "These GPUs are different models: their tries may not be comparable." : "";
   }
 
   private update(patch: Partial<TriesPrefs>): void {
@@ -157,6 +212,7 @@ export class TriesPanel {
     try {
       const list = await startTries({
         gpu_id: t.gpu_id,
+        gpus: this.chosenGpus(),
         tries: this.prefs.tries,
         samples: SAMPLES[this.prefs.length],
         kinds: this.prefs.kinds.length === KINDS.length ? undefined : this.prefs.kinds,
@@ -293,6 +349,7 @@ export class TriesPanel {
       h("strong", {}, r.id),
       active && h("progress", { max: Math.max(1, r.tries), value: r.done, "aria-label": `Progress of ${r.id}` }),
       h("p", { class: r.state === "failed" ? "note video-error" : "note" }, describeRun(r)),
+      ...r.warnings.map((w) => h("p", { class: "note video-error" }, w)),
       h("p", { class: "note" }, facts.filter(Boolean).join(" · ")),
       h("div", { class: "row wrap" }, ...buttons),
     );
@@ -305,6 +362,7 @@ export class TriesPanel {
     await this.act(() =>
       continueTries(r.id, {
         gpu_id: t.gpu_id,
+        gpus: this.chosenGpus(),
         tries,
         workers_per_gpu: this.prefs.workers,
         pause_live: this.prefs.pauseLive,
@@ -391,9 +449,10 @@ function describeRun(r: TriesRun): string {
     case "starting":
       return `${count} · ${r.message ?? "starting"}`;
     case "running": {
-      const left = r.eta_s == null ? "" : ` · ${duration(r.eta_s)} left`;
       const rate = r.tries_per_min == null ? "" : ` · ${r.tries_per_min.toFixed(r.tries_per_min < 10 ? 1 : 0)}/min`;
-      return `${count}${rate}${left}`;
+      const left = r.eta_s == null ? "" : ` · ${duration(r.eta_s)} left`;
+      const on = r.gpus.length > 1 ? ` · GPUs ${r.gpus.join(", ")}` : "";
+      return `${count}${rate}${left}${on}`;
     }
     case "stopping":
       return `${count} · stopping…`;

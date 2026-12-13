@@ -357,10 +357,10 @@ target/release/sim-server random-tries --input checkpoints/world.flf --tries 100
 - how many tries;
 - how long each runs (500, 2000 or 5000 ticks);
 - which kinds of change;
-- how many run at once on the GPU;
+- which GPUs run them (with more than one GPU) and how many run at once on each;
 - whether the live world pauses meanwhile.
 
-Runs are kept in `checkpoints/tries/` and run one at a time. Each shows progress and time left, and can be stopped, continued with more tries, or deleted. **Show** lists the tries from most to least divergent, with a table by kind. **Watch** opens a try at its fork point as an experiment: press Play to see both futures, then replay, save or render it like any other.
+Use GPUs of the same model: each try is compared with the unchanged world of the GPU it ran on, and the run warns if the GPUs compute it differently. Runs are kept in `checkpoints/tries/` and run one at a time. Each shows progress and time left, and can be stopped, continued with more tries, or deleted. **Show** lists the tries from most to least divergent, with a table by kind. **Watch** opens a try at its fork point as an experiment: press Play to see both futures, then replay, save or render it like any other.
 
 #### Single-cell butterfly experiments
 

@@ -46,7 +46,12 @@ fn yes() -> bool {
 /// `POST /api/tries`: a new run on a GPU's live world.
 #[derive(Clone, Debug, Deserialize)]
 pub struct TriesRequest {
+    /// The GPU whose live world is forked.
     pub gpu_id: usize,
+    /// The GPUs the tries run on (default: `gpu_id`). Every GPU should be the same model: tries
+    /// are compared with the unchanged world of the GPU they ran on.
+    #[serde(default)]
+    pub gpus: Option<Vec<usize>>,
     pub tries: u32,
     /// Measuring points, ticks after the fork.
     pub samples: Vec<u32>,
@@ -70,6 +75,8 @@ fn one() -> u32 {
 #[derive(Clone, Debug, Deserialize)]
 pub struct ContinueRequest {
     pub gpu_id: usize,
+    #[serde(default)]
+    pub gpus: Option<Vec<usize>>,
     pub tries: u32,
     #[serde(default = "one")]
     pub workers_per_gpu: u32,
@@ -105,8 +112,10 @@ pub struct RunEntry {
     pub message: Option<String>,
     pub tries_per_min: Option<f64>,
     pub eta_s: Option<f64>,
-    /// The GPU the running run uses.
-    pub gpu: Option<usize>,
+    /// The GPUs the running run uses.
+    pub gpus: Vec<usize>,
+    /// What the running run warned about, e.g. GPUs that do not compute alike.
+    pub warnings: Vec<String>,
 }
 
 /// One try for the ranking, without the per-sample detail.
@@ -156,16 +165,18 @@ pub struct RunList {
 struct Job {
     id: String,
     pid: u32,
-    gpu: usize,
+    gpus: Vec<usize>,
     tries: u32,
     started_unix_ms: u64,
     done_at_start: usize,
     /// `Some` once the process ended, with its exit code if it had one.
     exit: Option<Option<i32>>,
     stopping: bool,
-    /// The live world this run paused and resumes when it ends.
-    paused_gpu: Option<usize>,
+    /// The live worlds this run paused and resumes when it ends.
+    paused_gpus: Vec<usize>,
     log: VecDeque<String>,
+    /// Warnings stay when progress lines push them out of `log`.
+    warnings: Vec<String>,
 }
 
 impl Job {
@@ -209,6 +220,18 @@ impl TriesManager {
         self.workers.get(&gpu).with_context(|| format!("GPU {gpu} has no live world"))
     }
 
+    /// The GPUs to run on, sorted and without repeats; each must be one this server runs.
+    fn gpus(&self, gpus: Option<&[usize]>, source: usize) -> Result<Vec<usize>> {
+        let mut gpus = gpus.map_or_else(|| vec![source], <[usize]>::to_vec);
+        gpus.sort_unstable();
+        gpus.dedup();
+        ensure!(!gpus.is_empty(), "choose at least one GPU");
+        for &gpu in &gpus {
+            self.worker(gpu)?;
+        }
+        Ok(gpus)
+    }
+
     fn ensure_idle(&self) -> Result<()> {
         let job = self.job.lock().unwrap();
         ensure!(
@@ -229,6 +252,7 @@ impl TriesManager {
         ensure!(!request.kinds.as_ref().is_some_and(Vec::is_empty), "choose at least one kind of change");
         self.ensure_idle()?;
         let worker = self.worker(request.gpu_id)?;
+        let gpus = self.gpus(request.gpus.as_deref(), request.gpu_id)?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
         worker
@@ -267,7 +291,7 @@ impl TriesManager {
         }
         let started = self.spawn(
             &id,
-            request.gpu_id,
+            gpus,
             request.tries,
             request.workers_per_gpu,
             request.pause_live,
@@ -284,18 +308,18 @@ impl TriesManager {
     pub fn continue_run(self: &Arc<Self>, id: &str, request: ContinueRequest) -> Result<()> {
         Self::validate(request.tries, request.workers_per_gpu)?;
         self.ensure_idle()?;
-        self.worker(request.gpu_id)?;
+        let gpus = self.gpus(request.gpus.as_deref(), request.gpu_id)?;
         let dir = run_dir(&self.checkpoints, id)?;
         let run = read_run(&dir).with_context(|| format!("no run '{id}'"))?;
         ensure!(request.tries >= run.tries, "the run already has {} tries", run.tries);
-        self.spawn(id, request.gpu_id, request.tries, request.workers_per_gpu, request.pause_live, Vec::new(), None)
+        self.spawn(id, gpus, request.tries, request.workers_per_gpu, request.pause_live, Vec::new(), None)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn spawn(
         self: &Arc<Self>,
         id: &str,
-        gpu: usize,
+        gpus: Vec<usize>,
         tries: u32,
         workers: u32,
         pause_live: bool,
@@ -311,7 +335,7 @@ impl TriesManager {
             "--tries".into(),
             tries.to_string(),
             "--gpus".into(),
-            gpu.to_string(),
+            gpus.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
             "--workers-per-gpu".into(),
             workers.to_string(),
             "--save-top".into(),
@@ -333,12 +357,12 @@ impl TriesManager {
         let mut child = command.spawn().context("could not start random-tries")?;
         let pid = child.id().context("random-tries ended at once")?;
 
-        let paused_gpu = self
-            .workers
-            .get(&gpu)
-            .filter(|w| pause_live && !w.summary().paused)
-            .map(|_| gpu);
-        if let Some(gpu) = paused_gpu {
+        let paused_gpus: Vec<usize> = gpus
+            .iter()
+            .copied()
+            .filter(|g| pause_live && self.workers.get(g).is_some_and(|w| !w.summary().paused))
+            .collect();
+        for &gpu in &paused_gpus {
             self.set_paused(gpu, true);
         }
         info!(pid, ?args, "Started random tries from the dashboard");
@@ -346,14 +370,15 @@ impl TriesManager {
         *job = Some(Job {
             id: id.to_owned(),
             pid,
-            gpu,
+            gpus,
             tries,
             started_unix_ms: now_ms(),
             done_at_start,
             exit: None,
             stopping: false,
-            paused_gpu,
+            paused_gpus,
             log: VecDeque::new(),
+            warnings: Vec::new(),
         });
         drop(job);
 
@@ -376,12 +401,12 @@ impl TriesManager {
                 match job.as_mut() {
                     Some(j) if j.pid == pid => {
                         j.exit = Some(code);
-                        j.paused_gpu.take()
+                        std::mem::take(&mut j.paused_gpus)
                     }
-                    _ => None,
+                    _ => Vec::new(),
                 }
             };
-            if let Some(gpu) = paused {
+            for gpu in paused {
                 manager.set_paused(gpu, false);
             }
             info!(pid, ?code, "Random tries ended");
@@ -409,6 +434,9 @@ impl TriesManager {
             }
             let mut job = self.job.lock().unwrap();
             if let Some(j) = job.as_mut().filter(|j| j.pid == pid) {
+                if line.starts_with("Warning") && !j.warnings.contains(&line) {
+                    j.warnings.push(line.clone());
+                }
                 if j.log.len() >= LOG_LINES {
                     j.log.pop_front();
                 }
@@ -577,6 +605,7 @@ fn entry(id: String, run: Option<&RunFile>, done: usize, job: Option<&Job>) -> R
         message,
         tries_per_min: rate,
         eta_s: eta,
-        gpu: job.filter(|_| running).map(|j| j.gpu),
+        gpus: job.filter(|_| running).map_or_else(Vec::new, |j| j.gpus.clone()),
+        warnings: job.map_or_else(Vec::new, |j| j.warnings.clone()),
     }
 }

@@ -475,7 +475,10 @@ export interface ExperimentTelemetry {
 export type TryKind = "nudge" | "move" | "rotate" | "weight" | "adhesion" | "kill" | "clone";
 
 export interface TriesRequest {
+  /** The GPU whose live world is forked. */
   gpu_id: number;
+  /** The GPUs the tries run on (default: gpu_id). */
+  gpus?: number[];
   tries: number;
   samples: number[];
   kinds?: TryKind[];
@@ -487,6 +490,7 @@ export interface TriesRequest {
 
 export interface TriesContinue {
   gpu_id: number;
+  gpus?: number[];
   tries: number;
   workers_per_gpu: number;
   pause_live: boolean;
@@ -506,7 +510,9 @@ export interface TriesRun {
   message: string | null;
   tries_per_min: number | null;
   eta_s: number | null;
-  gpu: number | null;
+  /** GPUs of the running run. */
+  gpus: number[];
+  warnings: string[];
 }
 
 export interface TryResult {
