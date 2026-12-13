@@ -14,6 +14,17 @@ fi
 
 GPUS="${FLUTTERFLY_GPUS:-0}"
 BIND="${FLUTTERFLY_BIND:-0.0.0.0:8080}"
+# --bind ADDR:PORT overrides FLUTTERFLY_BIND; take it out of ARGS so sim-server sees it once.
+REST=()
+set -- ${ARGS[@]+"${ARGS[@]}"}
+while (($#)); do
+  case "$1" in
+    --bind) BIND="${2:?--bind needs an address, e.g. --bind 127.0.0.1:8080}"; shift 2 ;;
+    --bind=*) BIND="${1#*=}"; shift ;;
+    *) REST+=("$1"); shift ;;
+  esac
+done
+ARGS=(${REST[@]+"${REST[@]}"})
 PRESET="${FLUTTERFLY_PRESET:-clonal}"
 
 echo "Building dashboard..."
