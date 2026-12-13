@@ -11,7 +11,7 @@ def profile(name, description, **values):
 
 
 CATEGORIES = [
-    dict(id='energy', name='Energy landscape', keys=['supply','ambient','resource_mode','source_count','source_radius','source_period','pulse_period','resource_decay'], profiles=[
+    dict(id='energy', name='Energy landscape', keys=['supply','ambient','resource_mode','source_count','source_radius','source_period','pulse_period','resource_decay','resource_thermostat'], profiles=[
         profile('Scarce oases','Little background energy; small transient patches. Look for migration and extinction.',supply=85,ambient=0,resource_mode=2,source_count=0,source_radius=5,source_period=3000,pulse_period=1200,resource_decay=128),
         profile('Broad oases','Six broad drifting patches; radius is 8.6% of world width when applied. Peer-inspired geometry, not exact peer energy economics.',supply=120,ambient=0,resource_mode=2,source_count=6,source_radius=6,source_period=6000,pulse_period=0,resource_decay=384),
         profile('Stable islands','Static hashed resource islands with finite lifetime. Hotspot width/count/shift do not apply in this mode. Test territorial persistence.',supply=105,ambient=1,resource_mode=1,source_count=3,source_radius=7,source_period=3000,pulse_period=0,resource_decay=384),
@@ -19,14 +19,14 @@ CATEGORIES = [
         profile('Rich background','More diffuse energy alongside patches. Test coexistence; saturation is possible.',supply=100,ambient=5,resource_mode=2,source_count=0,source_radius=8,source_period=5000,pulse_period=0,resource_decay=384),
         profile('Uniform bath','Ambient supply only. Isolates organization from external spatial gradients.',supply=0,ambient=5,resource_mode=2,source_count=0,source_radius=6,source_period=3000,pulse_period=0,resource_decay=192),
     ]),
-    dict(id='metabolism', name='Metabolism & resources', keys=['basal','move_cost','crowd','max_age','uptake','donation','reserve_diff','reserve_decay','chemistry_strength','age_cost','division_cost'], profiles=[
+    dict(id='metabolism', name='Metabolism & resources', keys=['basal','move_cost','crowd','max_age','uptake','donation','reserve_diff','reserve_decay','chemistry_strength','age_cost','division_cost','quorum_metabolism','quorum_eta_percent','corpse_field'], profiles=[
         profile('Low expenditure','Lower maintenance and movement costs; watch saturation.',basal=6,move_cost=3,crowd=1,age_cost=25,division_cost=64),
         profile('Strong selection','Higher maintenance, crowding and reproductive costs; extinction possible.',basal=12,move_cost=9,crowd=3,age_cost=75,division_cost=192),
         profile('Energy commons','Long-lived reserves and stronger chemical affinity. Test shared resource persistence.',basal=8,move_cost=5,crowd=1,donation=1,reserve_diff=64,reserve_decay=512,chemistry_strength=85),
         profile('No reserve exchange','Matched control: disables voluntary energy exchange.',donation=0),
         profile('Chemical neutrality','Matched control: disables chemical-dependent conversion efficiency.',chemistry_strength=0),
     ]),
-    dict(id='population', name='Population & inheritance', keys=['immigration_period','birth_density','controller_mode','mutation_budget','mutation_rate','mutation_step','trait_mutation','daughter_noise','turnover_rate','turnover_target','developmental_lifecycle'], profiles=[
+    dict(id='population', name='Population & inheritance', keys=['immigration_period','birth_density','controller_mode','mutation_budget','mutation_rate','mutation_step','trait_mutation','daughter_noise','turnover_rate','turnover_target','developmental_lifecycle','population_pi'], profiles=[
         profile('Closed population','No immigration. Genome allocation is configured independently.',immigration_period=0,mutation_budget=.6,trait_mutation=.06),
         profile('Quiet evolution','Low mutation and sparse immigration. Test retention of established behaviors.',immigration_period=192,mutation_budget=.25,mutation_step=.06,trait_mutation=.02,birth_density=4),
         profile('Open ecosystem','More immigrants and moderate mutation. Test diversity and competition.',immigration_period=16,mutation_budget=.9,mutation_step=.12,trait_mutation=.08),
@@ -40,7 +40,7 @@ CATEGORIES = [
         *[profile(f'{n} genomes · 1/{n} each',f'Balanced founding cohorts sharing {n} independently seeded genomes. Frozen mode keeps separate founder identities.',genome_groups=n) for n in (2,4,8,16,32,64)],
         profile('Legacy clonal founders','Historical single initial genome with separate founder labels.',founder_mode=1,genome_groups=0),
     ]),
-    dict(id='fields', name='Fields & movement', keys=['medium_flow','signal_decay','signal_diff','native_fields','morphogen_scale','sensor_frame','brain_period','memory_percent','signal_cost','cic','smooth_transport','directional_signals','polar_signals','alignment_strength','polar_turn','polar_decay','niche_strength','pressure','affinity','chemotaxis','reach','cubic_sampling','independent_steering','neural_tanh','medium_lifetime','long_lifetime','developmental_controller','identity_enabled'], profiles=[
+    dict(id='fields', name='Fields & movement', keys=['medium_flow','signal_decay','signal_diff','native_fields','morphogen_scale','sensor_frame','bilateral_sensing','brain_period','memory_percent','signal_cost','cic','smooth_transport','directional_signals','polar_signals','alignment_strength','polar_turn','polar_decay','niche_strength','pressure','affinity','chemotaxis','reach','cubic_sampling','independent_steering','neural_tanh','medium_lifetime','long_lifetime','developmental_controller','identity_enabled'], profiles=[
         profile('Persistent morphogens','Longer signal lifetimes and slow decay. Test spatial memory.',signal_decay=64,signal_diff=16,polar_decay=128,memory_percent=65,alignment_strength=45),
         profile('Rapid signals','Short signal lifetime with quicker polarity response.',signal_decay=8,signal_diff=8,polar_decay=8,polar_turn=35,alignment_strength=85),
         profile('Density memory','Experimental medium-grid transported density, no new force.',medium_flow=1),

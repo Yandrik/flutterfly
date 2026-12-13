@@ -9,7 +9,7 @@ function match(c,category){return category.profiles.find(p=>Object.entries(resol
 // Independent entropy for every draw. Injectable source is for tests only.
 function entropy(){return globalThis.crypto.getRandomValues(new Uint32Array(1))[0]/4294967296;}
 // Global randomization is environmental, not an implicit genome or controller experiment.
-const protectedKeys=['genome_groups','founder_mode','cohort_percent','genome_seed','spatial_seed','controller_mode','immigration_period','mutation_budget','mutation_rate','mutation_step','trait_mutation','daughter_noise','hidden_size','developmental_controller','identity_enabled','brain_period','memory_percent','neural_tanh','developmental_lifecycle','turnover_rate','independent_steering','sensor_frame','polar_signals','native_fields','cic','directional_signals'];
+const protectedKeys=['genome_groups','founder_mode','cohort_percent','genome_seed','spatial_seed','controller_mode','immigration_period','mutation_budget','mutation_rate','mutation_step','trait_mutation','daughter_noise','hidden_size','developmental_controller','identity_enabled','brain_period','memory_percent','neural_tanh','developmental_lifecycle','turnover_rate','independent_steering','sensor_frame','polar_signals','native_fields','cic','directional_signals','quorum_metabolism','quorum_eta_percent','corpse_field','bilateral_sensing','resource_thermostat','population_pi'];
 const ranges={energy:{supply:[.65,1.35],ambient:[.65,1.35],source_radius:[.65,1.35],source_period:[.65,1.35],pulse_period:[.65,1.35],resource_decay:[.65,1.35]},metabolism:{basal:[.75,1.3],move_cost:[.65,1.35],uptake:[.7,1.3],crowd:[.65,1.35],reserve_decay:[.7,1.3],chemistry_strength:[.7,1.3],age_cost:[.7,1.3],division_cost:[.7,1.3]},population:{birth_density:[.7,1.3],turnover_target:[.8,1.2],turnover_rate:[.65,1.35]},fields:{signal_decay:[.65,1.35],signal_diff:[.65,1.35],polar_decay:[.65,1.35],polar_turn:[.65,1.35],pressure:[.65,1.35],medium_lifetime:[.65,1.35],long_lifetime:[.65,1.35],reach:[.75,1.25]}};
 function randomize(c,catalog,categoryId=null,schema={},next=entropy){
  let out={...c};const picks={};
@@ -45,6 +45,7 @@ function randomize(c,catalog,categoryId=null,schema={},next=entropy){
   }
   picks[k.id]=k.id==='population'&&c.controller_mode===1?'Population dynamics':p.name;
  }
+ if(out.corpse_field)out.donation=0;
  return {config:out,picks};
 }
 const api={resolve,patch,scenario,match,randomize,entropy,protectedKeys};if(typeof module!=='undefined')module.exports=api;else root.FlutterEnvironments=api;

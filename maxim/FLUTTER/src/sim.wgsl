@@ -1,4 +1,11 @@
 const DEV_LIFECYCLE: u32 = 0u;
+const QUORUM_METABOLISM: u32 = 0u;
+const CORPSE_FIELD: u32 = 0u;
+const BILATERAL_SENSING: u32 = 0u;
+const RESOURCE_THERMOSTAT: u32 = 0u;
+const POPULATION_PI: u32 = 0u;
+const QUORUM_ETA_PERCENT: u32 = 100u;
+
 const DEV_CONTROLLER: u32 = 0u;
 const IDENTITY_ENABLED: u32 = 1u;
 const CUBIC_SAMPLING: u32 = 0u;
@@ -48,8 +55,17 @@ fn hash32(v: u32) -> u32 {
     x = (x ^ (x >> 15u)) * 0x846ca68bu; return x ^ (x >> 16u);
 }
 fn rand01(v: u32) -> f32 { return f32(hash32(v) >> 8u) * (1.0/16777216.0); }
+// BEGIN_PERIODIC_COORD
+// Use only nonnegative unsigned remainder, even for i32::MIN. This avoids
+// the signed-remainder seam failure documented in docs/MEDIUM_FLOW.md.
+fn periodic_coord(v:i32,g:u32)->u32 {
+    if v>=0 {return u32(v)%g;}
+    let rem=(0u-bitcast<u32>(v))%g;
+    return select(g-rem,0u,rem==0u);
+}
+// END_PERIODIC_COORD
 fn wrap_index(x: i32, y: i32) -> u32 {
-    let g = i32(cfg.grid); return u32((y % g + g) % g) * cfg.grid + u32((x % g + g) % g);
+    return periodic_coord(y,cfg.grid)*cfg.grid+periodic_coord(x,cfg.grid);
 }
 fn wrap_pos(v: f32) -> f32 { let g = f32(cfg.grid); let q=v-floor(v/g)*g; return select(q,0.0,q>=g); }
 fn bin_at(x: f32,y: f32) -> u32 { return wrap_index(i32(floor(x)),i32(floor(y))); }
@@ -82,6 +98,16 @@ fn local_density(pos:vec2<f32>) -> f32 {
 fn recycle_energy(amount:u32,fp:Footprint) {
     for(var k=0u;k<select(1u,4u,cfg.cic==1u);k++){atomicAdd(&acc[fp.ids[k]].recycle,portion(amount,fp,k));}
 }
+// Corpses reuse the mutually exclusive donation plane (v[15], reserve_gift).
+// Mass is a chemical concentration proxy, not stored nutrient energy.
+fn deposit_corpse(fp:Footprint) {
+    if CORPSE_FIELD==1u {
+        for(var k=0u;k<select(1u,4u,cfg.cic==1u);k++) {
+            atomicAdd(&acc[fp.ids[k]].reserve_gift,portion(1843u,fp,k));
+        }
+    }
+}
+// ECOLOGY_FUNCTIONS
 fn norm_field(v: i32, c: u32) -> f32 {
     if c == 0u || c == 15u { return f32(v)/4096.0; }
     if c == 1u { return min(f32(v)/(8.0*f32(density_units())), 1.0); }
@@ -108,8 +134,8 @@ fn level_offset(stride:u32)->u32 {
     if stride==2u {return fine;}if stride==8u {return fine+fine/4u;}return 0u;
 }
 fn level_index(x:i32,y:i32,stride:u32)->u32 {
-    let g=i32(cfg.grid/stride);
-    return level_offset(stride)+u32((y%g+g)%g)*u32(g)+u32((x%g+g)%g);
+    let g=cfg.grid/stride;
+    return level_offset(stride)+periodic_coord(y,g)*g+periodic_coord(x,g);
 }
 fn field_slots()->u32 {let fine=cfg.grid*cfg.grid;return fine+select(0u,fine/4u+fine/64u,cfg.native_fields==1u);}
 fn level_footprint(pos:vec2<f32>,stride:u32)->Footprint {
@@ -281,6 +307,7 @@ fn clear(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 // Three moving Gaussian sources. Shared seed and tick give all worlds the same forcing.
 fn source_at(pos: vec2<f32>) -> i32 {
+    if cfg.supply==0u {return 0;}
     let epoch=cfg.tick/cfg.source_period;
     let t=f32(cfg.tick%cfg.source_period)/f32(cfg.source_period);
     let blend=t*t*(3.0-2.0*t);
@@ -318,7 +345,7 @@ fn diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
         if c==1u {mid_field[j].v[c]=v;continue;}
         // Conservative integer edge flux before source, signal decay, and clipping.
         var k=select(i32(cfg.signal_diff),16,c==0u);
-        if c==15u { k=i32(cfg.reserve_diff); }
+        if c==15u { k=i32(cfg.reserve_diff);if CORPSE_FIELD==1u {k=16;} }
         if (cfg.morphogen_scale>0u || cfg.native_fields==1u) && c>=6u && c<=14u {k=max(8,k);}
         var z=v-4*(v/k)+old_field[n].v[c]/k+old_field[s].v[c]/k+old_field[w].v[c]/k+old_field[e].v[c]/k;
         // Optional dyadic transport: local flux plus periodically changing long-range
@@ -337,14 +364,25 @@ fn diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if c==0u {
             // Fixed smooth patchy resource supply, not a cell-specific reward.
-            let tile=max(1u,cfg.grid/8u);
-            let resource_patch=hash32(u32(x)/tile+131u*(u32(y)/tile)+cfg.seed)%9u;
-            let source_units=select(3+i32(resource_patch),0,cfg.resource_mode==1u && resource_patch<6u);
-            var injection=source_units*i32(cfg.supply)/100;
-            if cfg.resource_mode==2u { injection=source_at(vec2<f32>(f32(x)+0.5,f32(y)+0.5)); }
+            var injection=0;
+            if cfg.supply>0u {
+                if cfg.resource_mode==2u {injection=source_at(vec2<f32>(f32(x)+0.5,f32(y)+0.5));}
+                else {
+                    let tile=max(1u,cfg.grid/8u);
+                    let resource_patch=hash32(u32(x)/tile+131u*(u32(y)/tile)+cfg.seed)%9u;
+                    let source_units=select(3+i32(resource_patch),0,cfg.resource_mode==1u && resource_patch<6u);
+                    injection=source_units*i32(cfg.supply)/100;
+                }
+            }
             if cfg.resource_decay>1u {let life=i32(cfg.resource_decay);z=max(0,z-(z+life-1)/life);}
-            z=min(ECAP,z+injection+i32(cfg.ambient));
-        } else if c==15u { z=z-z/i32(cfg.reserve_decay); } else if is_polar_channel(c) {
+            if RESOURCE_THERMOSTAT==1u {
+                // Scale the integer injection; rounding is intentionally part of this ecology.
+                z=min(ECAP,z+i32(round(f32(injection+i32(cfg.ambient))*feedback_scale())));
+            } else {z=min(ECAP,z+injection+i32(cfg.ambient));}
+        } else if c==15u {
+            if CORPSE_FIELD==1u {z=max(0,z-(max(z,0)+32)/33);}
+            else {z=z-z/i32(cfg.reserve_decay);}
+        } else if is_polar_channel(c) {
             let life=i32(cfg.polar_decay);let loss=(abs(z)+life-1)/life;z-=select(-loss,loss,z>=0);
         } else {
             if cfg.native_fields==0u && cfg.morphogen_scale==0u {z=z-z/i32(cfg.signal_decay);}
@@ -439,7 +477,7 @@ fn propose(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sensor_side=vec2<f32>(-sensor_axis.y,sensor_axis.x);
     for(var c=0u;c<F;c++) {
         if cfg.sensor_frame>=2u {let v=sample_gradient(p,c);obs[c]=v.x;
-            if cfg.sensor_frame==3u {let g=v.yz;obs[F+c]=clamp(dot(g,sensor_axis)*4.0,-1.0,1.0);obs[2u*F+c]=clamp(dot(g,sensor_side)*4.0,-1.0,1.0);}
+            if cfg.sensor_frame==3u {let features=body_gradient_features(v.yz,sensor_axis,sensor_side);obs[F+c]=features.x;obs[2u*F+c]=features.y;}
             else {obs[F+c]=clamp(v.y,-1.0,1.0);obs[2u*F+c]=clamp(v.z,-1.0,1.0);}}
 
         else {obs[c]=sample_field(p,c);
@@ -447,7 +485,7 @@ fn propose(@builtin(global_invocation_id) gid: vec3<u32>) {
         obs[2u*F+c]=sample_field(p+0.70710678*(dir-side),c);}
     }
     obs[48]=f32(cells[j].energy)/8192.0;obs[49]=vel.x/0.5;obs[50]=vel.y/0.5;
-    if cfg.sensor_frame==3u {let axis=polar_axis(j);obs[49]=dot(vel,axis)/0.5;obs[50]=dot(vel,vec2<f32>(-axis.y,axis.x))/0.5;}
+    if cfg.sensor_frame==3u {let axis=polar_axis(j);if BILATERAL_SENSING==1u {obs[49]=length(vel)/0.5;obs[50]=dot(vel,axis)/0.5;}else{obs[49]=dot(vel,axis)/0.5;obs[50]=dot(vel,vec2<f32>(-axis.y,axis.x))/0.5;}}
     let base=genome_index(j)*GENE_STRIDE; var nh: array<f32,64>;
     for(var k=0u;k<H;k++) {
         var z=weight_at(base+H*(I+H)+k);
@@ -523,8 +561,8 @@ fn relative_gradient(pos:vec2<f32>,c:u32)->vec2<f32> {
     let v=sample_gradient(pos,c);let g=v.yz/(0.08+abs(v.x));return g/(1.0+length(g));
 }
 fn turnover_birth_probability(j:u32,en:u32)->f32 {
-    let n=f32(atomicLoad(&birth[cfg.cap].winner));let goal_pop=max(1.0,f32(cfg.cap)*f32(TURNOVER_TARGET)/100.0);
-    let population_bias=4.0*(n/goal_pop-1.0);
+    let n=f32(atomicLoad(&birth[cfg.cap].winner));
+    let population_bias=population_bias_for(n);
     var score=cells[j].a[3]+0.5*tanh(f32(en)/4096.0-0.5)-population_bias;
     var beta=2.0;
     if DEV_LIFECYCLE==1u {
@@ -551,7 +589,11 @@ fn settle(@builtin(global_invocation_id) gid: vec3<u32>) {
             if requested>0u {let grant=portion(request,fp,k)*min(pool,requested)/requested;en+=grant;atomicAdd(&acc[loc].reserve_used,grant);}
         }
     }
-    if cfg.chemistry_strength>0u {en+=min(nutrient_gain,u32(f32(nutrient_gain)*metabolic_efficiency(pos,traits(j).xyz)));}else{en+=nutrient_gain;}
+    if QUORUM_METABOLISM==1u {
+        let eta=quorum_conversion(pos,j);
+        en+=u32(f32(nutrient_gain)*eta.x);
+        en-=min(en,u32(f32(nutrient_gain)*eta.y));
+    } else if cfg.chemistry_strength>0u {en+=min(nutrient_gain,u32(f32(nutrient_gain)*metabolic_efficiency(pos,traits(j).xyz)));}else{en+=nutrient_gain;}
     var velocity=vec2<f32>(cells[j].vx,cells[j].vy)*0.75+0.125*vec2<f32>(cells[j].a[0],cells[j].a[1]);
     if cfg.sensor_frame==3u {
         let axis=polar_axis(j);
@@ -607,16 +649,16 @@ fn settle(@builtin(global_invocation_id) gid: vec3<u32>) {
     let local_count=max(0.0,local_density(pos)-1.0);
     let age_fee=cfg.basal*min(4000u,min(cells[j].age,100000u)*cfg.age_cost/1000u)/1000u;
     let cost=cfg.basal+age_fee+u32(f32(cfg.move_cost)*(abs(velocity.x)+abs(velocity.y)))+u32(f32(cfg.crowd)*min(32.0,local_count));
-    if en<=cost && TURNOVER_RATE==0.0 {cells[j].energy=0u;cells[j].alive=0u;cells[j].deaths+=1u;return;}
+    if en<=cost && TURNOVER_RATE==0.0 {deposit_corpse(fp);cells[j].energy=0u;cells[j].alive=0u;cells[j].deaths+=1u;return;}
     en-=min(en,cost);
     if TURNOVER_RATE>0.0 {
         let probability=turnover_birth_probability(j,en);let draw=turnover_draw(j);
         if draw<TURNOVER_RATE-probability {
-            recycle_energy(select(en,en*65u/100u,DEV_LIFECYCLE==1u),fp);cells[j].energy=0u;cells[j].alive=0u;cells[j].deaths+=1u;return;
+            recycle_energy(select(en,en*65u/100u,DEV_LIFECYCLE==1u),fp);deposit_corpse(fp);cells[j].energy=0u;cells[j].alive=0u;cells[j].deaths+=1u;return;
         }
         if DEV_LIFECYCLE==1u {cells[j].demand=select(0u,1u,draw>=1.0-probability);}
     }
-    if cfg.max_age>0u && cells[j].age+1u>=cfg.max_age {recycle_energy(select(en,en*65u/100u,DEV_LIFECYCLE==1u),fp);cells[j].energy=0u;cells[j].alive=0u;cells[j].deaths+=1u;return;}
+    if cfg.max_age>0u && cells[j].age+1u>=cfg.max_age {recycle_energy(select(en,en*65u/100u,DEV_LIFECYCLE==1u),fp);deposit_corpse(fp);cells[j].energy=0u;cells[j].alive=0u;cells[j].deaths+=1u;return;}
     // Excess cell energy goes back into the field; motion and maintenance dissipate energy.
     let energy_cap=select(8192u,5120u,DEV_LIFECYCLE==1u);
     if en>energy_cap {recycle_energy(en-energy_cap,fp);en=energy_cap;}
@@ -777,6 +819,8 @@ fn immigrate(@builtin(global_invocation_id) gid:vec3<u32>) {
 @compute @workgroup_size(64)
 fn deposit(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j=gid.x;if j>=cfg.cap || cells[j].alive==0u {return;}
+    // Exact post-lifecycle population, in a spare medium accumulator lane.
+    if RESOURCE_THERMOSTAT==1u || POPULATION_PI==1u {atomicAdd(&acc[cfg.grid*cfg.grid].reserve_used,1u);}
     let fp=footprint(vec2<f32>(cells[j].x,cells[j].y));
     for(var k=0u;k<select(1u,4u,cfg.cic==1u);k++){
         let mass=portion(density_units(),fp,k);
@@ -799,6 +843,12 @@ fn finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
     if j>=cfg.grid*cfg.grid {
         let loc=native_location(j);
         let stride=loc.z;let limit=i32(8192u*stride*stride);
+        if j==cfg.grid*cfg.grid && (RESOURCE_THERMOSTAT==1u || POPULATION_PI==1u) {
+            let prior=vec3<i32>(old_field[j].v[0],old_field[j].v[4],old_field[j].v[5]);
+            let next=feedback_next(prior,atomicLoad(&acc[j].reserve_used));
+            old_field[j].v[0]=next.x;old_field[j].v[4]=next.y;old_field[j].v[5]=next.z;
+            if RESOURCE_THERMOSTAT==1u {old_field[j].v[15]=thermostat_q16(next.x);}
+        }
         if stride==2u && MEDIUM_FLOW>0u {
             old_field[j].v[1]=mid_field[j].v[1]+i32(atomicLoad(&acc[j].density));
             if MEDIUM_FLOW==2u {
@@ -812,7 +862,7 @@ fn finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
     old_field[j].v[0]=clamp(mid_field[j].v[0]-i32(atomicLoad(&acc[j].used))+i32(atomicLoad(&acc[j].recycle)),0,ECAP);
     old_field[j].v[1]=i32(atomicLoad(&acc[j].density));
     for(var c=0u;c<13u;c++) {if signal_stride(c+2u)==1u {old_field[j].v[c+2u]=clamp(mid_field[j].v[c+2u]+atomicLoad(&acc[j].signal[c]),-8192,8192);}}
-    old_field[j].v[15]=clamp(mid_field[j].v[15]-i32(atomicLoad(&acc[j].reserve_used))+i32(atomicLoad(&acc[j].reserve_gift)),0,ECAP);
+    old_field[j].v[15]=clamp(mid_field[j].v[15]-i32(atomicLoad(&acc[j].reserve_used))+i32(atomicLoad(&acc[j].reserve_gift)),0,select(ECAP,8192,CORPSE_FIELD==1u));
 }
 
 // Only used after a position intervention. Does not touch the other committed fields.

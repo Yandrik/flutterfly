@@ -4,16 +4,8 @@ def replace_once(text,old,new):
     return text.replace(old,new,1)
 
 def wrap(s):
-    # Exact for signed coordinates and positive widths; fallback for all other sizes.
-    s=replace_once(s,'fn wrap_index(x: i32, y: i32) -> u32 {\n    let g = i32(cfg.grid); return u32((y % g + g) % g) * cfg.grid + u32((x % g + g) % g);\n}', '''fn periodic_coord(v:i32,g:u32)->u32 {
-    if (g & (g-1u))==0u {return bitcast<u32>(v)&(g-1u);}
-    let n=i32(g);return u32((v%n+n)%n);
-}
-fn wrap_index(x: i32, y: i32) -> u32 {
-    return periodic_coord(y,cfg.grid)*cfg.grid+periodic_coord(x,cfg.grid);
-}''')
-    s=replace_once(s,'let g=i32(cfg.grid/stride);\n    return level_offset(stride)+u32((y%g+g)%g)*u32(g)+u32((x%g+g)%g);','let g=cfg.grid/stride;\n    return level_offset(stride)+periodic_coord(y,g)*g+periodic_coord(x,g);')
-    return s
+    # Correct unsigned fallback for arbitrary supported sizes; fast mask for power-of-two grids.
+    return replace_once(s,'fn periodic_coord(v:i32,g:u32)->u32 {\n    if v>=0', 'fn periodic_coord(v:i32,g:u32)->u32 {\n    if (g & (g-1u))==0u {return bitcast<u32>(v)&(g-1u); }\n    if v>=0')
 
 STENCIL='''// Candidate: reuse periodic indices and spline coefficients across channels at a level.
 struct CubicStencil { xs:vec4<u32>, ys:vec4<u32>, wx:vec4<f32>, wy:vec4<f32>, dx:vec4<f32>, dy:vec4<f32> }
@@ -56,7 +48,7 @@ def stencil(s):
             for(var c=0u;c<F;c++) {
                 if signal_stride(c)!=stride {continue;}
                 let v=stencil_sample(st,c,stride);obs[c]=v.x;
-                if cfg.sensor_frame==3u {let g=v.yz;obs[F+c]=clamp(dot(g,sensor_axis)*4.0,-1.0,1.0);obs[2u*F+c]=clamp(dot(g,sensor_side)*4.0,-1.0,1.0);}
+                if cfg.sensor_frame==3u {let features=body_gradient_features(v.yz,sensor_axis,sensor_side);obs[F+c]=features.x;obs[2u*F+c]=features.y;}
                 else {obs[F+c]=clamp(v.y,-1.0,1.0);obs[2u*F+c]=clamp(v.z,-1.0,1.0);}
             }
         }
@@ -89,7 +81,7 @@ def acc_soa(s):
     pattern=r'&acc\[((?:[^\[\]]|\[[^\[\]]*\])+)\]\.(demand|used|density|recycle|reserve_demand|reserve_used|reserve_gift|signal\[[^\]]+\])'
     lanes={'demand':0,'used':1,'density':2,'recycle':3,'reserve_demand':17,'reserve_used':18,'reserve_gift':19}
     matches=list(re.finditer(pattern,s))
-    if len(matches)!=34: raise ValueError(f'Accumulator access inventory changed: {len(matches)}')
+    if len(matches)!=37: raise ValueError(f'Accumulator access inventory changed: {len(matches)}')
     for m in reversed(matches):
         j,field=m.groups();signed=field.startswith('signal[');lane='4u+u32('+field[7:-1]+')' if signed else str(lanes[field])+'u'
         address=f'&acc[acc_index({j},{lane})]'

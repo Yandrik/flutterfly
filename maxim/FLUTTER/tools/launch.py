@@ -70,7 +70,7 @@ def stop_process(proc):
 
 
 # Type, bounds, default, human-readable label. Server is authoritative.
-from config import SCHEMA, DEFAULT, TEMPLATE, REFERENCE_TEMPLATE, PRESETS, MORPHOLOGY, SPARSE_MORPHOLOGY, LEGACY_MORPHOLOGY, PEER_BASELINE, POLAR_BASELINE, STRUCTURAL_BASELINE
+from config import SCHEMA, DEFAULT, TEMPLATE, REFERENCE_TEMPLATE, PRESETS, ACTIVE_PRESETS, MORPHOLOGY, SPARSE_MORPHOLOGY, LEGACY_MORPHOLOGY, PEER_BASELINE, POLAR_BASELINE, STRUCTURAL_BASELINE
 
 from environments import catalog
 
@@ -85,6 +85,9 @@ def validate(raw, found):
     if type(c['record_snapshots']) is not bool:raise ValueError('record_snapshots must be boolean')
     for key in ('genome_seed','spatial_seed'):
         if key in c and (type(c[key]) is not int or not 0<=c[key]<=2147483647):raise ValueError('Invalid '+key)
+    if c['corpse_field'] and c['donation']:raise ValueError('Corpse chemistry replaces the reserve plane; disable energy exchange')
+    if c['bilateral_sensing'] and (c['sensor_frame']!=3 or not c['polar_signals'] or c['directional_signals']):raise ValueError('Bilateral sensing requires polar gradient motor and isotropic emission')
+    if (c['resource_thermostat'] or c['population_pi']) and (not c['native_fields'] or not c['turnover_rate']):raise ValueError('Adaptive feedback requires native fields and regulated turnover')
     if c['independent_steering'] and (c['sensor_frame']!=3 or not c['polar_signals'] or c['affinity'] or c['chemotaxis'] or c['alignment_strength'] or c['directional_signals']):
         raise ValueError('Independent steering requires polar gradient sensors and no legacy motor/port couplings')
     if c['turnover_rate'] and c['immigration_period']:
@@ -573,7 +576,7 @@ class Handler(BaseHTTPRequestHandler):
         assets={'/analysis-wire.js':('analysis-wire.js','text/javascript; charset=utf-8'),'/app.js':('app.js','text/javascript; charset=utf-8'),'/environments.js':('environments.js','text/javascript; charset=utf-8'),'/optics.js':('optics.js','text/javascript; charset=utf-8'),'/morphology.js':('morphology.js','text/javascript; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8')}
         if u.path in assets:
             name,kind=assets[u.path];return self.reply((ROOT/'web'/name).read_bytes(),kind=kind)
-        if u.path=='/api/meta':return self.reply({'version':'0.30','environments':catalog(),'schema':{k:[v[0].__name__,*v[1:]] for k,v in SCHEMA.items()},'presets':[{'name':n,'description':d,'config':DEFAULT|p,'primary':i<6} for i,(n,d,p) in enumerate(PRESETS)],'initial':m.initial,'defaults':DEFAULT,'adapters':{i:v[2] for i,v in m.found.items()},'token':m.token,'architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4}})
+        if u.path=='/api/meta':return self.reply({'version':'0.31','environments':catalog(),'schema':{k:[v[0].__name__,*v[1:]] for k,v in SCHEMA.items()},'presets':[{'name':n,'description':d,'config':DEFAULT|p,'primary':i<len(ACTIVE_PRESETS)} for i,(n,d,p) in enumerate(PRESETS)],'initial':m.initial,'defaults':DEFAULT,'adapters':{i:v[2] for i,v in m.found.items()},'token':m.token,'architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4}})
         if u.path=='/api/universe':return self.reply(m.universe_status())
         if u.path=='/api/universe/searches':return self.reply(m.universe_searches())
         if u.path=='/api/checkpoints':return self.reply(m.checkpoints())
