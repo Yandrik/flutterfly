@@ -103,11 +103,11 @@ Genomes are stored in two buffers of at most 2 GiB each, which limits the 1M pre
 
 #### Rewind in the dashboard and native viewer
 
-Click **Rewind** or press `,` to pause at the previous snapshot. Use `.` to advance one tick or Space to resume. For example, from tick 300 two rewinds take you to 256 and then 128. Rewind restores the physics settings and keeps the current camera. Going back discards newer snapshots. On the dashboard this changes the shared world for everyone watching that GPU.
+Click **Rewind** or press `,` to pause at the previous snapshot. Use `.` to advance one tick or Space to resume. For example, from tick 1100 two rewinds take you to 1024 and then 512. Rewind restores the physics settings and keeps the current camera. Going back discards newer snapshots. On the dashboard this changes the shared world for everyone watching that GPU.
 
-Recording starts at the initial or loaded tick and repeats every 128 ticks. One frozen GPU copy is immediately usable while the engine transfers up to 8 MiB per frame or server iteration into a rolling RAM history. If a transfer is still busy at the next boundary, the engine skips that snapshot. Resets, checkpoint loads and compute shader changes clear the history. Headless runs, sweeps and video exports do not record it.
+Recording starts at the initial or loaded tick and repeats every 512 ticks. One frozen GPU copy is immediately usable while the engine transfers up to 8 MiB per frame or server iteration into a rolling RAM history. If a transfer is still busy at the next boundary, the engine skips that snapshot. Resets, checkpoint loads and compute shader changes clear the history. Headless runs, sweeps and video exports do not record it.
 
-History uses up to 4 GiB of RAM per live world, allocated as needed. The default 8-neuron clonal world fits 89 snapshots (2 minutes 56 seconds between oldest and newest at 64 ticks/s), with about 46 MiB of extra GPU storage plus 3 MiB of staging. Clonal with 32 neurons fits 20 snapshots and Hero 1M with 8 neurons fits 6. Worlds that fit only one snapshot keep just the latest GPU copy. Rewind is unavailable if one snapshot exceeds 4 GiB or the device buffer limit.
+History uses up to 4 GiB of RAM per live world, allocated as needed. The default 8-neuron clonal world fits 89 snapshots (11 minutes 44 seconds between oldest and newest at 64 ticks/s), with about 46 MiB of extra GPU storage plus 3 MiB of staging. Clonal with 32 neurons fits 20 snapshots and Hero 1M with 8 neurons fits 6. Worlds that fit only one snapshot keep just the latest GPU copy. Rewind is unavailable if one snapshot exceeds 4 GiB or the device buffer limit.
 
 #### Field heatmap
 

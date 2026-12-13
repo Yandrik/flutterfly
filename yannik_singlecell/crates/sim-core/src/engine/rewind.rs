@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 use wgpu::{Buffer, BufferUsages};
 
-const INTERVAL: u32 = 128;
+const INTERVAL: u32 = 512;
 const MAX_CHUNK: u64 = 8 << 20;
 const RAM_BUDGET: u64 = 4 << 30;
 
@@ -285,15 +285,15 @@ mod tests {
                 SimEngine::new(gpu.device.clone(), gpu.queue.clone(), config.clone()).unwrap();
             sim.step(7); // stand in for a loaded checkpoint at a nonzero tick
             let initial = sim.compute_state_hash();
-            sim.step(128);
+            sim.step(INTERVAL);
             let reference = sim.compute_state_hash();
             sim.reset(config.clone()).unwrap();
             sim.step(7);
             assert!(!sim.rewind_once());
-            sim.step_with_rewind(125);
+            sim.step_with_rewind(INTERVAL - 3);
             drain(&mut sim);
             sim.step_with_rewind(8);
-            assert_eq!(sim.rewind_tick(), Some(135));
+            assert_eq!(sim.rewind_tick(), Some(7 + INTERVAL));
             sim.update_config(SimConfig {
                 drag: 0.1,
                 ..config.clone()
@@ -301,11 +301,11 @@ mod tests {
             assert!(sim.rewind_once());
             assert_eq!(sim.config.drag, config.drag);
             assert_eq!(sim.compute_state_hash(), reference);
-            // The mapped chunk for tick 135 has not been consumed.
+            // The mapped chunk for the second snapshot has not been consumed.
             assert!(sim.rewind_once());
             assert_eq!(sim.compute_state_hash(), initial);
             assert!(!sim.rewind_once());
-            sim.step_with_rewind(128);
+            sim.step_with_rewind(INTERVAL);
             assert_eq!(sim.compute_state_hash(), reference);
             sim.step_with_rewind(1);
             drain(&mut sim);
@@ -338,18 +338,18 @@ mod tests {
                 panic!()
             };
             h.capacity = 2;
-            sim.step_with_rewind(128);
+            sim.step_with_rewind(INTERVAL);
             assert_eq!(sim.rewind_tick(), Some(0));
             drain(&mut sim);
-            sim.step_with_rewind(127);
-            let at_256 = sim.compute_state_hash();
+            sim.step_with_rewind(INTERVAL - 1);
+            let second_boundary_hash = sim.compute_state_hash();
             sim.step_with_rewind(1);
             drain(&mut sim);
-            sim.step_with_rewind(128);
-            assert_eq!(sim.rewind_tick(), Some(384));
+            sim.step_with_rewind(INTERVAL);
+            assert_eq!(sim.rewind_tick(), Some(3 * INTERVAL));
             assert!(sim.rewind_once());
             assert!(sim.rewind_once());
-            assert_eq!(sim.compute_state_hash(), at_256);
+            assert_eq!(sim.compute_state_hash(), second_boundary_hash);
             assert!(!sim.rewind_once());
         }
     }
