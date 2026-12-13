@@ -78,6 +78,9 @@ struct StatsRO {
     pellets_eaten: u32,
 }
 
+// How far the division axis of a cell with the strongest polarity bias wanders, in radians.
+const AXIS_SPREAD: f32 = 0.3;
+
 @group(0) @binding(0) var<uniform> u: SimUniforms;
 @group(0) @binding(1) var<storage, read_write> cells: array<Cell>;
 @group(0) @binding(2) var<storage, read_write> weights_lo: array<u32>;
@@ -153,8 +156,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Daughter: jittered beside the parent, heading perturbed, otherwise the same phenotype.
     let g = f32(u.grid_size);
     let jitter = unorm4(rand(id, STREAM_MOTION));
+    // This first offset stays as it is written: worlds without adhesion must run exactly as before,
+    // and a GPU may round the same sum differently once the angle depends on a branch.
     let angle = TAU * jitter.x;
-    let offset = vec2<f32>(cos(angle), sin(angle)) * (0.3 + 0.4 * jitter.y) * u.cell_diameter_texels;
+    var offset = vec2<f32>(cos(angle), sin(angle)) * (0.3 + 0.4 * jitter.y) * u.cell_diameter_texels;
+    if (u.adhesion != 0u) {
+        // A cell that is stickier at its poles or its sides divides towards its less sticky
+        // side: across its polarity if its poles hold (bias > 0), along it if its sides do. A
+        // growing tissue gives way where its bonds hold least, so this lengthens the arms that
+        // the stickiness alone grows. Without a bias the direction is random, as it is without
+        // adhesion; with the strongest it still wanders by AXIS_SPREAD radians.
+        let bias = u.adhesion_polarity * unpack4x8snorm(adhesion[parent]).w;
+        let axis = atan2(cell.polarity.y, cell.polarity.x)
+            + select(0.0, 0.25 * TAU, bias >= 0.0)
+            + select(0.0, 0.5 * TAU, jitter.w >= 0.5);
+        let towards = axis + mix(0.5 * TAU, AXIS_SPREAD, abs(bias)) * (2.0 * jitter.x - 1.0);
+        offset = vec2<f32>(cos(towards), sin(towards)) * (0.3 + 0.4 * jitter.y) * u.cell_diameter_texels;
+    }
     var pos = cell.pos + offset;
     pos -= floor(pos / g) * g;
     cell.pos = select(pos, vec2<f32>(0.0), pos >= vec2<f32>(g));

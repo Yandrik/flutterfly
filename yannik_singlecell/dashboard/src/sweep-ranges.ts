@@ -227,6 +227,9 @@ export class SearchRanges {
         ? "Each trial is drawn with contact adhesion or with Lenia."
         : "On: cells stick by contact, and the Lenia and crowding levers move nothing.";
     }
+    if (spec.key === "adhesion_complement") {
+      return "On: cells showing opposite third adhesion values stick, so two kinds can interleave.";
+    }
     return "";
   }
 

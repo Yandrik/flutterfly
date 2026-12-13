@@ -1,0 +1,9 @@
+test_bad_packet (__main__.Wire.test_bad_packet) ... ok
+test_js (__main__.Wire.test_js) ... PASS: FLA1 numeric values, typed arrays, identity metrics and truncated packet rejection
+ok
+test_roundtrip (__main__.Wire.test_roundtrip) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.150s
+
+OK

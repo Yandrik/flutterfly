@@ -2,22 +2,94 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sim_core::config::{CameraState, FieldView, FoodSpawn, RenderConfig, RenderMode, SensorFrame, SimConfig};
+use sim_core::butterfly::{Intervention, InterventionRecord, Target};
+use sim_core::experiment::{Keep, PopulationSample};
 use sim_core::{CellInspectInfo, CheckpointMeta, read_checkpoint_meta};
 
 /// 4-byte little-endian magic `"FLFR"` (`0x52464C46`).
 pub const FRAME_MAGIC: u32 = u32::from_le_bytes(*b"FLFR");
-pub const FRAME_HEADER_LEN: usize = 16;
+pub const FRAME_HEADER_LEN: usize = 20;
 
-/// Encode the 16-byte binary header (`FLFR | tick | seq | width | height`) + JPEG payload.
-pub fn pack_binary_frame(tick: u32, seq: u32, width: u16, height: u16, jpeg: &[u8]) -> Vec<u8> {
+/// What a streamed frame shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum FrameLayout {
+    /// The world, or the original of an experiment.
+    #[default]
+    Main = 0,
+    /// Only the altered world of an experiment.
+    Fork = 1,
+    /// Original on the left half, altered on the right, with the same camera.
+    SideBySide = 2,
+}
+
+/// Encode the 20-byte binary header (`FLFR | tick | seq | width | height | layout`) + JPEG payload.
+pub fn pack_binary_frame(
+    tick: u32,
+    seq: u32,
+    width: u16,
+    height: u16,
+    layout: FrameLayout,
+    jpeg: &[u8],
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(FRAME_HEADER_LEN + jpeg.len());
     out.extend_from_slice(&FRAME_MAGIC.to_le_bytes());
     out.extend_from_slice(&tick.to_le_bytes());
     out.extend_from_slice(&seq.to_le_bytes());
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&(layout as u32).to_le_bytes());
     out.extend_from_slice(jpeg);
     out
+}
+
+/// Which worlds the live view of an experiment shows. Both keep running either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForkView {
+    #[default]
+    Both,
+    Original,
+    Altered,
+}
+
+/// One of the two worlds of an experiment; `Main` outside experiments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum World {
+    #[default]
+    Main,
+    Fork,
+}
+
+/// State of a running experiment, sent with every telemetry message.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExperimentTelemetry {
+    /// Changes with every new experiment and every replay, so clients know to refetch the history.
+    pub id: u32,
+    pub fork_tick: u32,
+    pub elapsed: u32,
+    pub main_pop: u32,
+    pub fork_pop: u32,
+    pub description: String,
+    pub record: InterventionRecord,
+    pub view: ForkView,
+    pub max_cells: u32,
+    /// Either world is full, so births compete world-wide for slots.
+    pub capacity_warning: bool,
+    /// Samples the server holds; fetch them with `fork_history`.
+    pub history_len: u32,
+}
+
+/// Summary of an experiment saved with `fork_save`, for `GET /api/experiments`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExperimentListEntry {
+    pub id: String,
+    pub preset_name: String,
+    pub fork_tick: u32,
+    pub elapsed: u32,
+    pub description: String,
+    pub saved_unix_ms: u64,
 }
 
 /// Summary returned by `GET /api/gpus`.
@@ -247,6 +319,7 @@ pub struct PhysicsSnapshot {
     pub adhesion_polarity: f32,
     pub cost_adhesion: f32,
     pub contact_inhibition: f32,
+    pub adhesion_complement: bool,
     pub ambient_energy: f32,
     pub mutations_per_genome: f32,
 }
@@ -281,6 +354,7 @@ impl PhysicsSnapshot {
         c.adhesion_polarity = self.adhesion_polarity;
         c.cost_adhesion = self.cost_adhesion;
         c.contact_inhibition = self.contact_inhibition;
+        c.adhesion_complement = self.adhesion_complement;
         c.ambient_energy = self.ambient_energy;
         c.mutations_per_genome = self.mutations_per_genome;
     }
@@ -315,6 +389,7 @@ impl From<&SimConfig> for PhysicsSnapshot {
             adhesion_polarity: c.adhesion_polarity,
             cost_adhesion: c.cost_adhesion,
             contact_inhibition: c.contact_inhibition,
+            adhesion_complement: c.adhesion_complement,
             ambient_energy: c.ambient_energy,
             mutations_per_genome: c.mutations_per_genome,
         }
@@ -355,6 +430,7 @@ pub enum ServerMessage {
         camera: CameraState,
         render_style: RenderStyleSnapshot,
         physics: PhysicsSnapshot,
+        experiment: Option<ExperimentTelemetry>,
     },
     Status {
         ok: bool,
@@ -362,6 +438,10 @@ pub enum ServerMessage {
     },
     CellInspect {
         slot_id: u32,
+        cell_id: u32,
+        /// Tick the cell was read at; interventions name it to reject stale selections.
+        tick: u32,
+        world: World,
         alive: bool,
         lineage_id: u32,
         pos: [f32; 2],
@@ -373,12 +453,27 @@ pub enum ServerMessage {
         target_density: f32,
         hidden: Vec<f32>,
     },
+    /// Reply to `fork_preview`: what the intervention would change, or why it cannot.
+    ForkPreview {
+        ok: bool,
+        record: Option<InterventionRecord>,
+        description: String,
+    },
+    /// Reply to `fork_history`.
+    ForkHistory {
+        id: u32,
+        fork_tick: u32,
+        samples: Vec<PopulationSample>,
+    },
 }
 
 impl ServerMessage {
-    pub fn from_inspect(info: &CellInspectInfo) -> Self {
+    pub fn from_inspect(info: &CellInspectInfo, tick: u32, world: World) -> Self {
         Self::CellInspect {
             slot_id: info.slot_id,
+            cell_id: info.cell_id,
+            tick,
+            world,
             alive: info.alive,
             lineage_id: info.cell.lineage_id,
             pos: info.cell.pos,
@@ -460,6 +555,7 @@ pub enum ClientMessage {
         adhesion_polarity: Option<f32>,
         cost_adhesion: Option<f32>,
         contact_inhibition: Option<f32>,
+        adhesion_complement: Option<bool>,
         ambient_energy: Option<f32>,
         mutations_per_genome: Option<f32>,
     },
@@ -488,8 +584,72 @@ pub enum ClientMessage {
     SaveCheckpoint {
         name: Option<String>,
     },
+    /// Pixel of the streamed frame; in a side-by-side frame the half picks the world.
     InspectPixel {
         px: u32,
         py: u32,
     },
+    /// Resolves an intervention on the paused world without changing anything.
+    ForkPreview {
+        target: Target,
+        intervention: Intervention,
+    },
+    /// Splits the world: the original continues, a copy gets the intervention.
+    ForkCreate {
+        target: Target,
+        intervention: Intervention,
+    },
+    /// Restarts both worlds from the fork with the same intervention.
+    ForkReplay,
+    /// Ends the experiment, keeping one world.
+    ForkEnd {
+        keep: Keep,
+    },
+    ForkView {
+        view: ForkView,
+    },
+    ForkHistory,
+    /// Saves the fork point and intervention under the checkpoints folder.
+    ForkSave {
+        name: Option<String>,
+    },
+    /// Opens a saved experiment at its fork point.
+    ForkLoad {
+        id: String,
+    },
+    /// Opens one finished random try at its fork point, paused.
+    ForkOpenTry {
+        run: String,
+        index: u32,
+    },
+}
+
+impl ClientMessage {
+    /// Commands whose reply goes back to the client that sent them.
+    pub fn needs_reply(&self) -> bool {
+        matches!(
+            self,
+            Self::Rewind
+                | Self::LoadJob { .. }
+                | Self::BreedSpecimen { .. }
+                | Self::SaveCheckpoint { .. }
+                | Self::InspectPixel { .. }
+                | Self::ForkPreview { .. }
+                | Self::ForkCreate { .. }
+                | Self::ForkReplay
+                | Self::ForkEnd { .. }
+                | Self::ForkHistory
+                | Self::ForkSave { .. }
+                | Self::ForkLoad { .. }
+                | Self::ForkOpenTry { .. }
+        )
+    }
+}
+
+/// Keeps letters, digits, `-` and `_` of a user-given file name.
+pub fn sanitize_name(name: &str) -> String {
+    name.trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect()
 }

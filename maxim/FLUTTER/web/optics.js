@@ -59,8 +59,8 @@ function splitFluorescenceInstances(data){
  for(let j=first-7;j<data.length;j+=8){const dst=data[j+7]?rings:cells;for(let k=0;k<8;k++)dst.push(data[j+k]);}
  return {cells,rings};
 }
-function createParticleLayer(canvas){
- let gl=null;try{gl=canvas.getContext('webgl2',{alpha:true,antialias:false,premultipliedAlpha:true,depth:true,preserveDrawingBuffer:false})}catch(e){}
+function createParticleLayer(canvas,options={}){
+ let gl=null;try{gl=canvas.getContext('webgl2',{alpha:true,antialias:false,premultipliedAlpha:true,depth:true,preserveDrawingBuffer:!!options.recording})}catch(e){}
  if(gl){try{
   function compile(type,src){const sh=gl.createShader(type);gl.shaderSource(sh,src);gl.compileShader(sh);if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(sh));return sh;}
   function program(v,f){const vs=compile(gl.VERTEX_SHADER,v),fs=compile(gl.FRAGMENT_SHADER,f),p=gl.createProgram();gl.attachShader(p,vs);gl.attachShader(p,fs);gl.linkProgram(p);gl.deleteShader(vs);gl.deleteShader(fs);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(p));return p;}

@@ -15,7 +15,12 @@ export class Hud {
   private readonly bar = h("span", { class: "scale-bar", "aria-hidden": "true" });
   private readonly barLabel = h("span", { class: "scale-label" });
 
-  constructor(root: HTMLElement, scaleRoot: HTMLElement) {
+  private popLabel!: HTMLElement;
+
+  constructor(
+    private readonly root: HTMLElement,
+    scaleRoot: HTMLElement,
+  ) {
     root.append(
       h("header", {}, this.dot, h("div", {}, this.name, this.job)),
       h(
@@ -23,6 +28,7 @@ export class Hud {
         { class: "hud-primary" },
         ...this.row("tick", "Tick"),
         ...this.row("pop", "Population"),
+        ...this.row("fork-pop", "Altered", "hud-altered"),
         ...this.row("sps", "Steps/s"),
         ...this.row("zoom", "Zoom"),
       ),
@@ -57,7 +63,17 @@ export class Hud {
     setText(this.name, `GPU ${t.gpu_id}${t.gpu_name ? ` · ${t.gpu_name}` : ""}`);
     setText(this.job, `${t.preset_name} · seed ${t.seed}${t.paused ? " · paused" : ""}`);
     this.set("tick", fmtInt(t.tick));
-    this.set("pop", fmtInt(t.pop), `of ${fmtCompact(t.target_pop)}`);
+    const exp = t.experiment;
+    for (const el of this.root.querySelectorAll<HTMLElement>(".hud-altered")) el.hidden = !exp;
+    if (exp) {
+      setText(this.popLabel, "Original");
+      this.set("pop", fmtInt(exp.main_pop), `of ${fmtCompact(t.target_pop)}`);
+      const diff = exp.fork_pop - exp.main_pop;
+      this.set("fork-pop", fmtInt(exp.fork_pop), diff === 0 ? "same" : `${diff > 0 ? "+" : "−"}${fmtInt(Math.abs(diff))}`);
+    } else {
+      setText(this.popLabel, "Population");
+      this.set("pop", fmtInt(t.pop), `of ${fmtCompact(t.target_pop)}`);
+    }
     this.set("sps", fmtFixed(t.steps_per_sec, 1), `of ${fmtFixed(t.target_steps_per_sec, 0)}`);
     this.set("births", fmtInt(t.births));
     this.set("kills", fmtInt(t.kills));
@@ -86,11 +102,13 @@ export class Hud {
     setText(this.barLabel, `${length} ${length === 1 ? "texel" : "texels"}`);
   }
 
-  private row(key: string, label: string): HTMLElement[] {
+  private row(key: string, label: string, className?: string): HTMLElement[] {
     const value = h("span", { class: "value" }, "–");
     const note = h("span", { class: "note" });
     this.cells.set(key, { value, note });
-    return [h("dt", {}, label), h("dd", {}, value, note)];
+    const dt = h("dt", { class: className, hidden: className !== undefined }, label);
+    if (key === "pop") this.popLabel = dt;
+    return [dt, h("dd", { class: className, hidden: className !== undefined }, value, note)];
   }
 
   private set(key: string, value: string, note = ""): void {

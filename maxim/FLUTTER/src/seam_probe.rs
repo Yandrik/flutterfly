@@ -20,12 +20,12 @@ fn coupled_ecology_shader_layouts_validate() {
 #[test]
 #[ignore = "requires a native GPU; run explicitly on each driver"]
 fn native_periodic_seam() {
-    let instance=wgpu::Instance::default();
-    let adapters=instance.enumerate_adapters(wgpu::Backends::all());
     let adapter_index=std::env::var("FLUTTER_TEST_ADAPTER").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(0);
-    let adapter=&adapters[adapter_index];
-    eprintln!("seam probe: {:?}",adapter.get_info());
     for grid in [24u32,96,128] {
+        let instance=wgpu::Instance::default();
+        let adapters=instance.enumerate_adapters(wgpu::Backends::all());
+        let adapter=adapters.get(adapter_index).expect("FLUTTER_TEST_ADAPTER out of range");
+        eprintln!("seam probe G{grid}: {:?}",adapter.get_info());
         let o=Opt{grid,initial:1,cap:8,native_fields:1,medium_flow:1,supply:0,ambient:0,
             sensor_frame:3,polar_signals:1,hidden_size:8,donation:0,cic:1,cubic_sampling:1,
             developmental_controller:1,independent_steering:1,neural_tanh:1,..Opt::default()};

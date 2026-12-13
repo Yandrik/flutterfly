@@ -41,6 +41,14 @@ struct FrameUniforms {
     field_view: u32,
     field_range: f32,
     field_opacity: f32,
+
+    // Contact adhesion, for the stress view: `adhesion_base`, `adhesion_strength`, the reach in
+    // cell diameters (`adhesion_range` clamped as in contact.wgsl) and how third adhesion values
+    // combine: 1, or -1 with `adhesion_complement`.
+    adhesion_base: f32,
+    adhesion_strength: f32,
+    adhesion_reach: f32,
+    adhesion_third: f32,
 };
 // end FrameUniforms
 
@@ -58,6 +66,8 @@ struct Cell {
 
 @group(0) @binding(0) var<uniform> u: FrameUniforms;
 @group(0) @binding(1) var<storage, read> cells: array<Cell>;
+// Adhesion values and polarity bias every cell showed on the last tick (4 x snorm8).
+@group(0) @binding(2) var<storage, read> adhesion: array<u32>;
 
 const ALIVE_BIT: u32 = 0x01000000u;
 // Instance layout: instance = (image_y * IMAGE_STRIDE + image_x) * max_cells + slot.
@@ -84,9 +94,22 @@ fn quad_corner(vi: u32) -> vec2<f32> {
     return vec2<f32>(f32(k & 1u), f32(k >> 1u)) * 2.0 - 1.0;
 }
 
+const MODE_ADHESION: u32 = 3u;
+const MODE_STRESS: u32 = 4u;
+
 // Live cell colour in linear light. The engine already encodes energy in the colour value, so
-// this only adds a mild emphasis.
-fn cell_color(c: Cell) -> vec3<f32> {
+// this only adds a mild emphasis. The adhesion view maps the three adhesion values straight to
+// red, green and blue, whatever the lineage and energy; the stress view is coloured in
+// voronoi_shade.wgsl and shows plain grey until then.
+fn cell_color(slot: u32) -> vec3<f32> {
+    if (u.render_mode == MODE_ADHESION) {
+        let a = unpack4x8snorm(adhesion[slot]).xyz;
+        return pow(clamp(0.5 + 0.5 * a, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+    }
+    if (u.render_mode == MODE_STRESS) {
+        return vec3<f32>(0.12);
+    }
+    let c = cells[slot];
     let srgb = unpack4x8unorm(c.flags_color).rgb;
     let brightness = mix(0.80, 1.15, clamp(c.energy * 0.5, 0.0, 1.0));
     return pow(srgb, vec3<f32>(2.2)) * brightness;
@@ -143,7 +166,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -
     let p = (d_px + corner * radius) / half_vp;
     out.position = vec4<f32>(p.x, -p.y, 0.0, 1.0);
     out.uv = corner;
-    out.color = vec4<f32>(cell_color(cells[slot]), 1.0) * amplitude;
+    out.color = vec4<f32>(cell_color(slot), 1.0) * amplitude;
     return out;
 }
 

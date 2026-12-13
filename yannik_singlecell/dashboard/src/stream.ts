@@ -38,17 +38,23 @@ export class StreamControl {
   readonly settings: StreamSettings;
   /** Width over height of a picture that replaces the chosen format. */
   private filled: number | null = null;
+  /** Width over height of each half of a side-by-side picture, while one is shown. */
+  private paneAspect: number | null = null;
   private readonly push = throttle(() => {
     const { resolution, fps, quality } = this.settings;
     // The short side keeps the chosen resolution, and with it the world span the camera shows.
-    const aspect = this.filled ?? (this.settings.format === "wide" ? 16 / 9 : 1);
-    const long = Math.max(aspect, 1 / aspect);
-    const short = Math.min(resolution, MAX_SIDE / long);
-    const side = (scale: number) => 2 * Math.round((short * scale) / 2);
+    // A side-by-side picture holds two such panes next to each other.
+    const panes = this.paneAspect === null ? 1 : 2;
+    const aspect = this.paneAspect ?? this.filled ?? (this.settings.format === "wide" ? 16 / 9 : 1);
+    const wide = Math.max(1, aspect) * panes;
+    const tall = Math.max(1, 1 / aspect);
+    const short = Math.min(resolution, MAX_SIDE / wide, MAX_SIDE / tall);
+    // Each pane must have an even width too.
+    const side = (scale: number, multiple: number) => multiple * Math.round((short * scale) / multiple);
     this.send({
       type: "viewport_set",
-      width: side(Math.max(1, aspect)),
-      height: side(Math.max(1, 1 / aspect)),
+      width: side(wide, 2 * panes),
+      height: side(tall, 2),
       target_fps: fps,
       quality,
     });
@@ -81,6 +87,14 @@ export class StreamControl {
   fill(aspect: number | null): void {
     if (aspect === this.filled) return;
     this.filled = aspect;
+    this.push();
+  }
+
+  /** Streams two panes of this width over height side by side, or with null a single picture. */
+  split(paneAspect: number | null): void {
+    const rounded = paneAspect === null ? null : Math.round(paneAspect * 100) / 100;
+    if (rounded === this.paneAspect) return;
+    this.paneAspect = rounded;
     this.push();
   }
 

@@ -40,6 +40,14 @@ struct FrameUniforms {
     field_view: u32,
     field_range: f32,
     field_opacity: f32,
+
+    // Contact adhesion, for the stress view: `adhesion_base`, `adhesion_strength`, the reach in
+    // cell diameters (`adhesion_range` clamped as in contact.wgsl) and how third adhesion values
+    // combine: 1, or -1 with `adhesion_complement`.
+    adhesion_base: f32,
+    adhesion_strength: f32,
+    adhesion_reach: f32,
+    adhesion_third: f32,
 };
 // end FrameUniforms
 
@@ -50,8 +58,25 @@ struct FrameUniforms {
 // quantises visibly once differentiated for the dome normals.
 @group(0) @binding(3) var voronoi_depth_tex: texture_depth_2d;
 
+struct Cell {
+    pos: vec2<f32>,
+    vel: vec2<f32>,
+    polarity: vec2<f32>,
+    energy: f32,
+    age: f32,
+    hidden_packed: array<u32, 4>,
+    traits_packed: array<u32, 2>,
+    lineage_id: u32,
+    flags_color: u32,
+};
+
+// Only read by the stress view.
+@group(0) @binding(4) var<storage, read> cells: array<Cell>;
+@group(0) @binding(5) var<storage, read> adhesion: array<u32>;
+
 const MODE_DOME: u32 = 1u;
 const MODE_BRIGHTFIELD: u32 = 2u;
+const MODE_STRESS: u32 = 4u;
 
 // Keep both in sync with composite.wgsl.
 const OBSIDIAN: vec3<f32> = vec3<f32>(0.0030, 0.0042, 0.0068);
@@ -119,6 +144,64 @@ fn radial_gradient(p: vec2<i32>, id: u32, r: f32) -> vec2<f32> {
     return g;
 }
 
+// Stress view: how squeezed (red) and how stretched by its bonds (blue) the cell `id` is,
+// recomputed from the positions of its Voronoi neighbours, found by sampling the id buffer on two
+// rings around the cell centre. Every pixel of a cell samples the same rings, so the cell is one
+// colour. Squeeze and tension follow the pair rule of contact.wgsl without the polarity shaping
+// (see examples/tissue_metrics.rs, whose stress pictures use the same colours).
+const STRESS_DIRS: u32 = 12u;
+const BOND_RAMP: f32 = 0.2;
+
+fn stress_color(p: vec2<i32>, id: u32) -> vec3<f32> {
+    let me = cells[id - 1u];
+    let mine = unpack4x8snorm(adhesion[id - 1u]).xyz;
+    let g = u.world_size;
+    let dc = u.cell_diameter_texels;
+    let ppw = min(u.viewport.x, u.viewport.y) / g * max(u.zoom, 1e-3);
+    let here = u.cam + (vec2<f32>(p) + 0.5 - 0.5 * u.viewport) / ppw;
+    let raw = me.pos - here;
+    let centre = vec2<f32>(p) + 0.5 + (raw - g * round(raw / g)) * ppw;
+    let reach = u.adhesion_reach;
+
+    var seen: array<u32, 24>;
+    var count = 0u;
+    var squeeze = 0.0;
+    var tension = 0.0;
+    for (var ring = 0u; ring < 2u; ring++) {
+        let radius = select(0.8, 1.25, ring == 1u) * dc * ppw;
+        for (var k = 0u; k < STRESS_DIRS; k++) {
+            let angle = (f32(k) + 0.5 * f32(ring)) * 6.2831853 / f32(STRESS_DIRS);
+            let q = vec2<i32>(floor(centre + radius * vec2<f32>(cos(angle), sin(angle))));
+            let other = load_id(q);
+            if (other == 0u || other == id) { continue; }
+            var known = false;
+            for (var s = 0u; s < count; s++) {
+                known = known || seen[s] == other;
+            }
+            if (known) { continue; }
+            seen[count] = other;
+            count++;
+
+            let d = cells[other - 1u].pos - me.pos;
+            let s = length(d - g * round(d / g)) / dc;
+            if (s >= reach) { continue; }
+            squeeze += max(1.0 - s, 0.0);
+            let theirs = unpack4x8snorm(adhesion[other - 1u]).xyz;
+            let like = vec3<f32>(1.0, 1.0, u.adhesion_third);
+            let affinity = clamp(u.adhesion_base + dot(mine, theirs * like), -1.0, 1.0);
+            if (affinity > 0.0 && s >= 1.0) {
+                let t = clamp((s - 1.0) / (reach - 1.0), 0.0, 1.0);
+                tension += u.adhesion_strength * affinity * min((s - 1.0) / BOND_RAMP, 1.0)
+                    * (1.0 - smoothstep(0.75, 1.0, t));
+            }
+        }
+    }
+    let sq = clamp(squeeze / 0.6, 0.0, 1.0);
+    let te = clamp(tension / max(2.0 * u.adhesion_strength, 1e-3), 0.0, 1.0);
+    let srgb = vec3<f32>(0.12 + 0.88 * sq, 0.12 + 0.3 * min(sq, te), 0.12 + 0.88 * te);
+    return pow(srgb, vec3<f32>(2.2));
+}
+
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<i32>(frag.xy);
@@ -129,7 +212,10 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(backdrop, 1.0);
     }
 
-    let color = textureLoad(voronoi_color_tex, p, 0).rgb;
+    var color = textureLoad(voronoi_color_tex, p, 0).rgb;
+    if (u.render_mode == MODE_STRESS) {
+        color = stress_color(p, id);
+    }
     let r = load_r(p);
     let falloff = pow(clamp(1.0 - r, 0.0, 1.0), u.bokeh_gamma);
     let cell_px = min(u.viewport.x, u.viewport.y) / u.world_size * u.zoom * u.cell_diameter_texels;

@@ -1,0 +1,63 @@
+{
+  "base": "FLUTTER_v0.38_Trophic_Consolidation.zip",
+  "modified": {
+    "FLUTTER/README.md": {
+      "old": "4db2c684f1b44e217314666163528dd426ab8ad2f847108b532462a4ac8a95c7",
+      "new": "9599d02230fe78626e97f764b4fb35c8812d637f0ba984d33b3b7bb4acdee65a"
+    },
+    "FLUTTER/src/feeding.rs": {
+      "old": "f2a7a0248eebfc303be87c6c383c03f38a1dd975051e8a2b19ddbb5196b4065f",
+      "new": "aeda9fe2d4987b2781f39ba4671b55b16f514fddb0538c210f1a871e190a9552"
+    },
+    "FLUTTER/src/feeding.wgsl": {
+      "old": "e30b5bbefcd7b720064fdacde0aa97ab1b4ec60533f0983570763bdedd732e29",
+      "new": "1df8a4bd169c9b6beffb1552422a9a3455f96fce658236e40e0d5e0234a8c65a"
+    },
+    "FLUTTER/src/field_view.rs": {
+      "old": "7c55e4173d560b648b6b3d903cec98c0312a730b5890f98a921bde14676eb93f",
+      "new": "450990c80df990874759b410750d2f2a5c9b40d2c424f28843c4924e9ca35bc5"
+    },
+    "FLUTTER/src/telemetry.rs": {
+      "old": "9e65cfec4791a400b3c340556d1ae953aa26aca6379796d7626e07d1dc35f59f",
+      "new": "62e3a76486a5816cc77bd317be8acbe6a525cfe634da7d0056dd9778db9ad591"
+    },
+    "FLUTTER/tests/feeding_checks.py": {
+      "old": "b7210af78d4e971c1c35d0f041b1e25bb77542ddb3c56b0692406961205b8cc5",
+      "new": "3c0b936c82206908f0e733c2fa6e37a9dc108d554d10a25e75c3de26729efb7d"
+    },
+    "FLUTTER/tests/randomization_checks.js": {
+      "old": "7f68af698363bc58b46cf68aab81f3899a28132ec904c48b41f8b76445a0c249",
+      "new": "b6d9d733b3949774c39853b468f58515ad018ab67f4df8f650ea7cb7c042d562"
+    },
+    "FLUTTER/tests/randomization_checks.py": {
+      "old": "bf8dd777ab6285d2169759f79615314430047c2198d128d2dd410ed56683fbf4",
+      "new": "f0375735ae19dd37d791c950e6e9a686a27306b43c9f90c53369540e18388aec"
+    },
+    "FLUTTER/tools/launch.py": {
+      "old": "0abf89406d4e683711b22afc000357d2ad94376b702c9b0500509d12b175a2a6",
+      "new": "13a715a2cd59b7470e9b51fd9e664f4100c763843657e0ac1e76bd371e3838ad"
+    },
+    "FLUTTER/web/app.js": {
+      "old": "858113a5449fcff1c56873ebca309a51beaf390aedee888e6aed0174f696e297",
+      "new": "f0ea22bd021e0016a4fce0b25a0a29171041a2a2f2dd51dc85aeb74c1da433cb"
+    },
+    "FLUTTER/web/environments.js": {
+      "old": "eac273d11f1cfb2991e862fd493ec62c78b6b7768606e729eda95ce73cb800fd",
+      "new": "d0e300918312f171dab008915d5721e8e5469df3b0a96349e51a8202b7b3b093"
+    }
+  },
+  "added": [
+    "FLUTTER/docs/CORRECTIVE_v039.md",
+    "FLUTTER/docs/evidence/v039/analysis_wire_checks.log",
+    "FLUTTER/docs/evidence/v039/checkpoint_checks.log",
+    "FLUTTER/docs/evidence/v039/ecology033_checks.log",
+    "FLUTTER/docs/evidence/v039/feeding_checks.log",
+    "FLUTTER/docs/evidence/v039/manager-fields.log",
+    "FLUTTER/docs/evidence/v039/performance_checks.log",
+    "FLUTTER/docs/evidence/v039/randomization-browser.log",
+    "FLUTTER/docs/evidence/v039/randomization.log",
+    "FLUTTER/docs/evidence/v039/repo_cleanup_checks.log",
+    "FLUTTER/tests/randomization039_browser_checks.py"
+  ],
+  "removed": []
+}

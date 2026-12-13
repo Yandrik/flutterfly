@@ -196,6 +196,10 @@ class ArchiveEntry:
     #: A second checkpoint from part-way through the run, kept with `checkpoint_id`.
     mid_checkpoint_id: str | None = None
     mid_tick: int | None = None
+    #: Tissue metrics of the final checkpoint and of the motion since the mid-run one (bodies of
+    #: bonded cells, adhesion types, persistence; see `SimServer.tissue_metrics`). Reported only,
+    #: not scored. None when they could not be measured.
+    tissue: dict | None = None
 
     @property
     def selection_score(self) -> float:

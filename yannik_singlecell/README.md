@@ -118,6 +118,35 @@ Frames are JPEGs, so detail costs bandwidth: a busy world at quality 88 takes ab
 
 Videos are rendered one after another and stay in `./videos` (`--videos-dir`), where the dashboard lists them for download until you delete them.
 
+During an experiment (see below) the dialog has more choices:
+
+- **World**: *Side by side* (the default), *Original*, *Altered*, or *Two files*, which writes `<name>_original.mp4` and `<name>_altered.mp4` with identical frame timing for editing.
+- **From** gains *Fork point*, which replays both worlds from the moment of the change.
+- **Overlays**: world labels, tick counter, populations, a population graph, a ring marking the changed cell, and a caption describing the change. Side by side shows labels, tick and populations by default, plus the ring and caption from the fork point. Single worlds stay clean.
+- **Follow in** chooses which world's organism the camera follows.
+
+#### Butterfly experiments in the dashboard
+
+**Fork world** (in the drawer) pauses the world. Right-click a cell, or use **Fork from this cell** on the cell card, to choose what to change:
+
+- **Nudge** by 1%, 10% or 100% of a cell diameter in any direction, or **Move** it to a point.
+- **Rotate** its polarity by some degrees, keeping its speed.
+- **Weight**: change one byte of its neural network: the thrust output, a reproducible random weight, or an exact index.
+- **Adhesion**: change its adhesion X, Y, Z or polarity bias.
+- **Kill** or **Clone** it. Cloning needs a free slot.
+
+The panel previews the exact change. **Fork & Play** copies the world, applies the change to the copy and runs both worlds in lockstep. The original develops exactly as it would without the experiment. The altered world gets the same food: every tick it takes the nutrient supply the original's population thermostat sets. Otherwise one cell more or less would change the food everywhere within a tick. Without the change the two worlds would stay identical, tick for tick. The altered world's own population no longer regulates its food, so it can drift further from the target population than the original.
+
+The view splits into *Original* (cyan) and *Altered* (amber); **View** shows one of them full size instead. A graph below shows both populations since the fork. Right-clicking either half inspects that world. The bar above has these buttons:
+
+- **Replay** runs both worlds again from the fork.
+- **Try another** goes back to the fork point to choose a different change.
+- **Save** keeps the fork point and the change in `checkpoints/experiments/<name>/`. Saved experiments are listed in the drawer and reopen paused at the fork point.
+- **Video** opens the video dialog.
+- **End…** continues the original, makes the altered world the world, or returns to the fork point.
+
+Physics settings and rewind are locked during an experiment, and loading a world or breeding ends it.
+
 #### Rewind in the dashboard and native viewer
 
 Click **Rewind** or press `,` to pause at the previous snapshot. Use `.` to advance one tick or Space to resume. For example, from tick 1100 two rewinds take you to 1024 and then 512. Rewind restores the physics settings and keeps the current camera. Going back discards newer snapshots. On the dashboard this changes the shared world for everyone watching that GPU.
@@ -158,7 +187,9 @@ cargo run --release -p sim-server -- run --preset adhesion_tissues --ticks 12000
 - Every cell shows three **adhesion values** and a **polarity bias**, four extra outputs of its network. What it shows follows what the network asks for slowly (a tenth of the way per tick), and a daughter starts with her mother's.
 - Two cells closer than **Reach** attract or repel with `Strongest pull × affinity`, where affinity is **Stickiness of every pair** plus the dot product of their adhesion values, kept within −1..1. Cells showing the same values stick; cells showing opposite ones part. The pull is in the units of the motor force, so a bond stronger than **Motor strength** holds a cell that swims away.
 - The polarity bias makes a cell stickier at its poles (positive) or its sides (negative). **Poles vs sides** scales how much.
-- Overlapping cells push apart with **Contact stiffness**. A cell that is held moves slowly: single cells swim, tissues creep.
+- **Opposites attract (third value)** (`adhesion_complement`, off by default) turns the rule round for the third adhesion value: cells showing opposite third values stick, cells showing the same ones part. Two kinds that differ there interleave like a chessboard instead of sorting apart, so a tissue can need two kinds of cell. It changes what the third value means, so a world that evolved without it behaves differently once it is on.
+- Overlapping cells push apart with **Contact stiffness**. Bonds resist cells moving against each other, not cells moving together: a body whose cells all push the same way travels as fast as one of them alone, while a cell pushing through a tissue is held back. Cells pressed deep into each other brake.
+- A cell's polarity turns towards that of the cells it is bonded to (opposite headings count as aligned), and a cell with a polarity bias divides towards its less sticky side. Together they grow long smooth arms where the stickiness alone grows short fingers.
 - **Contact inhibition** raises the energy a squeezed cell needs to divide, so tissues grow where they have room. **Energy cost** is paid per tick for the adhesion values a cell shows.
 - Cells sense their contacts through eight extra inputs: how crowded they are, the net grip, the direction towards their neighbours, the neighbours' mean adhesion values and how well their polarities align.
 - Hue shifts with the adhesion values, so tissues of different kinds have different colours.
@@ -167,7 +198,18 @@ The network is the same in every world; with adhesion off, the extra inputs and 
 
 The contact pass costs about 13% of the tick rate (clonal preset, 45k cells, RTX 4090: 3,090 → 2,700 ticks/s; `cargo test --release -p sim-core --lib adhesion_throughput -- --ignored --nocapture`). Sweeps search it once **Contact adhesion** is set to On, or to both, under **Adhesion** in the Sweep tab (`--ranges '{"adhesion": [true]}'`).
 
-To watch the physics without evolution, `cargo run --release -p sim-core --example adhesion_demo -- sort /tmp/sort` writes checkpoints of two hand-made kinds of cells sorting out of a random mix, and `--example adhesion_stats -- world.flf` prints how the cells of a checkpoint sit and what they show.
+To watch the physics without evolution, `cargo run --release -p sim-core --example adhesion_demo -- sort /tmp/sort` writes checkpoints of two hand-made kinds of cells sorting out of a random mix (`weave` instead of `sort`: two kinds that interleave, with opposites attracting), and `--example adhesion_stats -- world.flf` prints how the cells of a checkpoint sit and what they show. `--example motion_demo -- swim /tmp/swim` prints how fast hand-made bodies of 1 to 469 cells travel, `--example growth_shapes -- /tmp/shapes` grows clones with different polarity biases and prints their shapes, and `--example continue_world -- world.flf 3000 out.flf` runs a checkpoint on with this build, to compare a change on the same evolved cells.
+
+#### Seeing and measuring tissues
+
+Two render modes show what adhesion does, in the dashboard's **Render mode**, the viewer's mode list (`M` cycles) and as `"mode"` in `render-crops`:
+
+- **Adhesion** (`adhesion`) colours every cell by the three adhesion values it shows, straight to red, green and blue (`0.5 + 0.5 × value`), whatever its lineage and energy. Cells that show the same values stick, so a colour is a kind of tissue.
+- **Stress** (`stress`) colours a cell red where its neighbours overlap it and blue where stretched bonds pull on it, recomputed from the positions of its Voronoi neighbours. It needs single cells (zoom 5 and above); the overview shows them grey.
+
+`sim-server tissue-metrics world.flf [later.flf]` (CPU only, about a second for 100k cells; also `--example tissue_metrics`) writes JSON about the bodies in a checkpoint. A **bond** is two live cells within reach whose affinity (`adhesion_base + a_i·a_j`, clamped) is above a threshold; **bodies** are connected groups of bonds. It reports, for the thresholds `contact` (any contact), 0, 0.25 and 0.5: the body sizes, the share of cells alone, in bodies of 2–19, of 20–2,000 cells (organisms) and in the largest; per body the number of adhesion types and whether they hold their own regions (compartments) or mix; and how surface cells differ from inner ones. Given a later checkpoint of the same run it follows cells by their ids: how far they moved, how far bodies drifted, and which bodies persisted, split, merged or dissolved. `--summary` prints a flat digest, `--png prefix` writes pictures of the last checkpoint coloured by body, by adhesion type and by stress. Definitions are at the top of `crates/sim-core/src/tissue.rs`. Sweeps store the digest of each trial's final and mid-run checkpoints as `tissue` on its archive entry; it is reported, not scored.
+
+Evolved worlds show adhesion values near the corners of the cube, so nearly every contact has an affinity near 1, and the thresholds change little; bodies are then the groups of cells in contact.
 
 #### Field heatmap
 
@@ -263,7 +305,91 @@ cargo run --release -p sim-server -- run \
 # Render a 2x supersampled 1920x1080 H.264 MP4 from a preset or .flf checkpoint
 cargo run --release -p sim-server -- render \
   --input clonal --output /tmp/preview.mp4 --gpu 0 --frames 360 --fps 60
+
+# After warm-up, rotate one cell by 1° and render both futures side by side
+cargo run --release -p sim-server -- render \
+  --input checkpoints/world.flf --intervention rotate --degrees 1 \
+  --world side-by-side --frames 1800 --fps 60 --ticks-per-frame 1 --output /tmp/comparison.mp4
 ```
+
+`--intervention` takes one of these values:
+
+- `nudge` with `--dx`/`--dy` in cell diameters;
+- `move` with `--to X,Y`;
+- `rotate` with `--degrees`;
+- `weight` with `--delta` and either `--weight-index` or `--weight-seed` (otherwise the thrust output);
+- `adhesion` with `--channel 0-3` and `--delta`;
+- `kill`;
+- `clone`.
+
+It changes the cell nearest `--cx`/`--cy`, or `--slot N`.
+
+`--world` takes `main`, `fork`, `side-by-side` or `separate`. `separate` writes `<stem>_original.mp4` and `<stem>_altered.mp4`.
+
+`--overlays` takes `none` or a list from `labels,tick,population,graph,highlight,caption`. `--follow-world original|altered` chooses which world's organism the camera follows.
+
+#### Random tries
+
+`random-tries` forks one world N times. Each try changes a random live cell in a random way, runs to each measuring point and compares with the unchanged world:
+
+```sh
+target/release/sim-server random-tries --input checkpoints/world.flf --tries 1000 \
+  --workers-per-gpu 4 --seed 7 --output runs/tries-world
+```
+
+- **Changes and sizes**: sizes are log-uniform, from imperceptible to large.
+  - nudge 0.1–100% of a diameter;
+  - move 1–20 diameters;
+  - rotate ±0.1–30°;
+  - a random neural weight or adhesion bias ±1–8;
+  - kill;
+  - clone.
+
+  `--kinds` limits the choice.
+- **Measuring points**: `--samples` (default `100,500,2000`).
+- **Reproducible**: try *i* depends only on `--seed`, the fork and the kinds, so the number of workers (`--gpus 0,1`, `--workers-per-gpu N`) does not change the results.
+- **Score**: regional density difference at the last measuring point. A try that becomes bit-identical to the unchanged world again is *absorbed*. One whose world dies out is *extinct*. Both stop early.
+- **Output** in the folder: `run.json`, `origin.flf` (the fork point), `tries.jsonl` (one line per try, written as it finishes) and `summary.json` (rankings and divergence by kind and size). Running the command again on the folder continues the run, and a larger `--tries` adds tries. Other settings cannot change.
+- **Saved experiments**: the `--save-top` (default 10) most divergent tries are saved as experiments in `checkpoints/experiments/` (`--checkpoints-dir`). Open them from the dashboard to watch or render them.
+
+**From the dashboard**, the **Random tries** section in the drawer runs the same command on the GPU's live world as it is now. Choose these settings:
+
+- how many tries;
+- how long each runs (500, 2000 or 5000 ticks);
+- which kinds of change;
+- how many run at once on the GPU;
+- whether the live world pauses meanwhile.
+
+Runs are kept in `checkpoints/tries/` and run one at a time. Each shows progress and time left, and can be stopped, continued with more tries, or deleted. **Show** lists the tries from most to least divergent, with a table by kind. **Watch** opens a try at its fork point as an experiment: press Play to see both futures, then replay, save or render it like any other.
+
+#### Single-cell butterfly experiments
+
+From `yannik_singlecell/`, run a survey or revisit a specific cell in a saved world.
+
+```sh
+cargo build --release -p sim-server
+target/release/sim-server butterfly-experiment --input search --samples 1,10,100,500 --output runs/search.json
+target/release/sim-server butterfly-experiment --input checkpoints/world.flf \
+  --slots 3345 --samples 1,10,50,100,200,300,500 --output runs/focus.json
+```
+
+`--input` accepts a preset name (default `search`), JSON config or checkpoint. Presets and configs warm up for 400 ticks. Checkpoints start at their saved tick. Override either with `--warmup N`. Sample offsets default to 1, 10, 100, 500, 1000 and 5000 ticks after the fork. Worlds near their cell limit refuse births, which couples distant regions, so monitor refused births in long experiments. Use a fresh output filename for each run. Allow room for two GPU worlds and two CPU snapshots.
+
+The control runs with its thermostat as usual. The second control and every edited branch take the control's nutrient supply each tick. The runner verifies that two unedited runs have identical full state hashes at the fork and every sample. It stops on a mismatch. Each edit starts from that same snapshot and compares against cached control maps. The reported paired ticks per second time both controls on one GPU, including refusal tracking and excluding hashing, map extraction and rendering. Older checkpoints can use different shaders. The controls verify replay on the current engine and GPU only.
+
+By default the runner chooses live cells near an asymmetric concentration of neighbours (edge), in the densest and sparsest neighbourhoods, and near the most food if present. It scores 3×3 groups of tiles about two cell diameters wide with wrapped boundaries. These are proxies, so the same cell can qualify twice and the sparsest site can still have neighbours. Pass comma-separated live slot numbers in `--slots` to choose exact cells at the fork.
+
+For each target it tries seven independent edits.
+
+- Move right by 1%, 10% or 100% of one diameter, preserving velocity and wrapping at the boundary.
+- Rotate the polarity 1° counter-clockwise, keeping its length and the velocity.
+- Remove immediately without releasing a corpse or energy.
+- Change one signed byte by one step on the thrust output, choosing the strongest absolute hidden activation at the fork. This connection can still have little effect on the next tick.
+- Place a copy one diameter to the right with its own ID, copying energy, lineage, genome, hidden state and adhesion. A full world skips cloning without replacing a resident.
+
+**Reading the JSON.** The report records the config, GPU, shader and fork hashes, control samples, target identity, exact change and per-sample differences. `density_l1` is the sum of absolute cell count differences on a 256×256 map divided by both populations combined, or zero for two empty worlds. A value of 1 means no shared occupied bins. `regional_density_l1` uses the same calculation on 16×16 regions to suppress motion within a region. Neither score measures a fraction of individual cells.
+
+`changed_bins` counts bins whose populations differ. Divide by `occupied_union` when nonzero for the affected share of occupied bins. The farthest changed bin uses wrapped distance from the original cell to the bin centre in world texels. A single cell crossing a bin boundary can move that distance abruptly. Velocity RMSE and dominant lineage changes use jointly occupied bins only. Equal quantized energies can break lineage ties by slot. Population delta is edited minus control. Treat `capacity_limited` trials cautiously because refused divisions introduce global competition. Each branch counts refusals on every tick, including between samples.
 
 ## Layout
 

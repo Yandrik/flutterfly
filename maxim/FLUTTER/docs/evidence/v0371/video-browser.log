@@ -1,0 +1,2 @@
+Shared geometry and square pixels: {'matches': 18, 'twice': 2, 'once': 1, 'centroid': 0.01062479258293103}
+PASS: real browser recording, 10 encoded frames, exact tick span, field mask 5, linear-light downsample.

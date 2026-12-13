@@ -1,0 +1,42 @@
+{
+  "repository": "/tmp/tmpmxra337h/repo",
+  "project": "/tmp/tmpmxra337h/repo/maxim/FLUTTER",
+  "archive_and_remove": [
+    "maxim/FLUTTER/docs/old.md"
+  ],
+  "untrack_keep_local": [
+    "maxim/FLUTTER/runs/old.log"
+  ],
+  "skipped": [
+    [
+      "maxim/FLUTTER/docs/dirty.md",
+      "content differs from archived baseline"
+    ]
+  ],
+  "already_absent": []
+}
+{
+  "repository": "/tmp/tmpmxra337h/repo",
+  "project": "/tmp/tmpmxra337h/repo/maxim/FLUTTER",
+  "archive_and_remove": [
+    "maxim/FLUTTER/docs/old.md"
+  ],
+  "untrack_keep_local": [
+    "maxim/FLUTTER/runs/old.log"
+  ],
+  "skipped": [
+    [
+      "maxim/FLUTTER/docs/dirty.md",
+      "content differs from archived baseline"
+    ]
+  ],
+  "already_absent": []
+}
+Backup: /tmp/tmpmxra337h/backup.zip 
+Review staged deletions with git diff --cached --name-status. No commit or push performed.
+test_scope_and_backup (__main__.Test.test_scope_and_backup) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.160s
+
+OK

@@ -1,16 +1,19 @@
+pub mod butterfly;
 pub mod checkpoint;
 pub mod config;
 pub mod engine;
 pub mod eval_map;
+pub mod experiment;
 pub mod gpu;
 pub mod layout;
 pub mod renderer;
 pub mod rnn;
+pub mod tissue;
 
 pub use checkpoint::{
     CheckpointMeta, GenomeBankMeta, GenomeEntry, SpecimenEntry, export_genome_bank,
-    export_specimen, load_checkpoint, load_genome_bank, read_checkpoint_meta, save_checkpoint,
-    seed_engine_from_genome_bank, transplant_specimen,
+    export_specimen, load_checkpoint, load_genome_bank, read_checkpoint_meta, read_checkpoint_state,
+    save_checkpoint, seed_engine_from_genome_bank, transplant_specimen,
 };
 pub use config::{
     CameraState, FieldView, InitMode, RenderConfig, RenderMode, SensorFrame, SimConfig,

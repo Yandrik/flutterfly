@@ -68,6 +68,17 @@ const EMBEDDED_SHADERS: [(&str, &str); 6] = [
 
 type ShaderSources = [String; EMBEDDED_SHADERS.len()];
 
+fn hash_shaders<'a>(sources: impl Iterator<Item = &'a str>) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for ((name, _), source) in EMBEDDED_SHADERS.iter().zip(sources) {
+        for part in [name.as_bytes(), source.as_bytes()] {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 /// `RenderUniforms` plus a renderer-private tail (`FrameUniforms` in WGSL).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -78,9 +89,15 @@ struct FrameUniforms {
     field_view: u32,
     field_range: f32,
     field_opacity: f32,
+    /// Contact adhesion parameters for the stress view.
+    adhesion_base: f32,
+    adhesion_strength: f32,
+    adhesion_reach: f32,
+    /// How third adhesion values combine: 1, or -1 with `adhesion_complement`.
+    adhesion_third: f32,
 }
 
-const _: () = assert!(std::mem::size_of::<FrameUniforms>() == 8 * 16);
+const _: () = assert!(std::mem::size_of::<FrameUniforms>() == 9 * 16);
 
 struct Layouts {
     cells: wgpu::BindGroupLayout,
@@ -120,16 +137,18 @@ impl Layouts {
             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             count: None,
         };
-        let cells = wgpu::BindGroupLayoutEntry {
-            binding: 1,
-            visibility: S::VERTEX,
+        let storage = |binding, visibility, min_size: usize| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only: true },
                 has_dynamic_offset: false,
-                min_binding_size: wgpu::BufferSize::new(size_of::<Cell>() as u64),
+                min_binding_size: wgpu::BufferSize::new(min_size as u64),
             },
             count: None,
         };
+        let cells = storage(1, S::VERTEX, size_of::<Cell>());
+        let adhesion = storage(2, S::VERTEX, 4);
         // Rgba32Float is only guaranteed as unfilterable: always textureLoad'ed.
         let unfiltered = wgpu::TextureSampleType::Float { filterable: false };
         let filtered = wgpu::TextureSampleType::Float { filterable: true };
@@ -141,7 +160,7 @@ impl Layouts {
         };
 
         Self {
-            cells: layout("render cells", &[uniform(S::VERTEX_FRAGMENT), cells]),
+            cells: layout("render cells", &[uniform(S::VERTEX_FRAGMENT), cells, adhesion]),
             shade: layout(
                 "voronoi shade",
                 &[
@@ -149,6 +168,8 @@ impl Layouts {
                     texture(1, unfiltered),
                     texture(2, wgpu::TextureSampleType::Uint),
                     texture(3, wgpu::TextureSampleType::Depth),
+                    storage(4, S::FRAGMENT, size_of::<Cell>()),
+                    storage(5, S::FRAGMENT, 4),
                 ],
             ),
             bright: layout(
@@ -654,14 +675,12 @@ impl SimRenderer {
 
     /// BLAKE3 hex digest of the active render WGSL sources.
     pub fn shader_hash(&self) -> String {
-        let mut hasher = blake3::Hasher::new();
-        for ((name, _), source) in EMBEDDED_SHADERS.iter().zip(&self.sources) {
-            for part in [name.as_bytes(), source.as_bytes()] {
-                hasher.update(&(part.len() as u64).to_le_bytes());
-                hasher.update(part);
-            }
-        }
-        hasher.finalize().to_hex().to_string()
+        hash_shaders(self.sources.iter().map(String::as_str))
+    }
+
+    /// [`Self::shader_hash`] of a renderer using the built-in shaders, without a GPU.
+    pub fn embedded_shader_hash() -> String {
+        hash_shaders(EMBEDDED_SHADERS.iter().map(|(_, source)| *source))
     }
 
     fn render_offscreen(
@@ -806,7 +825,8 @@ impl SimRenderer {
         resources: &SimResources<'_>,
     ) -> wgpu::BindGroup {
         let cells = resources.cells_buffer.as_entire_binding();
-        self.bind_group("cells", &self.layouts.cells, uniforms, &[(1, cells)])
+        let adhesion = resources.adhesion_buffer.as_entire_binding();
+        self.bind_group("cells", &self.layouts.cells, uniforms, &[(1, cells), (2, adhesion)])
     }
 
     fn fields_bind_group(
@@ -866,6 +886,8 @@ impl SimRenderer {
                     (1, TextureView(&targets.voronoi_color)),
                     (2, TextureView(&targets.voronoi_id)),
                     (3, TextureView(&targets.voronoi_depth)),
+                    (4, resources.cells_buffer.as_entire_binding()),
+                    (5, resources.adhesion_buffer.as_entire_binding()),
                 ],
             );
             let view = &targets.voronoi_hdr;
@@ -978,6 +1000,10 @@ fn frame_uniforms(
         field_view: render_cfg.field_view.as_u32(),
         field_range: render_cfg.field_range,
         field_opacity: render_cfg.field_opacity,
+        adhesion_base: resources.config.adhesion_base,
+        adhesion_strength: resources.config.adhesion_strength,
+        adhesion_reach: resources.config.adhesion_range.clamp(1.1, 2.0),
+        adhesion_third: if resources.config.adhesion_complement { -1.0 } else { 1.0 },
     }
 }
 
@@ -1170,6 +1196,7 @@ mod tests {
         gpu: GpuContext,
         config: SimConfig,
         cells: wgpu::Buffer,
+        adhesion: wgpu::Buffer,
         food: wgpu::Buffer,
         fields: [wgpu::Texture; 4],
         views: [wgpu::TextureView; 4],
@@ -1205,7 +1232,15 @@ mod tests {
             let cells = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
                 contents: bytemuck::cast_slice(&cells),
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            });
+            // The centre cell shows (-1, 1, -1): green in the adhesion view, like its colour.
+            let mut adhesion = vec![0u32; 1024];
+            adhesion[CENTER_SLOT] = crate::layout::pack4xi8([-127, 127, -127, 0]);
+            let adhesion = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(&adhesion),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             });
             let fields = [G, G, G / 2, G / 8].map(|n| {
                 create_target(
@@ -1224,7 +1259,7 @@ mod tests {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            Some(Self { gpu, config, cells, food, fields, views })
+            Some(Self { gpu, config, cells, adhesion, food, fields, views })
         }
 
         fn resources(&self) -> SimResources<'_> {
@@ -1232,6 +1267,7 @@ mod tests {
                 config: &self.config,
                 food_buffer: &self.food,
                 cells_buffer: &self.cells,
+                adhesion_buffer: &self.adhesion,
                 fine_a_view: &self.views[0],
                 fine_b_view: &self.views[1],
                 med_view: &self.views[2],
@@ -1344,6 +1380,47 @@ mod tests {
         assert!(image[old_centre] < 40);
     }
 
+    /// The stress view: a squeezed pair is red, a pair held apart by a stretched bond is blue.
+    #[test]
+    fn stress_view_shows_squeeze_and_tension() {
+        let Some(world) = World::new() else { return };
+        let res = world.resources();
+        let mut renderer = world.renderer(wgpu::TextureFormat::Rgba8Unorm, 64, 64);
+        let cfg = RenderConfig {
+            mode: RenderMode::Stress,
+            contours_enabled: false,
+            bloom_strength: 0.0,
+            ..RenderConfig::default()
+        };
+        let camera = CameraState { cx: 32.0, cy: 32.0, zoom: 12.0 };
+        let colour_at = |renderer: &mut SimRenderer, gap: f32, shows: i8| {
+            let partner = Cell {
+                pos: [32.0 + gap, 32.0],
+                energy: 2.0,
+                flags_color: pack_flags_color(0.0, 1.0, 0.0, true),
+                ..Cell::default()
+            };
+            let slot = CENTER_SLOT + 2;
+            let offset = (slot * size_of::<Cell>()) as u64;
+            world.gpu.queue.write_buffer(&world.cells, offset, bytemuck::bytes_of(&partner));
+            // The centre cell shows +1, its partner `shows`.
+            for (s, value) in [(CENTER_SLOT, 127), (slot, shows)] {
+                let packed = crate::layout::pack4xi8([value, 0, 0, 0]);
+                world.gpu.queue.write_buffer(&world.adhesion, (s * 4) as u64, bytemuck::bytes_of(&packed));
+            }
+            let image = renderer.render_to_rgba8(&res, &camera, &cfg, 128, 128).unwrap();
+            // The centre cell, a quarter diameter left of its centre (one diameter = 24 px).
+            pixel(&image, 128, 58, 64)
+        };
+        let [r, _, b, _] = colour_at(&mut renderer, 0.6, 127);
+        assert!(r > 150 && b < 80, "squeezed: {r} {b}");
+        let [r, _, b, _] = colour_at(&mut renderer, 1.25, 127);
+        assert!(b > 150 && r < 80, "stretched: {r} {b}");
+        // Cells showing opposite values repel: at the same distance nothing is stretched.
+        let [r, _, b, _] = colour_at(&mut renderer, 1.25, -127);
+        assert!(b < 80 && r < 80, "unbonded: {r} {b}");
+    }
+
     #[test]
     fn readback_is_tight_in_every_mode_and_lod() {
         let Some(world) = World::new() else { return };
@@ -1351,7 +1428,12 @@ mod tests {
         let mut renderer = world.renderer(wgpu::TextureFormat::Rgba8Unorm, 64, 64);
         // 100 px rows are 400 B tight but 512 B padded.
         let (w, h) = (100, 60);
-        for mode in [RenderMode::StainedGlass, RenderMode::VoronoiDome, RenderMode::Brightfield] {
+        for mode in [
+            RenderMode::StainedGlass,
+            RenderMode::VoronoiDome,
+            RenderMode::Brightfield,
+            RenderMode::Adhesion,
+        ] {
             for zoom in [1.0, 4.5, 8.0] {
                 let cfg = RenderConfig { mode, ..RenderConfig::default() };
                 let camera = CameraState { zoom, ..CameraState::centered(G) };

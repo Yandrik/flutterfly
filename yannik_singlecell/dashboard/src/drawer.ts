@@ -4,6 +4,7 @@ import type { LinkState } from "./connection";
 import type {
   CheckpointInfo,
   ClientMessage,
+  ExperimentListEntry,
   FieldView,
   GpuInfo,
   LoadJob,
@@ -16,6 +17,7 @@ import type {
 } from "./protocol";
 import { FORMATS, FRAME_RATES, QUALITY_MAX, QUALITY_MIN, RESOLUTIONS, type StreamControl } from "./stream";
 import { clamp, fmtCompact, fmtFixed, fmtInt, h, setText, throttle } from "./util";
+import type { TriesPanel } from "./tries";
 import type { VideoPanel } from "./videos";
 
 export const MAX_STEPS = 512;
@@ -27,6 +29,10 @@ export interface DrawerActions {
   saveCheckpoint(name: string | undefined): void;
   refreshCheckpoints(): void;
   enterCinema(): void;
+  /** Pause and choose a cell to change. */
+  forkWorld(): void;
+  loadExperiment(id: string): void;
+  refreshExperiments(): void;
 }
 
 type NumericKey<T> = { [K in keyof T]: T[K] extends number ? K : never }[keyof T];
@@ -109,6 +115,7 @@ const DEFAULT_PHYSICS: Physics = {
   adhesion_polarity: 1,
   cost_adhesion: 0.0005,
   contact_inhibition: 2,
+  adhesion_complement: false,
   ambient_energy: 0.0035,
   mutations_per_genome: 0.6,
 };
@@ -125,6 +132,8 @@ const RENDER_MODES = [
   ["stained_glass", "Stained Glass"],
   ["voronoi_dome", "Voronoi Dome"],
   ["brightfield", "Brightfield"],
+  ["adhesion", "Adhesion"],
+  ["stress", "Stress"],
 ] as const satisfies readonly (readonly [RenderMode, string])[];
 
 /** Right-hand control drawer. Every control mirrors telemetry and sends partial updates. */
@@ -149,6 +158,17 @@ export class Drawer {
   private readonly playButton = h("button", { type: "button", class: "primary" }, "Pause");
   /** Everything that needs a live stream. */
   private readonly live: HTMLFieldSetElement[] = [];
+  /** Physics settings, which an experiment holds fixed so both worlds stay comparable. */
+  private readonly physicsSets: HTMLFieldSetElement[] = [];
+  private link: LinkState = "idle";
+  private experiment = false;
+  private readonly forkButton = h(
+    "button",
+    { type: "button", title: "Pause and change one cell in a copy of this world" },
+    "Fork world",
+  );
+  private readonly experimentList = h("ul", { class: "experiment-list" });
+  private readonly experimentNote = h("p", { class: "note" }, "No saved experiments yet.");
   private readonly styleSliders = new Map<NumericKey<RenderStyle>, Slider>();
   private readonly particles = new Toggle("Food particles", false, (food_particles) =>
     this.setPhysics({ food_particles }));
@@ -175,6 +195,8 @@ export class Drawer {
     this.setPhysics({ adhesion });
     this.paintAdhesion();
   });
+  private readonly adhesionComplement = new Toggle("Opposites attract (third value)", false,
+    (adhesion_complement) => this.setPhysics({ adhesion_complement }));
   private readonly physicsSliders = new Map<NumericKey<Physics>, Slider>();
   private readonly sensor: Segmented<SensorFrame>;
   private readonly quality: Slider;
@@ -230,6 +252,7 @@ export class Drawer {
     private readonly actions: DrawerActions,
     private readonly stream: StreamControl,
     private readonly videos: VideoPanel,
+    private readonly tries: TriesPanel,
   ) {
     const pushSteps = throttle((v: number) => {
       actions.send({ type: "sim_control", target_steps_per_sec: v });
@@ -319,15 +342,13 @@ export class Drawer {
       this.visualization(),
       this.section("Video", true, ...videos.order),
       videos.list,
-      this.section(
+      this.physicsSection(
         "Physics",
-        true,
         this.sensor.el,
         ...PHYSICS_SPECS.map((spec) => this.physicsSlider(spec)),
       ),
-      this.section(
+      this.physicsSection(
         "Feeding",
-        true,
         this.particles.el,
         this.replaceEnergy.el,
         this.energyNote,
@@ -345,9 +366,8 @@ export class Drawer {
         h("p", { class: "note" }, "Energy applies to new pellets. Cells can eat other lineages on contact."),
         this.resetButton(),
       ),
-      this.section(
+      this.physicsSection(
         "Adhesion",
-        true,
         this.adhesion.el,
         this.physicsSlider(["adhesion_strength", "Strongest pull", 0, 2, 0.01, 2]),
         this.physicsSlider(["adhesion_base", "Stickiness of every pair", -1, 1, 0.01, 2]),
@@ -356,11 +376,14 @@ export class Drawer {
         this.physicsSlider(["adhesion_polarity", "Poles vs sides", 0, 1, 0.01, 2]),
         this.physicsSlider(["cost_adhesion", "Energy cost", 0, 0.01, 0.0001, 4]),
         this.physicsSlider(["contact_inhibition", "Contact inhibition", 0, 16, 0.1, 1]),
+        this.adhesionComplement.el,
         h("p", { class: "note" },
           "Cells hold on to the neighbours they touch, as their networks decide. Takes the place of Lenia."),
       ),
       this.world(),
       this.checkpointSection(),
+      this.experimentSection(),
+      this.section("Random tries", true, ...tries.els),
       cinema,
       shortcuts(),
     );
@@ -372,7 +395,8 @@ export class Drawer {
   // --- State in ---------------------------------------------------------------------------------
 
   setLink(state: LinkState): void {
-    for (const fieldset of this.live) fieldset.disabled = state !== "open";
+    this.link = state;
+    this.paintLocks();
     const selected = this.gpuPills.querySelector<HTMLElement>('[aria-pressed="true"] .dot');
     if (selected) selected.dataset.state = state;
   }
@@ -424,6 +448,11 @@ export class Drawer {
   }
 
   setTelemetry(t: Telemetry): void {
+    const experiment = t.experiment != null;
+    if (experiment !== this.experiment) {
+      this.experiment = experiment;
+      this.paintLocks();
+    }
     if (performance.now() > this.pausedHeldUntil && this.paused !== t.paused) {
       this.paused = t.paused;
       this.paintPlay();
@@ -433,6 +462,7 @@ export class Drawer {
       ? "No earlier snapshot"
       : `Pause at tick ${t.rewind_tick} (,)`;
     this.videos.setTelemetry(t);
+    this.tries.setTelemetry(t);
     this.steps.sync(t.target_steps_per_sec);
     if (this.stream.settings.autoQuality) this.quality.sync(this.stream.settings.quality);
 
@@ -451,6 +481,7 @@ export class Drawer {
     this.paintFeeding();
     this.predation.sync(t.physics.predation);
     this.adhesion.sync(t.physics.adhesion);
+    this.adhesionComplement.sync(t.physics.adhesion_complement);
     this.paintAdhesion();
     this.sensor.sync(t.physics.sensor_frame);
     for (const [key, slider] of this.physicsSliders) slider.sync(t.physics[key]);
@@ -526,8 +557,32 @@ export class Drawer {
 
   // --- Sections ---------------------------------------------------------------------------------
 
+  setExperiments(list: ExperimentListEntry[]): void {
+    const sorted = [...list].sort((a, b) => b.saved_unix_ms - a.saved_unix_ms);
+    this.experimentNote.hidden = sorted.length > 0;
+    this.experimentList.replaceChildren(
+      ...sorted.map((e) => {
+        const load = h("button", { type: "button", title: `Load ${e.id}` }, "Load");
+        load.addEventListener("click", () => this.actions.loadExperiment(e.id));
+        const when = new Date(e.saved_unix_ms).toLocaleString();
+        return h(
+          "li",
+          {},
+          h(
+            "div",
+            {},
+            h("strong", {}, e.description || e.id),
+            h("span", { class: "note" }, `${e.preset_name} · fork at ${fmtInt(e.fork_tick)} · +${fmtInt(e.elapsed)} · ${when}`),
+          ),
+          load,
+        );
+      }),
+    );
+  }
+
   private playback(): HTMLElement {
     const step = h("button", { type: "button" }, "Step");
+    this.forkButton.addEventListener("click", () => this.actions.forkWorld());
     this.playButton.addEventListener("click", () => this.togglePause());
     this.rewindButton.disabled = true;
     this.rewindButton.addEventListener("click", () => this.rewind());
@@ -536,6 +591,7 @@ export class Drawer {
       "Playback",
       true,
       h("div", { class: "row" }, this.playButton, this.rewindButton, step),
+      h("div", { class: "row" }, this.forkButton),
       this.steps.el,
     );
   }
@@ -678,6 +734,38 @@ export class Drawer {
     );
   }
 
+  private experimentSection(): HTMLElement {
+    const refresh = h("button", { type: "button" }, "Refresh");
+    refresh.addEventListener("click", () => this.actions.refreshExperiments());
+    return this.section(
+      "Experiments",
+      true,
+      this.experimentNote,
+      this.experimentList,
+      h("div", { class: "row" }, refresh),
+    );
+  }
+
+  private physicsSection(title: string, ...children: HTMLElement[]): HTMLElement {
+    const fieldset = this.section(title, true, ...children) as HTMLFieldSetElement;
+    this.physicsSets.push(fieldset);
+    return fieldset;
+  }
+
+  /** Controls need a stream; physics is also held fixed while an experiment runs. */
+  private paintLocks(): void {
+    const open = this.link === "open";
+    for (const fieldset of this.live) {
+      const locked = this.experiment && this.physicsSets.includes(fieldset);
+      fieldset.disabled = !open || locked;
+      fieldset.title = locked ? "Physics is held fixed while an experiment runs" : "";
+    }
+    this.forkButton.disabled = this.experiment;
+    this.forkButton.title = this.experiment
+      ? "An experiment is running. End it first."
+      : "Pause and change one cell in a copy of this world";
+  }
+
   private section(title: string, needsStream: boolean, ...children: HTMLElement[]): HTMLElement {
     const fieldset = h("fieldset", {}, h("legend", {}, title), ...children);
     if (needsStream) this.live.push(fieldset);
@@ -701,6 +789,7 @@ export class Drawer {
   private paintAdhesion(): void {
     const on = this.adhesion.current;
     for (const key of ADHESION_KEYS) this.physicsSliders.get(key)!.el.hidden = !on;
+    this.adhesionComplement.el.hidden = !on;
     this.physicsSliders.get("lenia_strength")!.disabled = on;
   }
 

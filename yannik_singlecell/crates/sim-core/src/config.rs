@@ -60,6 +60,13 @@ pub enum RenderMode {
     StainedGlass,
     VoronoiDome,
     Brightfield,
+    /// Stained glass coloured by the three adhesion values a cell shows (red, green, blue: 0.5 +
+    /// 0.5 * value), whatever its lineage and energy.
+    Adhesion,
+    /// Stained glass coloured by how squeezed (red) or stretched by its bonds (blue) a cell is,
+    /// recomputed from the positions of its Voronoi neighbours. Needs single cells (zoom >= 5);
+    /// the overview shows cells grey.
+    Stress,
 }
 
 impl RenderMode {
@@ -68,6 +75,8 @@ impl RenderMode {
             Self::StainedGlass => 0,
             Self::VoronoiDome => 1,
             Self::Brightfield => 2,
+            Self::Adhesion => 3,
+            Self::Stress => 4,
         }
     }
 }
@@ -242,6 +251,10 @@ pub struct SimConfig {
     /// How much being squeezed raises the energy a cell needs to divide: the threshold grows by
     /// this factor for every cell diameter that the neighbours overlap it in total (0 = not at all).
     pub contact_inhibition: f32,
+    /// Opposites attract on the third adhesion value: cells that show opposite third values stick,
+    /// cells that show the same ones part. The first two values still stick like to like. Kinds
+    /// that differ there interleave instead of sorting apart.
+    pub adhesion_complement: bool,
 
     // --- Evolution & mutation ---
     /// Expected number of weight mutations per division in the core network (0.2..1.0
@@ -353,6 +366,7 @@ impl SimConfig {
             adhesion_polarity: 1.0,
             cost_adhesion: 0.0005,
             contact_inhibition: 2.0,
+            adhesion_complement: false,
 
             mutations_per_genome: 0.55,
             mutation_step_i8: 12.0,

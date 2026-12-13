@@ -58,6 +58,28 @@ class SimServer:
             tail = (done.stderr + done.stdout).strip()[-2000:]
             raise SimError(f"sim-server {args[0]} exited with {done.returncode}:\n{tail}")
 
+    def tissue_metrics(
+        self, checkpoint: Path, later: Path | None = None, timeout: float = 300.0
+    ) -> dict:
+        """Flat digest of `sim-server tissue-metrics --summary` (CPU only, no GPU): bodies of
+        bonded cells, the adhesion types in them and, given a later checkpoint of the same run,
+        how cells and bodies moved. See `sim_core::tissue` for the definitions."""
+        args = [checkpoint] if later is None else [checkpoint, later]
+        command = [str(self.binary), "tissue-metrics", *map(str, args), "--summary"]
+        try:
+            done = subprocess.run(
+                command, capture_output=True, text=True, timeout=timeout, check=False
+            )
+        except subprocess.TimeoutExpired as error:
+            raise SimError(f"sim-server tissue-metrics timed out after {timeout:.0f} s") from error
+        if done.returncode != 0:
+            tail = (done.stderr + done.stdout).strip()[-2000:]
+            raise SimError(f"sim-server tissue-metrics exited with {done.returncode}:\n{tail}")
+        try:
+            return json.loads(done.stdout)
+        except json.JSONDecodeError as error:
+            raise SimError(f"sim-server tissue-metrics printed no JSON: {error}") from error
+
     def render_synthetic(self, out_dir: Path, gpu: int = 0, count: int = 16) -> None:
         self._call("render-synthetic", "--out-dir", out_dir, "--gpu", gpu, "--count", count)
 

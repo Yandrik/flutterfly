@@ -46,3 +46,17 @@ Desktop.ini
 *.bak
 
 /kernel-candidates/
+
+# Opt-in video and candidate campaign output
+/videos/
+/campaigns/
+/profiles/
+/exports/
+/reference/target/
+/reference/out*/
+/node_modules/
+/web/node_modules/
+/playwright-report/
+/test-results/
+# Captured UI evidence is opt-in; the regression writes this specific image.
+/docs/evidence/v037/observatory.png

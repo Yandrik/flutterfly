@@ -92,6 +92,13 @@ struct Contact {
     stiff: f32,
     // How far the neighbours overlap this cell, in cell diameters, summed: 0 in a relaxed tissue.
     squeeze: f32,
+    // The part of `stiff` that comes from contacts a cell can travel with: all but the hard core.
+    ride: f32,
+    // Mean pull of bonded neighbours on the polarity axis, in (-1, 1): sin of twice the angle
+    // to theirs, so opposite headings count as aligned. Positive turns counter-clockwise.
+    turn: f32,
+    // Velocities of the neighbours, each weighted like its share of `ride`, summed.
+    carry: vec2<f32>,
 }
 // END CONTACT
 
@@ -150,6 +157,9 @@ const LEN_COARSE: f32 = 40.0;
 const WEBER_EPS: f32 = 0.2;
 // Fraction of the way the shown adhesion values move towards the network's outputs per tick.
 const ADHESION_RATE: f32 = 0.1;
+// Radians per tick a cell's polarity axis turns towards those of the cells it is bonded to, at
+// most. Opposite headings count as aligned.
+const ALIGN_RATE: f32 = 0.1;
 
 // Per-workgroup telemetry sums: one storage atomic per 64 cells instead of one per cell.
 var<workgroup> wg_speed: atomic<u32>;
@@ -643,6 +653,15 @@ fn update_cell(slot: u32, local: u32) {
         0.45 * a0.x * p + a0.y * ge + a0.z * gu + a0.w * g0 + a1.x * g3 + a1.y * g6
         + u.chirality_scale * a1.z * vec2<f32>(-p.y, p.x)
     );
+    // With adhesion on, a cell's polarity axis turns towards that of the cells it is bonded to:
+    // a tissue whose cells are stickier at their poles or sides then grows smooth arms instead of
+    // many short fingers. It takes effect from the next tick.
+    if (u.adhesion != 0u) {
+        let spin = ALIGN_RATE * touch.turn * dt;
+        let c = cos(spin);
+        let s = sin(spin);
+        p = vec2<f32>(c * p.x - s * p.y, s * p.x + c * p.y);
+    }
 
     // What moves a cell besides its own motor. With adhesion on it is the cells it touches: the
     // contact pass keeps cells apart and holds them together, and the density field moves nothing.
@@ -670,10 +689,17 @@ fn update_cell(slot: u32, local: u32) {
     if (u.adhesion != 0u) {
         // One tick is a long time for a stiff contact, and a cell sits between several: taken at
         // face value their forces would overshoot, and a packed tissue would ring. This is the
-        // implicit step for this cell alone, stable for any stiffness. It leaves the balance of
-        // motor and contact forces as it is and slows a cell that is held: free cells are fast,
-        // cells in a tissue are not.
-        vel /= 1.0 + touch.stiff * dt * dt;
+        // implicit step for this cell alone, stable for any stiffness: its contacts resist its
+        // motion against `along`, the mean of its own velocity and that of the neighbours that
+        // hold it. A body whose cells move together is therefore not held back, only slow to
+        // pick up speed, while a cell moving through a tissue is. Counting the cell itself for
+        // half keeps neighbours from driving each other: of two cells that move against each
+        // other, each sees `along` at rest. Cells pressed into each other's hard core are left
+        // out of `along` and brake instead: a body that kept its speed while it is crushed
+        // would fly apart.
+        let hold = touch.stiff * dt * dt;
+        let along = 0.5 * (touch.ride * cell.vel + touch.carry) * dt * dt;
+        vel = (vel + along) / (1.0 + hold);
     }
     let speed0 = length(vel);
     if (speed0 > speed_max) { vel *= speed_max / speed0; }

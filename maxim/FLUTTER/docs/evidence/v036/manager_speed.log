@@ -1,0 +1,7 @@
+test_live_stream_and_speed (__main__.ManagerTest.test_live_stream_and_speed) ... ok
+test_runtime_field_controls (__main__.ManagerTest.test_runtime_field_controls) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 7.018s
+
+OK

@@ -38,7 +38,7 @@ const UNIFORM_SIZE: u64 = std::mem::size_of::<SimUniforms>() as u64;
 const STATS_SIZE: u64 = std::mem::size_of::<SimStats>() as u64;
 const CELL_SIZE: u64 = std::mem::size_of::<Cell>() as u64;
 /// Bytes of `Contact` in contact.wgsl.
-const CONTACT_SIZE: u64 = 32;
+const CONTACT_SIZE: u64 = 48;
 /// Bytes per `rgba32float` texel.
 const TEXEL_SIZE: u32 = 16;
 
@@ -69,6 +69,8 @@ pub struct SimResources<'a> {
     pub config: &'a SimConfig,
     pub food_buffer: &'a wgpu::Buffer,
     pub cells_buffer: &'a wgpu::Buffer,
+    /// Adhesion values and polarity bias every cell showed on the last tick (4 x snorm8 per slot).
+    pub adhesion_buffer: &'a wgpu::Buffer,
     pub fine_a_view: &'a wgpu::TextureView,
     pub fine_b_view: &'a wgpu::TextureView,
     pub med_view: &'a wgpu::TextureView,
@@ -83,6 +85,8 @@ pub struct SimResources<'a> {
 #[derive(Clone, Debug)]
 pub struct CellInspectInfo {
     pub slot_id: u32,
+    /// Stable identity of the cell in the slot, see [`fresh_cell_id`].
+    pub cell_id: u32,
     pub cell: Cell,
     /// All `rnn_hidden` activations.
     pub hidden: Vec<f32>,
@@ -777,6 +781,16 @@ fn texels(n: u32) -> u64 {
 // SimEngine
 // ================================================================================================
 
+/// Where the food supply set by the thermostat sits in [`SimStats`]: `oasis_power_eff`, then
+/// `ambient_energy_eff`. A follower world takes these 8 bytes from its leader after every tick.
+const SUPPLY_OFFSET: u64 = std::mem::offset_of!(SimStats, oasis_power_eff) as u64;
+const SUPPLY_SIZE: u64 = 8;
+const _: () = assert!(
+    std::mem::offset_of!(SimStats, ambient_energy_eff) as u64 == SUPPLY_OFFSET + 4
+        && SUPPLY_OFFSET % wgpu::COPY_BUFFER_ALIGNMENT == 0
+        && STATS_SIZE % wgpu::COPY_BUFFER_ALIGNMENT == 0
+);
+
 pub struct SimEngine {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
@@ -886,6 +900,7 @@ impl SimEngine {
             config: &self.config,
             food_buffer: &self.gpu.food,
             cells_buffer: &self.gpu.cells,
+            adhesion_buffer: &self.gpu.adhesion,
             fine_a_view: &fine_a.view,
             fine_b_view: &fine_b.view,
             med_view: &med.view,
@@ -925,20 +940,10 @@ impl SimEngine {
         self.config = config;
     }
 
-    /// Holds the food supply at its current level from the next tick on, i.e. switches the
-    /// population thermostat off without a jump. Blocks until all submitted ticks are done.
-    ///
-    /// The thermostat feeds the live count back into every oasis at once. Worlds that are forked to
-    /// compare a small local change must call this at the fork, on the shared state; otherwise one
-    /// cell more or less reaches the whole world within a tick. Without the thermostat the
-    /// population slowly drifts, and once it hits `max_cells` births compete world-wide for slots
-    /// (`SimStats::births_refused`), which couples distant regions as well.
-    pub fn freeze_supply(&mut self) {
-        if self.config.replace_energy { return; }
-        let stats = self.read_stats();
-        self.config.oasis_power = stats.oasis_power_eff;
-        self.config.ambient_energy = stats.ambient_energy_eff;
-        self.config.thermostat_gamma = 0.0;
+    /// Forgets the rewind history, freeing its memory. It starts again with the next
+    /// [`Self::step_with_rewind`].
+    pub fn clear_rewind(&mut self) {
+        self.rewind = Default::default();
     }
 
     /// Restarts from tick 0 with `config`, reallocating GPU memory only if its size changed and
@@ -975,6 +980,113 @@ impl SimEngine {
     /// Submits `steps` ticks. Returns without waiting for them, except that the CPU is throttled
     /// once the GPU is more than a few submissions behind.
     pub fn step(&mut self, steps: u32) {
+        self.step_recording(steps, None, None);
+    }
+
+    /// Advances this world and `follower` by `steps` ticks each, the follower taking this world's
+    /// food supply after every tick in place of what its own thermostat set.
+    ///
+    /// The thermostat scales every oasis by the live count, so one cell more or less in a forked
+    /// world would change its food everywhere within a tick. Following the leader, both worlds get
+    /// the same food while the leader runs exactly as it would alone. Neither waits for the GPU.
+    ///
+    /// # Panics
+    /// If the two engines are on different devices.
+    pub fn step_with_follower(&mut self, follower: &mut SimEngine, steps: u32) {
+        assert!(Arc::ptr_eq(&self.device, &follower.device), "a follower must share the device");
+        const CHUNK: u32 = 256;
+        if steps == 0 {
+            return;
+        }
+        // The queue runs submissions in order, so the follower has read each chunk of the tape
+        // before the leader overwrites it.
+        let tape = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("supply tape"),
+            size: STATS_SIZE * u64::from(steps.min(CHUNK)),
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut remaining = steps;
+        while remaining > 0 {
+            let n = remaining.min(CHUNK);
+            self.step_recording(n, Some(&tape), None);
+            follower.step_recording(n, None, Some(&tape));
+            remaining -= n;
+        }
+    }
+
+    /// Count refused divisions even on ticks between experiment samples. Copy the
+    /// small stats block on the GPU each tick, then synchronize once per chunk.
+    pub fn step_counting_refusals(&mut self, steps: u32) -> u64 {
+        let mut refused = 0;
+        self.step_tracked(steps, None, &mut |stats| refused += u64::from(stats.births_refused()));
+        refused
+    }
+
+    /// Like [`Self::step_counting_refusals`], also returning the stats after every tick: the food
+    /// supply a follower takes with [`Self::step_supplied_counting_refusals`].
+    pub fn step_recording_stats(&mut self, steps: u32) -> (u64, Vec<SimStats>) {
+        let mut refused = 0;
+        let mut tape = Vec::with_capacity(steps as usize);
+        self.step_tracked(steps, None, &mut |stats| {
+            refused += u64::from(stats.births_refused());
+            tape.push(*stats);
+        });
+        (refused, tape)
+    }
+
+    /// Steps `supply.len()` ticks as a follower of the world that recorded `supply` with
+    /// [`Self::step_recording_stats`] (see [`Self::step_with_follower`]). Returns refused births.
+    pub fn step_supplied_counting_refusals(&mut self, supply: &[SimStats]) -> u64 {
+        let mut refused = 0;
+        let steps = u32::try_from(supply.len()).expect("fewer than 2^32 ticks");
+        self.step_tracked(steps, Some(supply), &mut |stats| {
+            refused += u64::from(stats.births_refused());
+        });
+        refused
+    }
+
+    fn step_tracked(
+        &mut self,
+        steps: u32,
+        supply: Option<&[SimStats]>,
+        visit: &mut dyn FnMut(&SimStats),
+    ) {
+        const CHUNK: u32 = 1024;
+        let staging = self.readback_buffer(STATS_SIZE * u64::from(steps.clamp(1, CHUNK)));
+        let mut done = 0;
+        while done < steps {
+            let n = (steps - done).min(CHUNK);
+            let tape = supply.map(|supply| {
+                let ticks = &supply[done as usize..(done + n) as usize];
+                let tape = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("supply tape"),
+                    size: STATS_SIZE * u64::from(n),
+                    usage: wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: true,
+                });
+                tape.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(ticks));
+                tape.unmap();
+                tape
+            });
+            self.step_recording(n, Some(&staging), tape.as_ref());
+            self.visit_mapped(&staging, STATS_SIZE * u64::from(n), &mut |bytes| {
+                for stats in bytemuck::cast_slice::<u8, SimStats>(bytes) {
+                    visit(stats);
+                }
+            });
+            done += n;
+        }
+    }
+
+    /// Submits `steps` ticks. `record` receives the stats after each tick, and `supply` (a tape
+    /// recorded that way from a leader) overwrites the food supply after each tick.
+    fn step_recording(
+        &mut self,
+        steps: u32,
+        record: Option<&wgpu::Buffer>,
+        supply: Option<&wgpu::Buffer>,
+    ) {
         // Short command buffers keep the desktop responsive with millions of cells or large networks.
         // A tick costs about as much as 400 weight words per cell plus the weights themselves.
         let cost = |words: u32| 400 + u64::from(words);
@@ -986,7 +1098,7 @@ impl SimEngine {
             let n = remaining.min(batch);
             remaining -= n;
             let mut encoder = self.encoder("sim step");
-            self.encode_ticks(&mut encoder, n);
+            self.encode_ticks(&mut encoder, n, record, supply, steps - remaining - n);
             self.in_flight
                 .push_back(self.queue.submit([encoder.finish()]));
             if self.in_flight.len() > MAX_IN_FLIGHT
@@ -1000,7 +1112,7 @@ impl SimEngine {
 
     /// Records one tick. May be called repeatedly on the same encoder.
     pub fn step_into_encoder(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        self.encode_ticks(encoder, 1);
+        self.encode_ticks(encoder, 1, None, None, 0);
     }
 
     fn encoder(&self, label: &str) -> wgpu::CommandEncoder {
@@ -1008,7 +1120,14 @@ impl SimEngine {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
     }
 
-    fn encode_ticks(&mut self, encoder: &mut wgpu::CommandEncoder, n: u32) {
+    fn encode_ticks(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        n: u32,
+        record: Option<&wgpu::Buffer>,
+        supply: Option<&wgpu::Buffer>,
+        first: u32,
+    ) {
         // Uniforms travel inside the command stream: `queue.write_buffer` would collapse several
         // ticks recorded into one submission onto the last tick's values.
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1035,6 +1154,21 @@ impl SimEngine {
                 UNIFORM_SIZE,
             );
             self.encode_tick(encoder, u);
+            if let Some(tape) = supply {
+                // The next tick's field step reads it; the thermostat wrote it last in this one.
+                encoder.copy_buffer_to_buffer(
+                    tape,
+                    (u64::from(first) + i) * STATS_SIZE + SUPPLY_OFFSET,
+                    &self.gpu.stats,
+                    SUPPLY_OFFSET,
+                    SUPPLY_SIZE,
+                );
+            }
+            if let Some(buffer) = record {
+                encoder.copy_buffer_to_buffer(
+                    &self.gpu.stats, 0, buffer, (u64::from(first) + i) * STATS_SIZE, STATS_SIZE,
+                );
+            }
         }
         self.tick = self.tick.wrapping_add(n);
     }
@@ -1218,11 +1352,16 @@ impl SimEngine {
                 hidden.extend(unpack2x16snorm(bytemuck::pod_read_unaligned(bytes)));
             });
         }
+        let mut cell_id = 0u32;
+        self.read_buffer(&self.gpu.cell_ids, u64::from(slot_id) * 4, 4, |bytes| {
+            cell_id = bytemuck::pod_read_unaligned(bytes);
+        });
         let [ax, ay] = unpack2x16snorm(cell.traits_packed[0]);
         let [az, raw_mu] = unpack2x16snorm(cell.traits_packed[1]);
         let target_density = 0.15 + 0.85 * (0.5 * raw_mu + 0.5);
         Some(CellInspectInfo {
             slot_id,
+            cell_id,
             cell,
             hidden,
             affinity: [ax, ay, az],
@@ -1879,6 +2018,29 @@ mod tests {
     }
 
     #[test]
+    fn butterfly_refusals_match_individual_ticks_without_changing_replay() {
+        let Some(gpu) = gpus().into_iter().next() else { return };
+        let cfg = SimConfig {
+            initial_pop: 1024,
+            max_cells: 1024,
+            target_pop: 1024,
+            divide_threshold: 0.1,
+            ..small()
+        };
+        let mut sim = engine(&gpu, &cfg);
+        let mut total = 0;
+        for _ in 0..35 {
+            sim.step(1);
+            total += u64::from(sim.read_stats().births_refused());
+        }
+        assert!(total > 0);
+        let expected = sim.compute_state_hash();
+        sim.reset(cfg).unwrap();
+        assert_eq!(sim.step_counting_refusals(35), total);
+        assert_eq!(sim.compute_state_hash(), expected);
+    }
+
+    #[test]
     fn replay_is_bit_exact_and_independent_of_submission_batching() {
         for gpu in gpus() {
             let mut a = engine(&gpu, &small());
@@ -1946,11 +2108,19 @@ mod tests {
     }
 
     /// Pairs of cells that do nothing by themselves, each pair far from the others, `gap` cell
-    /// diameters apart and showing the given first adhesion value. Returns the gaps after `ticks`
-    /// and how far the middle of each pair has moved.
-    fn pair_gaps(gpu: &GpuContext, pairs: &[(f32, [f32; 2])], ticks: u32) -> Vec<(f32, f32)> {
+    /// diameters apart and showing the given first adhesion value, or with `complement` the third
+    /// while opposites attract there. Returns the gaps after `ticks` and how far the middle of
+    /// each pair has moved.
+    fn pair_gaps(
+        gpu: &GpuContext,
+        pairs: &[(f32, [f32; 2])],
+        ticks: u32,
+        complement: bool,
+    ) -> Vec<(f32, f32)> {
+        let shows = |value: i8| if complement { [0, 0, value, 0] } else { [value, 0, 0, 0] };
         let cfg = SimConfig {
             adhesion: true,
+            adhesion_complement: complement,
             adhesion_base: 0.5,
             cost_basal: 0.0,
             cost_age_factor: 0.0,
@@ -1986,8 +2156,8 @@ mod tests {
                 let value = shown[side];
                 let weight = (value.atanh() / 4.0 * 127.0).round() as i8;
                 let word = shape.weight_words() as usize - 1;
-                state.weights_lo[word * lo + slot] = pack4xi8([weight, 0, 0, 0]);
-                state.adhesion[slot] = pack4xi8([(value * 127.0).round() as i8, 0, 0, 0]);
+                state.weights_lo[word * lo + slot] = pack4xi8(shows(weight));
+                state.adhesion[slot] = pack4xi8(shows((value * 127.0).round() as i8));
             }
         }
         state.stats.live_count = 2 * pairs.len() as u32;
@@ -2020,9 +2190,9 @@ mod tests {
         ];
         for gpu in gpus() {
             let name = &gpu.info.name;
-            let early = pair_gaps(&gpu, &pairs, 2);
+            let early = pair_gaps(&gpu, &pairs, 2, false);
             assert!(early[0].0 < 1.25 && early[1].0 > 0.55 && early[3].0 > 1.20, "{name} {early:?}");
-            let gaps = pair_gaps(&gpu, &pairs, 150);
+            let gaps = pair_gaps(&gpu, &pairs, 150, false);
             assert!((gaps[0].0 - 1.0).abs() < 0.03, "{name} {gaps:?}");
             assert!((gaps[1].0 - 1.0).abs() < 0.03, "{name} {gaps:?}");
             assert!((gaps[2].0 - 1.8).abs() < 1e-3, "{name} {gaps:?}");
@@ -2031,6 +2201,93 @@ mod tests {
             for (_, drift) in &gaps {
                 assert!(*drift < 1e-3, "{name} {gaps:?}");
             }
+        }
+    }
+
+    /// With `adhesion_complement`, cells showing opposite third values stick and cells showing the
+    /// same ones part.
+    #[test]
+    fn opposite_third_values_stick_when_opposites_attract() {
+        let alike = [0.9, 0.9]; // affinity 0.5 - 0.81
+        let unlike = [0.9, -0.9]; // affinity 0.5 + 0.81, capped at 1
+        let pairs = [(1.25, unlike), (1.20, alike)];
+        for gpu in gpus() {
+            let name = &gpu.info.name;
+            let gaps = pair_gaps(&gpu, &pairs, 150, true);
+            assert!((gaps[0].0 - 1.0).abs() < 0.03, "{name} {gaps:?}");
+            assert!(gaps[1].0 > 1.45, "{name} {gaps:?}");
+        }
+    }
+
+    /// Cells that hold on to each other and all push the same way travel together, about as fast
+    /// as one of them would alone: a body is not held back by its own bonds.
+    #[test]
+    fn a_bonded_body_travels_as_fast_as_a_free_cell() {
+        let cfg = SimConfig {
+            adhesion: true,
+            adhesion_base: 0.5,
+            cost_basal: 0.0,
+            cost_age_factor: 0.0,
+            cost_adhesion: 0.0,
+            cost_move: 0.0,
+            polarity_relax: 0.0,
+            thermostat_gamma: 0.0,
+            ..small()
+        };
+        let dc = cfg.cell_diameter_texels;
+        // A free cell, and a cell with a ring of six around it.
+        let mut places = vec![[30.0, 20.0], [30.0, 60.0]];
+        for k in 0..6 {
+            let (sin, cos) = (std::f32::consts::TAU * k as f32 / 6.0).sin_cos();
+            places.push([30.0 + dc * cos, 60.0 + dc * sin]);
+        }
+        for gpu in gpus() {
+            let name = &gpu.info.name;
+            let mut sim = engine(&gpu, &cfg);
+            let shape = sim.rnn_shape();
+            let mut state = sim.download_state();
+            let slots = state.cells.len();
+            let lo = slots.div_ceil(2);
+            state.cells.fill(Cell::default());
+            state.weights_lo.fill(0);
+            state.weights_hi.fill(0);
+            state.hidden_ext.fill(0);
+            state.adhesion.fill(0);
+            // The bias of the thrust output: tanh(4 w / 127) = 0.9.
+            let thrust = (0.9f32.atanh() / 4.0 * 127.0).round() as i8;
+            let word = shape.core_weight_words() as usize - 4;
+            for (slot, &pos) in places.iter().enumerate() {
+                state.cells[slot] = Cell {
+                    pos,
+                    polarity: [1.0, 0.0],
+                    energy: 1.0,
+                    flags_color: pack_flags_color(0.5, 0.5, 0.5, true),
+                    traits_packed: [pack2x16snorm(0.0, 0.0), pack2x16snorm(1.0, 0.0)],
+                    ..Cell::default()
+                };
+                state.weights_lo[word * lo + slot] = pack4xi8([thrust, 0, 0, 0]);
+            }
+            state.stats.live_count = places.len() as u32;
+            state.stats.free_count = (slots - places.len()) as u32;
+            sim.upload_state(&state).unwrap();
+            sim.step(200);
+            let state = sim.download_state();
+            assert_eq!(sim.read_stats().live_count, places.len() as u32);
+
+            let free = state.cells[0].vel[0];
+            assert!(free > 0.05 * dc, "{name}: the free cell moves at {free}");
+            let size = cfg.grid_size as f32;
+            let centre = state.cells[1];
+            for cell in &state.cells[2..places.len()] {
+                assert!(cell.vel[0] > 0.9 * free, "{name}: {} against {free}", cell.vel[0]);
+                let gap = [0, 1].map(|axis| {
+                    let d = cell.pos[axis] - centre.pos[axis];
+                    d - size * (d / size).round()
+                });
+                let gap = (gap[0] * gap[0] + gap[1] * gap[1]).sqrt() / dc;
+                assert!((gap - 1.0).abs() < 0.1, "{name}: ring cell {gap} diameters from the centre");
+            }
+            assert!(centre.vel[0] > 0.9 * free, "{name}: {} against {free}", centre.vel[0]);
         }
     }
 
@@ -2278,8 +2535,6 @@ mod tests {
         for gpu in gpus().into_iter().take(1) {
             let mut control = engine(&gpu, &SimConfig::clonal_butterfly_512());
             control.step(400);
-            let before = control.read_stats();
-            control.freeze_supply();
             let state = control.download_state();
 
             // Births fill the lowest free slots first, so a death down there shifts all of them.
@@ -2300,14 +2555,14 @@ mod tests {
             let control_shape = control.rnn_shape();
             let mut births = 0;
             for _ in 0..20 {
-                control.step(1);
-                fork.step(1);
+                // The fork eats what the control's thermostat serves.
+                control.step_with_follower(&mut fork, 1);
                 let stats = [control.read_stats(), fork.read_stats()];
                 births += stats[0].births_accepted;
+                assert_eq!(stats[1].oasis_power_eff, stats[0].oasis_power_eff);
+                assert_eq!(stats[1].ambient_energy_eff, stats[0].ambient_energy_eff);
                 for s in stats {
                     assert_eq!(s.births_refused(), 0);
-                    assert_eq!(s.oasis_power_eff, before.oasis_power_eff);
-                    assert_eq!(s.ambient_energy_eff, before.ambient_energy_eff);
                 }
             }
             assert!(births > 1_000, "{births}");

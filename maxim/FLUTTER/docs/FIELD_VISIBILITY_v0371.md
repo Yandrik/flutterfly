@@ -1,0 +1,25 @@
+# Field visibility hotfix 0.37.1
+
+## Scope and evidence
+
+The report showed all thirteen signal checkboxes selected and a valid field tick (19,921), but no visible contours. This indicates that the UI accepted a matching FLF1 packet, not that any specific channel is spatially varying or that a WebGL draw completed. Its exact source packet and GPU diagnostics were not supplied. The old renderer was validated with a weak sinusoidal fixture and a software GLES program; Chromium here used Canvas2D. The user's Windows WebGL path has not been reproduced.
+
+Source inspection confirmed a genuine visualization defect: the old adaptive levels were 12%, 25%, 50%, and 75% of peak absolute concentration. A spatially varying field spanning 90 to 100 has all four levels outside its range. In Mesa software GLES, the unmodified old shader rendered 0 alpha pixels for the biased sinusoidal test; the revised shader rendered 6,586 on the same 128x128 output. Weak signed sinusoid: old 8,303 pixels, revised 8,033. A +/-100 signed plateau has visible transitions in the revised shader. Constant positive fields and zero fields correctly produce no contour pixels. These synthetic values are not a capture of the user's run.
+
+Peer source: `yannik_singlecell/crates/sim-core/shaders/field_contours.wgsl` in the supplied `flutterfly(3).zip`, specifically `sample_bicubic` and `line_alpha`. The peer uses native GPU texture access and analytic cubic gradients for logarithmic isocontours. This hotfix uses FLF1's already projected scalar arrays and four-tap bilinear interpolation with analytic gradients. It does not claim peer pixel parity or require 16 reads per channel per pixel. Eight logarithmically spaced adaptive levels fall within the observed magnitude range (floor at max of minimum magnitude and 0.001 times peak). The shader selects a nearby level analytically. Fixed levels remain 8,32,128,512. The CPU path uses signed level crossings so opposite signs at equal magnitude no longer erase an interpolated crossing. CPU and GPU renderers are not pixel-identical.
+
+## Diagnostics and failure handling
+
+- Range statistics (min, max, absolute minimum, peak, nonzero count, invalid count) are collected in the existing FLF1 decoding scan. Nonfinite planes are not drawn.
+- Field status distinguishes varying, uniform, zero and invalid data. No change to FLF1 or engine data structures.
+- For live adaptive contours at zoom <= 1, the GPU layer performs a one-time alpha coverage check once a varying field arrives for a new selection or resize. An entirely transparent draw or detected GL error switches the layer to Canvas2D and records the reason. No additional framebuffer reads on ordinary subsequent packets or video frames. One-time verification can cost a GPU synchronization. Extreme zoom and fixed levels can legitimately have no lines and skip this check.
+- WebGL context loss falls back; restoration rebuilds the contour renderer. The previous buffer preservation remains enabled.
+- View > Fields > Diagnostics > Use CPU contours can explicitly bypass WebGL to distinguish GPU rendering from the input. This is a diagnostic fallback, potentially slower with many channels.
+- Export field probe creates `field-probe-<tick>-<world>.json` only on request. Includes the selected channels, ranges and levels, simulation/view masks, actual canvas dimensions, backend, errors, count of alpha pixels (alpha >5), camera, latest tick markers, and original FLF1 packet encoded in base64. It does not contain the manager authentication token or the genome arrays. This permits replay of the exact field locally without the simulator. The diagnostic is not an authoritative scientific snapshot; it is the capped visualization projection. If it is shared, it includes the current experimental field data.
+- While additional channels are requested, available previously projected channels remain visible rather than replacing them all with old analytical data in the CPU fallback.
+
+## Validation and known limits
+
+See `docs/evidence/v0371/` for the old shader and raw test output. Software GLES compares the old/new shaders and checks visible pixel counts. Chromium verifies all thirteen biased fields, repeated packets, persistence, independent backgrounds, resize, CPU override and raw-packet export, with Canvas2D in this environment. Portable FLF1 and range tests, existing legacy geometry regression, and shared video browser/FFmpeg test passed. There is no hardware WebGL or native GPU verification here. If the reported issue remains, the one-shot probe is the next required evidence, ideally from the same paused run with one signal selected and then with all signals enabled. Distinguish genuinely uniform/zero fields from stream/render failures before modifying simulation physics.
+
+Native Rust/WGSL, checkpoint fingerprint inputs, simulation configuration, layout, recording engine, and live transport are byte-identical to 0.37. This is a focused UI/visualization fix; no changed ecological behavior or measured hardware performance claim. The wider historical regression suite was not rerun.

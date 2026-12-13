@@ -1,6 +1,6 @@
 // Wire protocol shared with `sim-server` (spec.md section 6).
 
-export type RenderMode = "stained_glass" | "voronoi_dome" | "brightfield";
+export type RenderMode = "stained_glass" | "voronoi_dome" | "brightfield" | "adhesion" | "stress";
 export type FoodSpawn = "uniform" | "fixed" | "moving" | "relocating";
 export type SensorFrame = "polarity" | "cartesian";
 /** World field shown as a heatmap: food, morphogens M0..M7, cell density or corpses. */
@@ -70,6 +70,8 @@ export interface Physics {
   adhesion_polarity: number;
   cost_adhesion: number;
   contact_inhibition: number;
+  /** Opposites attract on the third adhesion value. */
+  adhesion_complement: boolean;
   ambient_energy: number;
   mutations_per_genome: number;
 }
@@ -178,6 +180,8 @@ export interface ArchiveEntry {
   /** A second checkpoint from part-way through the run, at `mid_tick`. */
   mid_checkpoint_id?: string | null;
   mid_tick?: number | null;
+  /** Tissue metrics digest of the run (`sim-server tissue-metrics --summary`); reported, not scored. */
+  tissue?: Record<string, number | string | null> | null;
   /** The whole world at the end of the run in high resolution. */
   hires_url?: string | null;
   config: Record<string, unknown>;
@@ -333,6 +337,19 @@ export interface SweepStatus {
 
 export type VideoQuality = "compact" | "high" | "master";
 
+export type VideoStart = "now" | "run_start" | "fork_point";
+/** `separate` renders two synchronized full-resolution files. */
+export type VideoWorld = "main" | "fork" | "side_by_side" | "separate";
+
+export interface VideoOverlays {
+  labels: boolean;
+  tick: boolean;
+  population: boolean;
+  graph: boolean;
+  highlight: boolean;
+  caption: boolean;
+}
+
 export interface VideoRequest {
   gpu_id: number;
   /** From tick 0 of the run, or the checkpoint it was loaded from, instead of now. */
@@ -344,6 +361,13 @@ export interface VideoRequest {
   ticks_per_frame: number;
   quality: VideoQuality;
   follow: boolean;
+  /** Overrides `from_start` when present. */
+  start?: VideoStart;
+  world?: VideoWorld;
+  /** Server defaults when left out: on for comparisons, off for single worlds. */
+  overlays?: VideoOverlays;
+  /** Which world the follow camera tracks; both share it. */
+  follow_world?: World;
 }
 
 export interface VideoJob {
@@ -371,12 +395,156 @@ export interface VideoEntry {
     seconds: number;
     start_tick: number;
     end_tick: number;
+    /** Which worlds the file shows, as the server words it: "original", "altered", "side by side". */
+    world?: string | null;
+    description?: string | null;
+    fork_tick?: number | null;
+    /** The other file of a `separate` pair. */
+    pair?: string | null;
   } | null;
 }
 
 export interface VideoStatus {
   jobs: VideoJob[];
   videos: VideoEntry[];
+}
+
+// --- Butterfly experiments ---------------------------------------------------------------------
+
+export type World = "main" | "fork";
+export type ForkView = "both" | "original" | "altered";
+export type Keep = "original" | "altered" | "fork_point";
+
+/** The cell an intervention targets, as it was seen; stale ones are rejected. */
+export interface Target {
+  tick: number;
+  slot: number;
+  cell_id: number;
+}
+
+export type WeightChoice = { kind: "thrust" } | { kind: "random"; seed: number } | { kind: "index"; index: number };
+
+/** Distances are in cell diameters, `move` is in world coordinates, angles counter-clockwise. */
+export type Intervention =
+  | { kind: "nudge"; dx: number; dy: number }
+  | { kind: "move"; to: [number, number] }
+  | { kind: "rotate"; degrees: number }
+  | { kind: "mutate_weight"; choice: WeightChoice; delta: number }
+  | { kind: "mutate_adhesion"; channel: 0 | 1 | 2 | 3; delta: number }
+  | { kind: "kill" }
+  | { kind: "clone"; dx: number; dy: number };
+
+export type Change =
+  | { kind: "moved"; from: [number, number]; to: [number, number] }
+  | { kind: "rotated"; from: [number, number]; to: [number, number] }
+  | { kind: "weight"; index: number; before: number; after: number }
+  | { kind: "removed" }
+  | { kind: "added"; slot: number; id: number; pos: [number, number] };
+
+export interface InterventionRecord {
+  tick: number;
+  slot: number;
+  cell_id: number;
+  position: [number, number];
+  action: Intervention;
+  change: Change;
+}
+
+export interface PopulationSample {
+  tick: number;
+  main: number;
+  fork: number;
+}
+
+export interface ExperimentTelemetry {
+  /** Changes with every new experiment and replay. */
+  id: number;
+  fork_tick: number;
+  elapsed: number;
+  main_pop: number;
+  fork_pop: number;
+  description: string;
+  record: InterventionRecord;
+  view: ForkView;
+  max_cells: number;
+  capacity_warning: boolean;
+  history_len: number;
+}
+
+/** `GET /api/experiments`. */
+export type TryKind = "nudge" | "move" | "rotate" | "weight" | "adhesion" | "kill" | "clone";
+
+export interface TriesRequest {
+  gpu_id: number;
+  tries: number;
+  samples: number[];
+  kinds?: TryKind[];
+  workers_per_gpu: number;
+  seed?: number;
+  pause_live: boolean;
+  name?: string;
+}
+
+export interface TriesContinue {
+  gpu_id: number;
+  tries: number;
+  workers_per_gpu: number;
+  pause_live: boolean;
+}
+
+export interface TriesRun {
+  id: string;
+  preset_name: string | null;
+  fork_tick: number | null;
+  fork_live: number | null;
+  tries: number;
+  done: number;
+  samples: number[];
+  kinds: TryKind[];
+  created_unix_ms: number;
+  state: "starting" | "running" | "stopping" | "stopped" | "done" | "failed";
+  message: string | null;
+  tries_per_min: number | null;
+  eta_s: number | null;
+  gpu: number | null;
+}
+
+export interface TryResult {
+  index: number;
+  kind: TryKind;
+  description: string;
+  /** Regional density difference at the last measuring point; null when the change was impossible. */
+  score: number | null;
+  population_delta: number;
+  absorbed_at: number | null;
+  extinct_at: number | null;
+  capacity_limited: boolean;
+  skipped: string | null;
+}
+
+export interface TriesKindStats {
+  kind: TryKind;
+  count: number;
+  mean_score: number;
+  median_score: number;
+  max_score: number;
+  absorbed: number;
+  extinct: number;
+}
+
+export interface TriesDetail {
+  run: TriesRun;
+  results: TryResult[];
+  by_kind: TriesKindStats[];
+}
+
+export interface ExperimentListEntry {
+  id: string;
+  preset_name: string;
+  fork_tick: number;
+  elapsed: number;
+  description: string;
+  saved_unix_ms: number;
 }
 
 // --- Server -> client JSON --------------------------------------------------------------------
@@ -413,6 +581,8 @@ export interface Telemetry {
   camera: Camera;
   render_style: RenderStyle;
   physics: Physics;
+  /** Present while two worlds run side by side. */
+  experiment?: ExperimentTelemetry | null;
 }
 
 export interface StatusMessage {
@@ -424,6 +594,10 @@ export interface StatusMessage {
 export interface CellInspect {
   type: "cell_inspect";
   slot_id: number;
+  cell_id: number;
+  /** Tick the cell was read at. */
+  tick: number;
+  world: World;
   alive: boolean;
   lineage_id: number;
   pos: [number, number];
@@ -436,7 +610,21 @@ export interface CellInspect {
   hidden: number[];
 }
 
-export type ServerMessage = Telemetry | StatusMessage | CellInspect;
+export interface ForkPreviewReply {
+  type: "fork_preview";
+  ok: boolean;
+  record: InterventionRecord | null;
+  description: string;
+}
+
+export interface ForkHistoryReply {
+  type: "fork_history";
+  id: number;
+  fork_tick: number;
+  samples: PopulationSample[];
+}
+
+export type ServerMessage = Telemetry | StatusMessage | CellInspect | ForkPreviewReply | ForkHistoryReply;
 
 // --- Client -> server JSON --------------------------------------------------------------------
 
@@ -478,29 +666,52 @@ export type ClientMessage =
   | ({ type: "load_job" } & LoadJob)
   | ({ type: "breed_specimen" } & BreedSpecimen)
   | { type: "save_checkpoint"; name?: string }
-  | { type: "inspect_pixel"; px: number; py: number };
+  | { type: "inspect_pixel"; px: number; py: number }
+  | { type: "fork_preview"; target: Target; intervention: Intervention }
+  | { type: "fork_create"; target: Target; intervention: Intervention }
+  | { type: "fork_replay" }
+  | { type: "fork_end"; keep: Keep }
+  | { type: "fork_view"; view: ForkView }
+  | { type: "fork_history" }
+  | { type: "fork_save"; name?: string }
+  | { type: "fork_load"; id: string }
+  | { type: "fork_open_try"; run: string; index: number };
 
 // --- Binary frames ----------------------------------------------------------------------------
 
 export const FRAME_MAGIC = 0x52464c46; // "FLFR", little-endian
-export const FRAME_HEADER_BYTES = 16;
+export const FRAME_HEADER_BYTES = 20;
+const LEGACY_HEADER_BYTES = 16;
+/** The first two bytes of every JPEG, read as a little-endian u16. */
+const JPEG_SOI = 0xd8ff;
+
+/** 0: the world (or the original), 1: only the altered world, 2: original left, altered right. */
+export type FrameLayout = 0 | 1 | 2;
 
 export interface FrameHeader {
   tick: number;
   seq: number;
   width: number;
   height: number;
+  layout: FrameLayout;
+  /** Where the JPEG starts. */
+  bytes: number;
 }
 
-/** Returns null when the buffer is not a FLFR frame. */
+/** Returns null when the buffer is not a FLFR frame. Also reads the older 16-byte header. */
 export function parseFrameHeader(buf: ArrayBuffer): FrameHeader | null {
-  if (buf.byteLength <= FRAME_HEADER_BYTES) return null;
+  if (buf.byteLength <= LEGACY_HEADER_BYTES + 2) return null;
   const view = new DataView(buf);
   if (view.getUint32(0, true) !== FRAME_MAGIC) return null;
+  const legacy = view.getUint16(LEGACY_HEADER_BYTES, true) === JPEG_SOI;
+  if (!legacy && buf.byteLength <= FRAME_HEADER_BYTES) return null;
+  const layout = legacy ? 0 : view.getUint32(16, true);
   return {
     tick: view.getUint32(4, true),
     seq: view.getUint32(8, true),
     width: view.getUint16(12, true),
     height: view.getUint16(14, true),
+    layout: layout === 1 || layout === 2 ? layout : 0,
+    bytes: legacy ? LEGACY_HEADER_BYTES : FRAME_HEADER_BYTES,
   };
 }

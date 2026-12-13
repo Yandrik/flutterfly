@@ -1,11 +1,12 @@
 import "./style.css";
 import "./atlas.css";
-import { fetchCheckpoints, fetchGpus, fetchPresets } from "./api";
+import { fetchCheckpoints, fetchExperiments, fetchGpus, fetchPresets } from "./api";
 import { Atlas } from "./atlas";
 import { CameraLink } from "./camera";
 import { Connection, type LinkState } from "./connection";
 import { Drawer } from "./drawer";
 import { FieldLegend } from "./field";
+import { ForkController } from "./fork";
 import { Hud } from "./hud";
 import { Inspector } from "./inspector";
 import type {
@@ -18,10 +19,12 @@ import type {
   ServerMessage,
   Telemetry,
 } from "./protocol";
-import { Stage } from "./stage";
+import { PopulationGraph } from "./population";
+import { ALTERED_COLOR, ORIGINAL_COLOR, Stage } from "./stage";
 import { StreamControl } from "./stream";
 import { Toasts } from "./toasts";
-import { fmtInt, loadPref, savePref, setText } from "./util";
+import { clamp, fmtInt, loadPref, savePref, setText } from "./util";
+import { TriesPanel } from "./tries";
 import { VideoPanel } from "./videos";
 
 const GPU_POLL_MS = 4000;
@@ -66,11 +69,18 @@ let shownSpecimen: ArchiveEntry | null = null;
 let breeding: { exp: string; millions: number } | null = null;
 let mode: Mode = "live";
 let resumedAt = -Infinity;
+/** The pixel of the last right-click, to read the cell there again once the world is paused. */
+let lastInspect: { px: number; py: number } | null = null;
+/** The experiment whose population history was asked for and not yet answered. */
+let historyAsked: number | null = null;
 
 const toasts = new Toasts(byId("toasts"));
 const hud = new Hud(byId("hud"), byId("scale"));
 const fieldLegend = new FieldLegend(byId("field-legend"));
-const inspector = new Inspector(byId("inspector"));
+const inspector = new Inspector(byId("inspector"), {
+  canFork: () => !telemetry?.experiment,
+  onFork: (cell) => fork.forkFrom(cell),
+});
 
 const connection = new Connection({
   onState: onLinkState,
@@ -84,15 +94,54 @@ const camera = new CameraLink((cam) => connection.send({ type: "camera_set", ...
 const stage: Stage = new Stage(byId<HTMLCanvasElement>("view"), camera, {
   onInspect: (px, py, x, y) => {
     if (inCinema()) return;
-    if (send({ type: "inspect_pixel", px, py })) inspector.open(x, y);
+    lastInspect = { px, py };
+    if (!send({ type: "inspect_pixel", px, py })) return;
+    // While choosing a cell to fork, the right-click picks it instead of opening the card.
+    if (!fork.open || fork.running) inspector.open(x, y);
+  },
+  onClick: (x, y) => {
+    if (!inCinema()) fork.onStageClick(x, y);
   },
   onViewChange: paintView,
 });
+const population = new PopulationGraph(() => layoutStage());
+document.body.append(population.root);
 const stream = new StreamControl((msg) => connection.send(msg));
 const videos = new VideoPanel({
   onError: (message) => toasts.show("error", message),
   onInfo: (message) => toasts.show("ok", message),
 });
+const tries = new TriesPanel({
+  openTry: (run, index) => {
+    if (breeding) return;
+    inspector.close();
+    fork.cancel();
+    // The server centres the camera on the change.
+    camera.release();
+    drawer.adoptJob();
+    fork.openTry(run, index);
+  },
+  onError: (message) => toasts.show("error", message),
+  onInfo: (message) => toasts.show("ok", message),
+});
+const fork: ForkController = new ForkController(stage, {
+  send,
+  pause: () => {
+    if (!telemetry?.paused) send({ type: "sim_control", paused: true });
+  },
+  reinspect: () => {
+    if (lastInspect) send({ type: "inspect_pixel", ...lastInspect });
+  },
+  openVideo: () => {
+    videos.openForExperiment();
+    setDrawer(true);
+    videos.order[0]?.scrollIntoView({ block: "start", behavior: "smooth" });
+  },
+  info: (message) => toasts.show("info", message),
+  error: (message) => toasts.show("error", message),
+  savedChanged: () => void refreshExperiments(),
+});
+document.body.append(fork.bar, fork.panel);
 const drawer = new Drawer(
   drawerEl,
   {
@@ -104,9 +153,24 @@ const drawer = new Drawer(
     },
     refreshCheckpoints: () => void refreshCheckpoints(true),
     enterCinema: () => setCinema(true),
+    forkWorld: () => {
+      inspector.close();
+      fork.beginPick();
+    },
+    loadExperiment: (id) => {
+      if (breeding) return;
+      inspector.close();
+      fork.cancel();
+      // The saved experiment brings its own camera.
+      camera.release();
+      drawer.adoptJob();
+      fork.load(id);
+    },
+    refreshExperiments: () => void refreshExperiments(),
   },
   stream,
   videos,
+  tries,
 );
 const atlas = new Atlas(byId("atlas"), {
   selectGpu,
@@ -226,6 +290,7 @@ function onLinkState(state: LinkState): void {
     drawer.adoptJob();
     if (!drawer.hasPresets) void refreshPresets();
     void refreshCheckpoints(false);
+    void refreshExperiments();
   } else if (state === "retrying" && telemetry) {
     lostMessage = `Lost the connection to GPU ${selectedGpu}. Reconnecting…`;
     toasts.show("error", lostMessage);
@@ -235,8 +300,38 @@ function onLinkState(state: LinkState): void {
     awaitingFocus = null;
     setBreeding(null);
     inspector.close();
+    resetExperiment();
   }
   paintNotice();
+}
+
+/** Forgets everything about an experiment that the socket held. */
+function resetExperiment(): void {
+  fork.reset();
+  population.reset();
+  historyAsked = null;
+  stage.setLabels(null);
+  stage.setSelection(null);
+  stage.setGhost(null);
+}
+
+function onExperimentTelemetry(t: Telemetry): void {
+  const exp = t.experiment ?? null;
+  const was = population.inset;
+  population.setExperiment(exp, t.tick);
+  if (exp && population.needsHistory(exp) && historyAsked !== exp.id) {
+    historyAsked = send({ type: "fork_history" }) ? exp.id : null;
+  }
+  if (!exp) historyAsked = null;
+  stage.setLabels(
+    exp
+      ? {
+          main: { text: "Original", detail: fmtInt(exp.main_pop), color: ORIGINAL_COLOR },
+          fork: { text: "Altered", detail: fmtInt(exp.fork_pop), color: ALTERED_COLOR },
+        }
+      : null,
+  );
+  if (was !== population.inset || splitAspect(t) !== lastSplit) layoutStage();
 }
 
 function onMessage(msg: ServerMessage): void {
@@ -247,11 +342,14 @@ function onMessage(msg: ServerMessage): void {
       if (camera.onTelemetry(msg.camera, msg.grid_size)) stage.cameraChanged();
       hud.setTelemetry(msg);
       drawer.setTelemetry(msg);
+      fork.setTelemetry(msg);
+      onExperimentTelemetry(msg);
       fieldLegend.update(msg.render_style);
       break;
     case "status":
       toasts.show(msg.ok ? "ok" : "error", msg.message);
       if (!msg.ok && inspector.pending) inspector.close();
+      if (fork.onStatus(msg)) break;
       if (awaitingSave) {
         awaitingSave = false;
         void refreshCheckpoints(false);
@@ -265,8 +363,16 @@ function onMessage(msg: ServerMessage): void {
       }
       break;
     case "cell_inspect":
+      if (fork.onInspect(msg)) break;
       inspector.show(msg);
       if (msg.alive) stage.markCell(msg.pos[0], msg.pos[1]);
+      break;
+    case "fork_preview":
+      fork.onPreview(msg);
+      break;
+    case "fork_history":
+      historyAsked = null;
+      population.setHistory(msg.id, msg.fork_tick, msg.samples);
       break;
   }
 }
@@ -280,6 +386,7 @@ function selectGpu(id: number): void {
   telemetry = null;
   stage.clear();
   inspector.close();
+  resetExperiment();
   awaitingLoad = false;
   setBreeding(null);
   showSpecimen(null);
@@ -326,6 +433,15 @@ async function refreshCheckpoints(announce: boolean): Promise<void> {
     if (announce) toasts.show("info", `${list.length} checkpoint${list.length === 1 ? "" : "s"} found`);
   } catch {
     toasts.show("error", "Could not load the checkpoint list.");
+  }
+}
+
+async function refreshExperiments(): Promise<void> {
+  try {
+    drawer.setExperiments(await fetchExperiments());
+  } catch {
+    // Older servers have no saved experiments; the section stays empty.
+    drawer.setExperiments([]);
   }
 }
 
@@ -386,12 +502,33 @@ function setDrawer(open: boolean): void {
   savePref("drawer", open);
 }
 
+let lastSplit: number | null = null;
+
 /** Makes room for the drawer, or in cinema mode streams a picture that fills the window. */
 function layoutStage(): void {
   const cinema = inCinema();
   const beside = !cinema && drawerOpen() && window.innerWidth >= OVERLAY_BREAKPOINT;
-  stage.setInset(beside ? DRAWER_WIDTH : 0);
+  const right = beside ? DRAWER_WIDTH : 0;
+  stage.setInsets(right, cinema ? 0 : population.inset);
   stream.fill(cinema ? window.innerWidth / Math.max(1, window.innerHeight) : null);
+  lastSplit = telemetry ? splitAspect(telemetry) : null;
+  stream.split(lastSplit);
+}
+
+/**
+ * Width over height of each pane while both worlds are shown, so the two halves together fill
+ * the space next to the drawer and above the graph. Null shows a single world.
+ */
+function splitAspect(t: Telemetry): number | null {
+  if (t.experiment?.view !== "both") return null;
+  const cinema = inCinema();
+  const beside = !cinema && drawerOpen() && window.innerWidth >= OVERLAY_BREAKPOINT;
+  const w = window.innerWidth - (beside ? DRAWER_WIDTH : 0);
+  const h = window.innerHeight - (cinema ? 0 : population.inset);
+  const half = w / Math.max(1, h) / 2;
+  if (cinema) return clamp(half, 0.5, 3);
+  const format = stream.settings.format === "wide" ? 16 / 9 : 1;
+  return Math.round(clamp(half, Math.min(1, format), format) * 100) / 100;
 }
 
 /** Cinema mode hides every overlay of the live view and leaves only the picture. */
@@ -440,6 +577,7 @@ window.addEventListener("keydown", (e) => {
       return;
     }
     if (mode === "atlas" && !focused?.matches(TEXT_ENTRY)) atlas.clearSelection();
+    if (fork.open) fork.cancel();
     inspector.close();
     if (focused instanceof HTMLElement) focused.blur();
     return;

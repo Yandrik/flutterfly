@@ -11,7 +11,11 @@ export class Inspector {
   private anchor = { x: 0, y: 0 };
   private timer: number | undefined;
 
-  constructor(private readonly root: HTMLElement) {
+  /** Called for "Fork from this cell"; the button shows only while `canFork` says so. */
+  constructor(
+    private readonly root: HTMLElement,
+    private readonly fork?: { canFork(): boolean; onFork(cell: CellInspect): void },
+  ) {
     const close = h("button", { type: "button", class: "icon-button", "aria-label": "Close inspector" }, "×");
     close.addEventListener("click", () => this.close());
     root.append(h("header", {}, this.title, close), this.body);
@@ -46,10 +50,24 @@ export class Inspector {
       this.message("No living cell", "Nothing alive under that point. Zoom in and try a cell body.");
       return;
     }
-    this.title.textContent = `Cell ${cell.slot_id}`;
+    this.title.textContent = `Cell #${cell.cell_id}`;
     const heading = (Math.atan2(cell.polarity[1], cell.polarity[0]) * 180) / Math.PI;
+    const world = h(
+      "span",
+      { class: `world-tag world-${cell.world}` },
+      cell.world === "fork" ? "Altered world" : "Original world",
+    );
+    // During an experiment the card says which world the cell is in; otherwise it offers a fork.
+    const canFork = this.fork?.canFork() ?? false;
+    const forkButton = canFork && cell.world === "main" ? h("button", { type: "button" }, "Fork from this cell") : null;
+    forkButton?.addEventListener("click", () => {
+      this.close();
+      this.fork?.onFork(cell);
+    });
     this.body.replaceChildren(
+      ...(canFork ? [] : [h("p", { class: "note" }, world, ` · tick ${fmtInt(cell.tick)}`)]),
       facts([
+        ["Slot", String(cell.slot_id)],
         ["Lineage", String(cell.lineage_id)],
         ["Energy", fmtFixed(cell.energy, 3)],
         ["Age", fmtInt(cell.age)],
@@ -60,6 +78,7 @@ export class Inspector {
       ]),
       bars(`Hidden state (${cell.hidden.length} neurons)`, cell.hidden.map((v, i) => [`h${i}`, v])),
       bars("Affinity", cell.affinity.map((v, i) => [`M${i}`, v])),
+      ...(forkButton ? [h("div", { class: "row inspector-actions" }, forkButton)] : []),
     );
     this.place();
   }

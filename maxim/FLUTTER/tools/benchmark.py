@@ -4,9 +4,9 @@ from datetime import datetime
 from pathlib import Path
 import launch
 import analysis_wire
-from config import DEVELOPMENT_TEMPLATE
+from config import PEER_DEVELOPMENT
 
-MODES = {'headless': [], 'live': [], 'profile': ['--gpu-profile'],
+MODES = {'headless': [], 'batch4':['--batch','4'], 'batch8':['--batch','8'], 'batch16':['--batch','16'], 'live': [], 'profile': ['--gpu-profile'],
          'full-layout': ['--full-cell-layout'], 'legacy-live': ['--legacy-live-readback'],
          'packed-stream': [], 'ungrouped-live': ['--ungrouped-live'], 'legacy-submit': ['--legacy-submit']}
 LIVE = {'live','legacy-live','packed-stream','ungrouped-live','legacy-submit'}
@@ -31,7 +31,7 @@ def resolve_config(a,found,adapter):
         if not isinstance(raw,dict):raise ValueError('Expected JSON configuration object')
         raw={k:v for k,v in raw.items() if k!='resolved_adapters'}
         c=launch.DEFAULT|raw
-    else: c=launch.DEFAULT|DEVELOPMENT_TEMPLATE
+    else: c=launch.DEFAULT|PEER_DEVELOPMENT
     # Geometry scale follows the existing setup density, not the legacy benchmark.
     if a.grid is not None:
         ratio=(a.grid/c['grid'])**2
@@ -140,13 +140,15 @@ def summarize(rows,signatures,planned=None):
         stats[k]={'completed':len(valid),'planned':planned[k] if planned else len(rs),'exact_sample_match':bool(rs) and all(r['exact_sample_match'] for r in rs),
                   'median_ticks_per_second':statistics.median(ts) if ts else None,'min_ticks_per_second':min(ts) if ts else None,'max_ticks_per_second':max(ts) if ts else None,
                   'gpu_buffer_bytes':valid[0]['gpu_buffer_bytes'] if valid else None,'profile_status':[r['profile_status'] for r in valid]}
-        for field in ('live_samples_per_second','live_publish_age_p95','live_skipped_busy','analysis_stream_bytes','live_stream_bytes','propose_mean_ms','kernel_mean_ms'):
+        for field in ('tick_submissions','live_samples_per_second','live_publish_age_p95','live_skipped_busy','analysis_stream_bytes','live_stream_bytes','propose_mean_ms','kernel_mean_ms'):
             vals=[r[field] for r in valid if r.get(field) is not None]
             stats[k]['median_'+field]=statistics.median(vals) if vals else None
         stats[k]['observation_report_versions']=sorted({r.get('observation_report_version',1) for r in valid})
     for k,s in stats.items():
         ref=stats.get('baseline/'+k.split('/')[1],{}).get('median_ticks_per_second')
         s['relative_to_same_mode_baseline']=s['median_ticks_per_second']/ref if ref and s['median_ticks_per_second'] else None
+        unbatched=stats.get(k.split('/')[0]+'/headless',{}).get('median_ticks_per_second')
+        s['relative_to_unbatched_headless']=s['median_ticks_per_second']/unbatched if unbatched and s['median_ticks_per_second'] and k.split('/')[1] in ('headless','batch4','batch8','batch16') else None
         s['eligible_for_further_validation']=s['exact_sample_match'] and s['completed']==s['planned']
     finished=bool(rows) and (planned is None or len(rows)==sum(planned.values()))
     return {'all_complete':finished and all(r['status']=='complete' for r in rows),'all_sample_hashes_match':finished and all(r['exact_sample_match'] for r in rows),'groups':stats,
@@ -158,6 +160,7 @@ def checkpoint_payload(path,c):
     g=c['grid'];fields=g*g+((g//2)**2+(g//8)**2 if c['native_fields'] else 0)
     entries=c['genome_groups'] if c['controller_mode']==1 and c['genome_groups'] else c['capacity']
     lengths={'cells':392*c['capacity'],'fields':64*fields,'genomes':4*(p+4)*entries}
+    if c.get('food_particles') or c.get('predation'):lengths['feeding']=4*(g*g+2*c['capacity'])
     head=path.stat().st_size-sum(lengths.values())-8
     if not 10<head<1_000_000:raise ValueError('Invalid checkpoint length')
     result={}

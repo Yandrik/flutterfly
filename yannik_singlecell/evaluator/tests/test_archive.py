@@ -12,7 +12,7 @@ shader_hash pc1 pc2 butterfly_score organism_score target_sim target_cal target_
 oe_score oe_trend oe_lag oe_pop oe_self live_count target_pop field_gini mean_speed roi_count
 best_roi thumb_url best_crop_url motion_strip_url checkpoint_id config vlm_caption
 created_unix_ms lifeform_score lifeform_breakdown dna_parents dna_merge_op used_founder_bank initial_state_hash
-hires_url mid_checkpoint_id mid_tick""".split()
+hires_url mid_checkpoint_id mid_tick tissue""".split()
 
 
 def at(angle):

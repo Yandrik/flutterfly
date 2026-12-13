@@ -1,7 +1,12 @@
+mod comparison;
+mod experiment;
+mod fork;
 mod jpeg;
 mod protocol;
 mod sweep;
 mod synthetic;
+mod tries;
+mod tries_runs;
 mod video;
 mod videos;
 mod worker;
@@ -34,10 +39,11 @@ use crate::protocol::{
     ClientMessage, NetworkArgs, ServerMessage, builtin_presets, list_checkpoints, pack_binary_frame,
     resolve_preset,
 };
+use crate::tries_runs::{ContinueRequest, TriesManager, TriesRequest};
 use crate::sweep::{Steer, StopRequest, SweepManager, SweepRequest};
 use crate::synthetic::{generate_synthetic_suite, render_crops_batch};
 use crate::video::{
-    BreedHeroArgs, HeadlessRunArgs, RenderVideoArgs, breed_hero_cli, export_specimen_cli,
+    BreedHeroArgs, ForkArgs, HeadlessRunArgs, RenderVideoArgs, breed_hero_cli, export_specimen_cli,
     export_video, run_headless_trial,
 };
 use crate::videos::{VideoManager, VideoRequest};
@@ -58,6 +64,8 @@ enum CliRenderMode {
     StainedGlass,
     VoronoiDome,
     Brightfield,
+    Adhesion,
+    Stress,
 }
 
 impl From<CliRenderMode> for RenderMode {
@@ -66,12 +74,19 @@ impl From<CliRenderMode> for RenderMode {
             CliRenderMode::StainedGlass => RenderMode::StainedGlass,
             CliRenderMode::VoronoiDome => RenderMode::VoronoiDome,
             CliRenderMode::Brightfield => RenderMode::Brightfield,
+            CliRenderMode::Adhesion => RenderMode::Adhesion,
+            CliRenderMode::Stress => RenderMode::Stress,
         }
     }
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Measure how a single-cell edit spreads from a reproducible fork.
+    ButterflyExperiment(experiment::Args),
+    /// Fork one world N times, change a random cell in a random way each time, and rank how far
+    /// the futures diverge.
+    RandomTries(tries::Args),
     /// List detected hardware WebGPU/Vulkan adapters.
     ListGpus,
 
@@ -206,6 +221,9 @@ enum Commands {
         /// libx264 encoder speed preset (`fast`, `medium`, `slow`).
         #[arg(long, default_value = "medium")]
         x264_preset: String,
+
+        #[command(flatten)]
+        fork: ForkArgs,
     },
 
     /// Extract a single organism specimen around `(cx, cy, radius)` from a `.flf` checkpoint into `.flsp`.
@@ -357,6 +375,18 @@ enum Commands {
         early_stop_pop_frac: f32,
     },
 
+    /// Tissue metrics of a checkpoint, or of two of the same run, as JSON on stdout (CPU only):
+    /// bodies of bonded cells, adhesion types and compartments in them, surface vs. interior,
+    /// and with two checkpoints how cells and bodies moved. `--summary` prints a flat digest.
+    /// Options: `[later.flf] [--summary] [--out x.json] [--png prefix] [--png-size N]
+    /// [--crop cx,cy,size] [--thresholds contact,0,0.25,0.5] [--png-threshold T]
+    /// [--body-range MIN,MAX]`; definitions in `sim_core::tissue`.
+    #[command(disable_help_flag = true)]
+    TissueMetrics {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        args: Vec<String>,
+    },
+
     /// Render a batch of zoomed organism crops from one or more `.flf` checkpoints.
     RenderCrops {
         /// Optional default `.flf` checkpoint path when crop entries omit `checkpoint`.
@@ -400,6 +430,7 @@ struct AppState {
     archive_dir: PathBuf,
     sweeps: Arc<SweepManager>,
     videos: Arc<VideoManager>,
+    tries: Arc<TriesManager>,
 }
 
 fn parse_gpu_indices(spec: &str) -> Result<Vec<usize>> {
@@ -466,6 +497,14 @@ async fn api_gpus(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 
 async fn api_presets() -> impl IntoResponse {
     axum::Json(builtin_presets())
+}
+
+async fn api_experiments(State(state): State<Arc<AppState>>) -> Response {
+    let dir = state.checkpoints_dir.clone();
+    match tokio::task::spawn_blocking(move || fork::list(&dir)).await {
+        Ok(list) => axum::Json(list).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 async fn api_checkpoints(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -538,6 +577,58 @@ fn api_error(status: StatusCode, message: impl ToString) -> Response {
     (status, axum::Json(serde_json::json!({ "error": message.to_string() }))).into_response()
 }
 
+async fn api_tries(State(state): State<Arc<AppState>>) -> Response {
+    let tries = state.tries.clone();
+    match tokio::task::spawn_blocking(move || tries.list()).await {
+        Ok(list) => axum::Json(list).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_tries_detail(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let tries = state.tries.clone();
+    match tokio::task::spawn_blocking(move || tries.detail(&id)).await {
+        Ok(Ok(detail)) => axum::Json(detail).into_response(),
+        Ok(Err(e)) => api_error(StatusCode::NOT_FOUND, format!("{e:#}")),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_tries_start(
+    State(state): State<Arc<AppState>>,
+    axum::Json(request): axum::Json<TriesRequest>,
+) -> Response {
+    match state.tries.start(request).await {
+        Ok(_) => axum::Json(state.tries.list()).into_response(),
+        Err(e) => api_error(StatusCode::CONFLICT, format!("{e:#}")),
+    }
+}
+
+async fn api_tries_continue(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    axum::Json(request): axum::Json<ContinueRequest>,
+) -> Response {
+    match state.tries.continue_run(&id, request) {
+        Ok(()) => axum::Json(state.tries.list()).into_response(),
+        Err(e) => api_error(StatusCode::CONFLICT, format!("{e:#}")),
+    }
+}
+
+async fn api_tries_stop(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match state.tries.stop(&id) {
+        Ok(()) => axum::Json(state.tries.list()).into_response(),
+        Err(e) => api_error(StatusCode::CONFLICT, format!("{e:#}")),
+    }
+}
+
+async fn api_tries_delete(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match state.tries.delete(&id) {
+        Ok(()) => axum::Json(state.tries.list()).into_response(),
+        Err(e) => api_error(StatusCode::CONFLICT, format!("{e:#}")),
+    }
+}
+
 async fn api_sweep(
     State(state): State<Arc<AppState>>,
 ) -> Response {
@@ -606,10 +697,12 @@ async fn api_video_start(
         return api_error(StatusCode::NOT_FOUND, format!("Unknown GPU {}", request.gpu_id));
     };
     let (reply_tx, reply_rx) = oneshot::channel();
-    let from_start = request.from_start;
-    let _ = worker.cmd_tx.send(WorkerCommand::CaptureScene { from_start, reply_tx });
-    let Ok(scene) = reply_rx.await else {
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, "GPU worker offline");
+    let capture = Box::new(request.clone());
+    let _ = worker.cmd_tx.send(WorkerCommand::CaptureScene { request: capture, reply_tx });
+    let scene = match reply_rx.await {
+        Ok(Ok(scene)) => scene,
+        Ok(Err(e)) => return api_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        Err(_) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "GPU worker offline"),
     };
     let videos = state.videos.clone();
     let started = tokio::task::spawn_blocking(move || {
@@ -722,15 +815,7 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
                                 }
                             }
                             Ok(cmd) => {
-                                let needs_reply = matches!(
-                                    cmd,
-                                    ClientMessage::Rewind
-                                        | ClientMessage::LoadJob { .. }
-                                        | ClientMessage::BreedSpecimen { .. }
-                                        | ClientMessage::SaveCheckpoint { .. }
-                                        | ClientMessage::InspectPixel { .. }
-                                );
-                                if needs_reply {
+                                if cmd.needs_reply() {
                                     let (reply_tx, reply_rx) = oneshot::channel();
                                     let _ = worker.cmd_tx.send(WorkerCommand::Client {
                                         msg: cmd,
@@ -786,6 +871,7 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
                             seq,
                             frame.width,
                             frame.height,
+                            frame.layout,
                             &frame.jpeg,
                         );
                         if ws_tx.send(Message::Binary(Bytes::from(payload))).await.is_err() {
@@ -850,6 +936,8 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::ButterflyExperiment(args) => experiment::run(args),
+        Commands::RandomTries(args) => tries::run(args),
         Commands::ListGpus => {
             for info in GpuContext::list_adapters() {
                 println!(
@@ -886,6 +974,7 @@ async fn main() -> Result<()> {
             storyboard,
             crf,
             x264_preset,
+            fork,
         } => export_video(RenderVideoArgs {
             input,
             seed,
@@ -908,6 +997,7 @@ async fn main() -> Result<()> {
             storyboard,
             crf,
             x264_preset,
+            fork,
         }),
         Commands::ExportSpecimen {
             checkpoint,
@@ -987,6 +1077,7 @@ async fn main() -> Result<()> {
             keep_checkpoint_at,
             final_image_size,
         }),
+        Commands::TissueMetrics { args } => sim_core::tissue::cli(args),
         Commands::RenderCrops {
             checkpoint,
             crops,
@@ -1046,6 +1137,7 @@ async fn main() -> Result<()> {
                 adapters,
                 workers.clone(),
             ));
+            let tries = Arc::new(TriesManager::new(checkpoints_dir.clone(), workers.clone()));
             let state = Arc::new(AppState {
                 workers,
                 gpu_order: gpu_indices.clone(),
@@ -1053,12 +1145,18 @@ async fn main() -> Result<()> {
                 archive_dir,
                 sweeps,
                 videos,
+                tries,
             });
 
             let mut app = Router::new()
                 .route("/api/gpus", get(api_gpus))
                 .route("/api/presets", get(api_presets))
                 .route("/api/checkpoints", get(api_checkpoints))
+                .route("/api/experiments", get(api_experiments))
+                .route("/api/tries", get(api_tries).post(api_tries_start))
+                .route("/api/tries/{id}", get(api_tries_detail).delete(api_tries_delete))
+                .route("/api/tries/{id}/stop", post(api_tries_stop))
+                .route("/api/tries/{id}/continue", post(api_tries_continue))
                 .route("/api/archive", get(api_archive))
                 .route("/api/archive/media/{*path}", get(api_archive_media))
                 .route("/api/sweep", get(api_sweep))
@@ -1104,6 +1202,7 @@ async fn main() -> Result<()> {
                             warn!("Could not stop the running sweep: {e:#}");
                         }
                     }
+                    state.tries.stop_any();
                     for worker in state.workers.values() {
                         let _ = worker.cmd_tx.send(WorkerCommand::Shutdown);
                     }

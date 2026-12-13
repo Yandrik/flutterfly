@@ -1,0 +1,3 @@
+/mnt/data/v037/FLUTTER/tests/observatory036_browser_checks.py:30: DeprecationWarning: Image.Image.getdata is deprecated and will be removed in Pillow 14 (2027-10-15). Use get_flattened_data instead.
+  diff=ImageChops.difference(before,after);w,h=diff.size;changed=sum(1 for p in diff.crop((w//4,h//4,w*3//4,h*3//4)).getdata() if max(p)>12);assert changed>100,changed
+PASS: defaults, playback, custom and paused speeds, side stats, chart toggles, square help, visible weak-field contour pixels (14357).

@@ -1,28 +1,34 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use sim_core::checkpoint::capture_checkpoint;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use sim_core::butterfly::{InterventionRecord, Target};
+use sim_core::checkpoint::{capture_checkpoint, state_checkpoint_writer};
 use sim_core::config::{CameraState, RenderConfig, SimConfig};
+use sim_core::experiment::{Experiment, Keep, preview};
 use sim_core::{
-    CellInspectInfo, EvalMapExtractor, FieldAutoRange, GpuContext, SimEngine, SimRenderer, SimStats,
-    export_specimen, load_checkpoint, load_genome_bank, save_checkpoint,
+    CellInspectInfo, EngineState, EvalMapExtractor, FieldAutoRange, GpuContext, SimEngine,
+    SimRenderer, SimStats, export_specimen, load_checkpoint, load_genome_bank, save_checkpoint,
     seed_engine_from_genome_bank, transplant_specimen,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{error, info, warn};
 
-use crate::protocol::{
-    NetworkArgs,
-    ClientMessage, GpuWorkerSummary, PhysicsSnapshot, RenderStyleSnapshot, ServerMessage,
-    resolve_preset,
-};
+use crate::fork::{self, ExperimentFile};
 use crate::jpeg::encode_rgba;
+use crate::protocol::{
+    ClientMessage, ExperimentTelemetry, ForkView, FrameLayout, GpuWorkerSummary, NetworkArgs,
+    PhysicsSnapshot, RenderStyleSnapshot, ServerMessage, World, resolve_preset, sanitize_name,
+};
 use crate::video::{scale_config_to_hero, specimen_ring_centers};
-use crate::videos::{RunStart, Scene, SceneSource, TempFile};
+use crate::videos::{
+    ForkSource, RunStart, Scene, SceneSource, SnapshotWriter, TempFile, VideoRequest, VideoStart,
+    VideoWorld,
+};
 
 /// Streamed picture until a viewer asks for another size.
 const STREAM_SIZE: (u16, u16) = (1280, 720);
@@ -35,7 +41,26 @@ pub struct EncodedFrame {
     pub tick: u32,
     pub width: u16,
     pub height: u16,
+    pub layout: FrameLayout,
     pub jpeg: Vec<u8>,
+}
+
+/// The second world of a running experiment, as the live view shows it.
+struct LiveExperiment {
+    exp: Experiment,
+    /// New for every experiment and replay, so clients refetch the history.
+    id: u32,
+    view: ForkView,
+    /// Either world filled up at some point since the fork.
+    capacity_hit: bool,
+}
+
+fn layout_of(experiment: &Option<LiveExperiment>) -> FrameLayout {
+    match experiment.as_ref().map(|l| l.view) {
+        Some(ForkView::Both) => FrameLayout::SideBySide,
+        Some(ForkView::Altered) => FrameLayout::Fork,
+        Some(ForkView::Original) | None => FrameLayout::Main,
+    }
 }
 
 /// Commands dispatched from HTTP/WS handlers to a dedicated GPU worker thread.
@@ -47,10 +72,14 @@ pub enum WorkerCommand {
     ExtractEvalMap {
         reply_tx: oneshot::Sender<Result<Vec<u8>>>,
     },
-    /// Hands over the world for an offline video, as it is now or as the run began.
+    /// Hands over the world or worlds an offline video starts from.
     CaptureScene {
-        from_start: bool,
-        reply_tx: oneshot::Sender<Scene>,
+        request: Box<VideoRequest>,
+        reply_tx: oneshot::Sender<Result<Scene>>,
+    },
+    /// Hands over a writer for the live world as it is now (the original during an experiment).
+    Snapshot {
+        reply_tx: oneshot::Sender<SnapshotWriter>,
     },
     ForceFrame,
     Shutdown,
@@ -258,6 +287,12 @@ fn run_worker_thread(
     let mut last_gini_poll = Instant::now() - Duration::from_secs(5);
     let mut last_field_gini: f32 = 0.0;
 
+    // Butterfly experiments: the second world, and the paused world downloaded once for
+    // previews and the fork.
+    let mut experiment: Option<LiveExperiment> = None;
+    let mut snapshot: Option<Arc<EngineState>> = None;
+    let mut next_experiment_id: u32 = 1;
+
     loop {
         // 1. Drain all pending control/HTTP commands cleanly.
         let mut shutdown = false;
@@ -280,31 +315,88 @@ fn run_worker_thread(
                         });
                     let _ = reply_tx.send(res);
                 }
-                WorkerCommand::CaptureScene { from_start, reply_tx } => {
-                    let source = if from_start {
-                        SceneSource::Start(run_start.clone())
-                    } else {
-                        SceneSource::Now(Box::new(capture_checkpoint(
-                            &engine,
-                            &gpu.info.name,
-                            &renderer.shader_hash(),
-                        )))
-                    };
-                    let _ = reply_tx.send(Scene {
-                        source,
+                WorkerCommand::Snapshot { reply_tx } => {
+                    let writer: SnapshotWriter =
+                        Box::new(capture_checkpoint(&engine, &gpu.info.name, &renderer.shader_hash()));
+                    let _ = reply_tx.send(writer);
+                }
+                WorkerCommand::CaptureScene { request, reply_tx } => {
+                    let scene = capture_scene(
+                        &request,
+                        &gpu,
+                        &engine,
+                        &renderer,
+                        &experiment,
+                        &run_start,
                         camera,
-                        style: render_cfg.clone(),
-                        config: config.clone(),
-                    });
+                        &render_cfg,
+                        &config,
+                    );
+                    let _ = reply_tx.send(scene);
                 }
                 WorkerCommand::Client { msg, reply_tx } => {
-                    if matches!(msg, ClientMessage::Rewind) {
+                    if !keeps_snapshot(&msg) {
+                        snapshot = None;
+                    }
+                    if matches!(msg, ClientMessage::Rewind | ClientMessage::ForkReplay | ClientMessage::ForkEnd { .. } | ClientMessage::ForkLoad { .. } | ClientMessage::ForkOpenTry { .. }) {
                         step_accum = 0.0;
                         field_auto_range = FieldAutoRange::default();
                         last_telemetry_sent = Instant::now() - Duration::from_secs(1);
                         last_gini_poll = last_telemetry_sent;
                     }
-                    let reply = handle_client_command(
+                    if matches!(msg, ClientMessage::LoadJob { .. } | ClientMessage::BreedSpecimen { .. })
+                        && let Some(live) = experiment.take()
+                    {
+                        // A new world ends the experiment.
+                        if let Err(e) = live.exp.end(&mut engine, Keep::Original) {
+                            warn!(gpu = gpu_id, "Ending the experiment failed: {e:#}");
+                        }
+                        config = engine.config().clone();
+                    }
+                    let reply = match msg {
+                        ClientMessage::ForkPreview { .. }
+                        | ClientMessage::ForkCreate { .. }
+                        | ClientMessage::ForkReplay
+                        | ClientMessage::ForkEnd { .. }
+                        | ClientMessage::ForkView { .. }
+                        | ClientMessage::ForkHistory
+                        | ClientMessage::ForkSave { .. }
+                        | ClientMessage::ForkLoad { .. }
+                        | ClientMessage::ForkOpenTry { .. } => handle_fork_command(msg, &mut Lab {
+                            gpu: &gpu,
+                            engine: &mut engine,
+                            renderer: &renderer,
+                            config: &mut config,
+                            camera: &mut camera,
+                            render_cfg: &mut render_cfg,
+                            paused: &mut paused,
+                            step_once: &mut step_once,
+                            force_render: &mut force_render,
+                            run_start: &mut run_start,
+                            experiment: &mut experiment,
+                            snapshot: &mut snapshot,
+                            next_id: &mut next_experiment_id,
+                            checkpoints_dir: &checkpoints_dir,
+                        }),
+                        ClientMessage::InspectPixel { px, py } => Some(inspect(
+                            px,
+                            py,
+                            &engine,
+                            &mut renderer,
+                            &experiment,
+                            &camera,
+                            &render_cfg,
+                            (stream_w, stream_h),
+                        )),
+                        ClientMessage::Rewind if experiment.is_some() => Some(ServerMessage::Status {
+                            ok: false,
+                            message: "During an experiment, use Replay or Try another change".into(),
+                        }),
+                        ClientMessage::UpdatePhysics { .. } if experiment.is_some() => {
+                            warn!(gpu = gpu_id, "Physics stay locked during an experiment");
+                            None
+                        }
+                        msg => handle_client_command(
                         msg,
                         &gpu,
                         &mut engine,
@@ -325,7 +417,8 @@ fn run_worker_thread(
                         &mut run_start,
                         &mut force_render,
                         &network,
-                    );
+                        ),
+                    };
                     if let (Some(tx), Some(resp)) = (reply_tx, reply) {
                         let _ = tx.send(resp);
                     }
@@ -358,8 +451,12 @@ fn run_worker_thread(
             step_accum = (step_accum - steps_this_iter as f64).min(4.0);
         }
 
-        engine.step_with_rewind(steps_this_iter);
+        match &mut experiment {
+            Some(live) => live.exp.step(&mut engine, steps_this_iter),
+            None => engine.step_with_rewind(steps_this_iter),
+        }
         if steps_this_iter > 0 {
+            snapshot = None;
             if dt > 1e-6 {
                 let inst = steps_this_iter as f32 / dt as f32;
                 sps_ema = sps_ema * 0.88 + inst * 0.12;
@@ -390,22 +487,24 @@ fn run_worker_thread(
             if let Err(e) = field_auto_range.update(&renderer, &res, &mut render_cfg) {
                 warn!(gpu = gpu_id, "Field range error: {e}");
             }
-            match renderer.render_to_rgba8(
-                &res,
+            match render_live(
+                &mut renderer,
+                &engine,
+                &experiment,
                 &camera,
                 &render_cfg,
-                stream_w as u32,
-                stream_h as u32,
+                (stream_w, stream_h),
             ) {
-                Ok(rgba) => {
-                    match encode_rgba(&rgba, stream_w, stream_h, quality) {
+                Ok((rgba, width, layout)) => {
+                    match encode_rgba(&rgba, width, stream_h, quality) {
                         Err(e) => warn!(gpu = gpu_id, "JPEG encode error: {e}"),
                         Ok(jpeg) => {
                             let byte_len = jpeg.len();
                             let frame = Arc::new(EncodedFrame {
                                 tick: engine.tick(),
-                                width: stream_w,
+                                width,
                                 height: stream_h,
+                                layout,
                                 jpeg,
                             });
                             let _ = frame_tx.send(frame);
@@ -442,7 +541,33 @@ fn run_worker_thread(
             Duration::from_millis(1000)
         };
         if last_telemetry_sent.elapsed() >= telemetry_period {
-            let last_stats = engine.read_stats();
+            let (last_stats, experiment_telemetry) = match &mut experiment {
+                Some(live) => {
+                    let (sample, a, b) = live.exp.sample(&engine);
+                    live.exp.history.record(sample);
+                    let max = config.max_cells;
+                    live.capacity_hit |= a.live_count >= max
+                        || b.live_count >= max
+                        || a.births_refused() > 0
+                        || b.births_refused() > 0;
+                    let fork_tick = live.exp.fork_tick();
+                    let telemetry = ExperimentTelemetry {
+                        id: live.id,
+                        fork_tick,
+                        elapsed: sample.tick.wrapping_sub(fork_tick),
+                        main_pop: a.live_count,
+                        fork_pop: b.live_count,
+                        description: live.exp.record.describe(),
+                        record: live.exp.record,
+                        view: live.view,
+                        max_cells: max,
+                        capacity_warning: live.capacity_hit,
+                        history_len: live.exp.history.samples().len() as u32,
+                    };
+                    (a, Some(telemetry))
+                }
+                None => (engine.read_stats(), None),
+            };
             if viewers > 0 && last_gini_poll.elapsed() >= Duration::from_millis(750) {
                 if let Ok(em) = eval_extractor.extract(&engine) {
                     last_field_gini = em.metrics.field_gini;
@@ -490,6 +615,7 @@ fn run_worker_thread(
                 camera,
                 render_style: RenderStyleSnapshot::from(&render_cfg),
                 physics: PhysicsSnapshot::from(&config),
+                experiment: experiment_telemetry,
             };
             *latest_telemetry_lock.write().unwrap() = Some(msg.clone());
             if viewers > 0 {
@@ -712,6 +838,7 @@ fn handle_client_command(
             adhesion_polarity,
             cost_adhesion,
             contact_inhibition,
+            adhesion_complement,
             ambient_energy,
             mutations_per_genome,
         } => {
@@ -792,6 +919,9 @@ fn handle_client_command(
             }
             if let Some(v) = contact_inhibition {
                 config.contact_inhibition = v.clamp(0.0, 16.0);
+            }
+            if let Some(v) = adhesion_complement {
+                config.adhesion_complement = v;
             }
             if let Some(v) = ambient_energy {
                 config.ambient_energy = v.clamp(0.0, 0.1);
@@ -1007,17 +1137,7 @@ fn handle_client_command(
             }
             let base = name
                 .filter(|s| !s.trim().is_empty())
-                .map(|s| {
-                    s.chars()
-                        .map(|c| {
-                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                                c
-                            } else {
-                                '_'
-                            }
-                        })
-                        .collect::<String>()
-                })
+                .map(|s| sanitize_name(&s))
                 .unwrap_or_else(|| {
                     format!(
                         "{}_s{}_t{:06}",
@@ -1046,24 +1166,387 @@ fn handle_client_command(
                 }),
             }
         }
-        ClientMessage::InspectPixel { px, py } => {
-            // Ensure Voronoi pick uses the same stream dimensions the browser displays.
-            renderer.resize(*stream_w as u32, *stream_h as u32);
-            let res = engine.resources();
-            let px_c = px.min((*stream_w as u32).saturating_sub(1));
-            let py_c = py.min((*stream_h as u32).saturating_sub(1));
-            let info: Option<CellInspectInfo> = renderer
-                .pick_slot_at_pixel(&res, camera, render_cfg, px_c, py_c)
-                .and_then(|slot| engine.inspect_cell(slot));
-            match info {
-                Some(cell) => Some(ServerMessage::from_inspect(&cell)),
-                None => Some(ServerMessage::Status {
-                    ok: true,
-                    message: "No cell under cursor".to_string(),
-                }),
+        // Answered by the worker loop, which knows about experiments.
+        ClientMessage::InspectPixel { .. }
+        | ClientMessage::ForkPreview { .. }
+        | ClientMessage::ForkCreate { .. }
+        | ClientMessage::ForkReplay
+        | ClientMessage::ForkEnd { .. }
+        | ClientMessage::ForkView { .. }
+        | ClientMessage::ForkHistory
+        | ClientMessage::ForkSave { .. }
+        | ClientMessage::ForkLoad { .. }
+        | ClientMessage::ForkOpenTry { .. } => None,
+    }
+}
+
+/// Commands that leave the world exactly as it is, so a downloaded copy stays valid.
+fn keeps_snapshot(msg: &ClientMessage) -> bool {
+    matches!(
+        msg,
+        ClientMessage::FrameAck { .. }
+            | ClientMessage::CameraSet { .. }
+            | ClientMessage::ViewportSet { .. }
+            | ClientMessage::RenderStyle { .. }
+            | ClientMessage::SimControl { .. }
+            | ClientMessage::SaveCheckpoint { .. }
+            | ClientMessage::InspectPixel { .. }
+            | ClientMessage::ForkPreview { .. }
+            | ClientMessage::ForkCreate { .. }
+            | ClientMessage::ForkView { .. }
+            | ClientMessage::ForkHistory
+            | ClientMessage::ForkSave { .. }
+    )
+}
+
+/// The streamed picture: one world, or both side by side at half the width each.
+fn render_live(
+    renderer: &mut SimRenderer,
+    engine: &SimEngine,
+    experiment: &Option<LiveExperiment>,
+    camera: &CameraState,
+    render_cfg: &RenderConfig,
+    (width, height): (u16, u16),
+) -> Result<(Vec<u8>, u16, FrameLayout)> {
+    let (w, h) = (u32::from(width), u32::from(height));
+    let layout = layout_of(experiment);
+    let Some(live) = experiment else {
+        return Ok((renderer.render_to_rgba8(&engine.resources(), camera, render_cfg, w, h)?, width, layout));
+    };
+    let fork = &live.exp.fork;
+    match layout {
+        FrameLayout::SideBySide => {
+            let half = w / 2;
+            let left = renderer.render_to_rgba8(&engine.resources(), camera, render_cfg, half, h)?;
+            let right = renderer.render_to_rgba8(&fork.resources(), camera, render_cfg, half, h)?;
+            let row = half as usize * 4;
+            let mut rgba = Vec::with_capacity(left.len() * 2);
+            for (a, b) in left.chunks_exact(row).zip(right.chunks_exact(row)) {
+                rgba.extend_from_slice(a);
+                rgba.extend_from_slice(b);
             }
+            Ok((rgba, (half * 2) as u16, layout))
+        }
+        FrameLayout::Fork => {
+            Ok((renderer.render_to_rgba8(&fork.resources(), camera, render_cfg, w, h)?, width, layout))
+        }
+        FrameLayout::Main => {
+            Ok((renderer.render_to_rgba8(&engine.resources(), camera, render_cfg, w, h)?, width, layout))
         }
     }
+}
+
+/// The cell under a pixel of the streamed frame, in whichever world that pixel shows.
+#[allow(clippy::too_many_arguments)]
+fn inspect(
+    px: u32,
+    py: u32,
+    engine: &SimEngine,
+    renderer: &mut SimRenderer,
+    experiment: &Option<LiveExperiment>,
+    camera: &CameraState,
+    render_cfg: &RenderConfig,
+    (stream_w, stream_h): (u16, u16),
+) -> ServerMessage {
+    let (w, h) = (u32::from(stream_w), u32::from(stream_h));
+    let (world, pane_w, px) = match layout_of(experiment) {
+        FrameLayout::Main => (World::Main, w, px),
+        FrameLayout::Fork => (World::Fork, w, px),
+        FrameLayout::SideBySide if px < w / 2 => (World::Main, w / 2, px),
+        FrameLayout::SideBySide => (World::Fork, w / 2, px - w / 2),
+    };
+    let target = match (world, experiment) {
+        (World::Fork, Some(live)) => &live.exp.fork,
+        _ => engine,
+    };
+    // Ensure the Voronoi pick uses the same pane size the browser displays.
+    renderer.resize(pane_w, h);
+    let res = target.resources();
+    let (px, py) = (px.min(pane_w.saturating_sub(1)), py.min(h.saturating_sub(1)));
+    let info: Option<CellInspectInfo> = renderer
+        .pick_slot_at_pixel(&res, camera, render_cfg, px, py)
+        .and_then(|slot| target.inspect_cell(slot));
+    match info {
+        Some(cell) => ServerMessage::from_inspect(&cell, target.tick(), world),
+        None => ServerMessage::Status { ok: true, message: "No cell under cursor".to_string() },
+    }
+}
+
+/// The world or worlds a video job starts from.
+#[allow(clippy::too_many_arguments)]
+fn capture_scene(
+    request: &VideoRequest,
+    gpu: &GpuContext,
+    engine: &SimEngine,
+    renderer: &SimRenderer,
+    experiment: &Option<LiveExperiment>,
+    run_start: &RunStart,
+    camera: CameraState,
+    render_cfg: &RenderConfig,
+    config: &SimConfig,
+) -> Result<Scene> {
+    let render_hash = renderer.shader_hash();
+    let writer = |world: &SimEngine| -> SnapshotWriter {
+        Box::new(capture_checkpoint(world, &gpu.info.name, &render_hash))
+    };
+    let live = experiment.as_ref();
+    let with_fork = live.filter(|_| request.uses_fork());
+    let (source, fork) = match request.start() {
+        VideoStart::RunStart => {
+            ensure!(
+                request.world == VideoWorld::Main,
+                "Only the original world has a start of run: start at the fork point instead"
+            );
+            (SceneSource::Start(run_start.clone()), None)
+        }
+        VideoStart::Now => (
+            SceneSource::Now(writer(engine)),
+            with_fork.map(|l| ForkSource::Now(writer(&l.exp.fork))),
+        ),
+        VideoStart::ForkPoint => {
+            let l = live.context("There is no experiment, so there is no fork point")?;
+            let origin = state_checkpoint_writer(
+                l.exp.origin().clone(),
+                l.exp.config().clone(),
+                engine.shader_hash(),
+                &gpu.info.name,
+                &render_hash,
+            );
+            (SceneSource::Now(Box::new(origin)), with_fork.map(|_| ForkSource::Apply))
+        }
+    };
+    ensure!(
+        request.world == VideoWorld::Main || fork.is_some(),
+        "There is no altered world: fork the world first"
+    );
+    let experiment_video = live.filter(|_| request.start() != VideoStart::RunStart);
+    Ok(Scene {
+        source,
+        fork,
+        record: experiment_video.map(|l| l.exp.record),
+        fork_tick: experiment_video.map(|l| l.exp.fork_tick()),
+        camera,
+        style: render_cfg.clone(),
+        config: config.clone(),
+    })
+}
+
+/// What fork commands may change in the worker.
+struct Lab<'a> {
+    gpu: &'a GpuContext,
+    engine: &'a mut SimEngine,
+    renderer: &'a SimRenderer,
+    config: &'a mut SimConfig,
+    camera: &'a mut CameraState,
+    render_cfg: &'a mut RenderConfig,
+    paused: &'a mut bool,
+    step_once: &'a mut bool,
+    force_render: &'a mut bool,
+    run_start: &'a mut RunStart,
+    experiment: &'a mut Option<LiveExperiment>,
+    snapshot: &'a mut Option<Arc<EngineState>>,
+    next_id: &'a mut u32,
+    checkpoints_dir: &'a Path,
+}
+
+impl Lab<'_> {
+    /// The world as it is now, downloaded at most once while it stands still.
+    fn current_state(&mut self) -> Arc<EngineState> {
+        let tick = self.engine.tick();
+        match self.snapshot {
+            Some(state) if state.tick == tick => state.clone(),
+            _ => self.snapshot.insert(Arc::new(self.engine.download_state())).clone(),
+        }
+    }
+
+    fn new_id(&mut self) -> u32 {
+        let id = *self.next_id;
+        *self.next_id += 1;
+        id
+    }
+
+    /// Forks the world; wgpu reports a full GPU by panicking, which must not end the worker.
+    fn fork(&mut self, state: Arc<EngineState>, target: &Target, action: sim_core::butterfly::Intervention) -> Result<Experiment> {
+        catch_unwind(AssertUnwindSafe(|| Experiment::create(self.engine, state, target, action)))
+            .unwrap_or_else(|_| Err(anyhow!("the GPU has no room for a second world")))
+    }
+
+    fn start(&mut self, exp: Experiment, view: ForkView) {
+        *self.config = self.engine.config().clone();
+        let id = self.new_id();
+        *self.experiment = Some(LiveExperiment { exp, id, view, capacity_hit: false });
+        *self.snapshot = None;
+        *self.force_render = true;
+    }
+}
+
+fn handle_fork_command(msg: ClientMessage, lab: &mut Lab) -> Option<ServerMessage> {
+    let status = |result: Result<String>| {
+        Some(match result {
+            Ok(message) => ServerMessage::Status { ok: true, message },
+            Err(e) => ServerMessage::Status { ok: false, message: format!("{e:#}") },
+        })
+    };
+    match msg {
+        ClientMessage::ForkPreview { target, intervention } => {
+            let result = (|| {
+                ensure!(lab.experiment.is_none(), "An experiment is running: end it first");
+                let state = lab.current_state();
+                preview(&state, lab.engine.config(), &target, intervention)
+            })();
+            Some(match result {
+                Ok(record) => ServerMessage::ForkPreview {
+                    ok: true,
+                    description: record.describe(),
+                    record: Some(record),
+                },
+                Err(e) => ServerMessage::ForkPreview {
+                    ok: false,
+                    record: None,
+                    description: format!("{e:#}"),
+                },
+            })
+        }
+        ClientMessage::ForkCreate { target, intervention } => status((|| {
+            ensure!(lab.experiment.is_none(), "An experiment is running: end it first");
+            let state = lab.current_state();
+            let exp = lab.fork(state, &target, intervention).context("Fork failed")?;
+            let message = format!("Forked at tick {}: {}", exp.fork_tick(), exp.record.describe());
+            lab.start(exp, ForkView::Both);
+            *lab.paused = false;
+            *lab.step_once = false;
+            Ok(message)
+        })()),
+        ClientMessage::ForkReplay => status((|| {
+            let live = lab.experiment.as_mut().context("There is no experiment")?;
+            live.exp.replay(lab.engine)?;
+            live.capacity_hit = false;
+            live.id = *lab.next_id;
+            *lab.next_id += 1;
+            *lab.force_render = true;
+            Ok(format!("Replaying from tick {}", live.exp.fork_tick()))
+        })()),
+        ClientMessage::ForkEnd { keep } => status((|| {
+            let live = lab.experiment.take().context("There is no experiment")?;
+            let record = live.exp.record;
+            let config = live.exp.config().clone();
+            let origin = live.exp.end(lab.engine, keep)?;
+            *lab.config = lab.engine.config().clone();
+            *lab.force_render = true;
+            Ok(match keep {
+                Keep::Original => "Continuing the original world".to_owned(),
+                Keep::Altered => {
+                    *lab.run_start = RunStart::Fork { origin, record, config: Box::new(config) };
+                    "Continuing the altered world".to_owned()
+                }
+                Keep::ForkPoint => {
+                    *lab.snapshot = Some(origin);
+                    *lab.paused = true;
+                    *lab.step_once = false;
+                    format!("Back at the fork point, tick {}", record.tick)
+                }
+            })
+        })()),
+        ClientMessage::ForkView { view } => {
+            if let Some(live) = lab.experiment {
+                live.view = view;
+                *lab.force_render = true;
+            }
+            None
+        }
+        ClientMessage::ForkHistory => Some(match lab.experiment.as_ref() {
+            Some(live) => ServerMessage::ForkHistory {
+                id: live.id,
+                fork_tick: live.exp.fork_tick(),
+                samples: live.exp.history.samples().to_vec(),
+            },
+            None => ServerMessage::ForkHistory { id: 0, fork_tick: 0, samples: Vec::new() },
+        }),
+        ClientMessage::ForkSave { name } => status((|| {
+            let live = lab.experiment.as_ref().context("There is no experiment to save")?;
+            let exp = &live.exp;
+            let config = exp.config();
+            let render_hash = lab.renderer.shader_hash();
+            let file = ExperimentFile {
+                version: 0,
+                preset_name: config.preset_name.clone(),
+                seed: config.seed,
+                fork_tick: exp.fork_tick(),
+                description: exp.record.describe(),
+                record: exp.record,
+                config: exp.config().clone(),
+                elapsed: lab.engine.tick().wrapping_sub(exp.fork_tick()),
+                camera: *lab.camera,
+                render_style: lab.render_cfg.clone(),
+                view: live.view,
+                gpu: lab.gpu.info.name.clone(),
+                compute_shader_hash: lab.engine.shader_hash(),
+                render_shader_hash: render_hash.clone(),
+                saved_unix_ms: 0,
+            };
+            let write = state_checkpoint_writer(
+                exp.origin().clone(),
+                config.clone(),
+                lab.engine.shader_hash(),
+                &lab.gpu.info.name,
+                &render_hash,
+            );
+            let id = fork::save(lab.checkpoints_dir, name.as_deref(), file, |p| write(p).map(|_| ()))?;
+            Ok(format!("Saved experiment {id}"))
+        })()),
+        ClientMessage::ForkLoad { id } => status((|| {
+            let (origin, file) = fork::open(lab.checkpoints_dir, &id)?;
+            let r = file.record;
+            open_fork_point(lab, origin, r, file.view)?;
+            *lab.camera = file.camera;
+            lab.camera.wrap(lab.engine.config().grid_size);
+            *lab.render_cfg = file.render_style;
+            Ok(format!(
+                "Opened {id} at its fork point, tick {}: {} (it was saved after {} ticks)",
+                r.tick, file.description, file.elapsed
+            ))
+        })()),
+        ClientMessage::ForkOpenTry { run, index } => status((|| {
+            let dir = crate::tries_runs::run_dir(lab.checkpoints_dir, &run)?;
+            let (origin, line) = crate::tries::find_try(&dir, index)?;
+            let r = line.record.with_context(|| format!("Try #{index} could not be made"))?;
+            open_fork_point(lab, origin, r, ForkView::Both)?;
+            // Keep the zoom, and look at the change.
+            let [cx, cy] = r.focus();
+            lab.camera.cx = cx;
+            lab.camera.cy = cy;
+            lab.camera.wrap(lab.engine.config().grid_size);
+            Ok(format!(
+                "Opened try #{index} of {run} at its fork point, tick {}: {}",
+                r.tick, line.description
+            ))
+        })()),
+        _ => None,
+    }
+}
+
+/// Loads a fork-point checkpoint into the live world and forks it again with `r`, paused.
+/// Fails if `r` no longer resolves to the same change.
+fn open_fork_point(lab: &mut Lab, origin: PathBuf, r: InterventionRecord, view: ForkView) -> Result<()> {
+    if let Some(live) = lab.experiment.take() {
+        live.exp.end(lab.engine, Keep::Original)?;
+        *lab.config = lab.engine.config().clone();
+    }
+    let meta = load_checkpoint(lab.engine, &origin)?;
+    *lab.config = meta.config.clone();
+    *lab.run_start = RunStart::Checkpoint(origin);
+    *lab.snapshot = None;
+    let state = lab.current_state();
+    let target = Target { tick: r.tick, slot: r.slot, cell_id: r.cell_id };
+    let exp = lab.fork(state, &target, r.action)?;
+    if exp.record != r {
+        let _ = exp.end(lab.engine, Keep::Original);
+        bail!("The saved intervention no longer resolves to the same change");
+    }
+    lab.start(exp, view);
+    *lab.paused = true;
+    *lab.step_once = false;
+    Ok(())
 }
 
 #[cfg(test)]

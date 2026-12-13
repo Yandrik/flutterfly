@@ -44,6 +44,14 @@ struct FrameUniforms {
     field_view: u32,
     field_range: f32,
     field_opacity: f32,
+
+    // Contact adhesion, for the stress view: `adhesion_base`, `adhesion_strength`, the reach in
+    // cell diameters (`adhesion_range` clamped as in contact.wgsl) and how third adhesion values
+    // combine: 1, or -1 with `adhesion_complement`.
+    adhesion_base: f32,
+    adhesion_strength: f32,
+    adhesion_reach: f32,
+    adhesion_third: f32,
 };
 // end FrameUniforms
 

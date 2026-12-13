@@ -1,8 +1,8 @@
 """Inline the actual external frontend files for set_content-based UI tests only."""
-from pathlib import Path
+import re
 def html_fixture(root):
     web=root/'web';s=(web/'index.html').read_text(encoding='utf8')
-    s=s.replace('<link rel="stylesheet" href="/style.css">','<style>'+(web/'style.css').read_text(encoding='utf8')+'</style>')
-    for name in ('morphology.js','optics.js','environments.js','analysis-wire.js','discovery.js','app.js'):
-        s=s.replace(f'<script src="/{name}" defer></script>','<script>'+(web/name).read_text(encoding='utf8')+'</script>')
+    s=re.sub(r'<link\b[^>]*href="/style\.css"[^>]*>',lambda _: '<style>'+(web/'style.css').read_text(encoding='utf8')+'</style>',s)
+    for name in ('morphology.js','optics.js','environments.js','analysis-wire.js','discovery.js','field-view.js','app.js','videos.js'):
+        s=re.sub(r'<script\b[^>]*src="/'+re.escape(name)+r'"[^>]*></script>',lambda _: '<script>'+(web/name).read_text(encoding='utf8')+'</script>',s)
     return s

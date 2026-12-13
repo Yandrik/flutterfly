@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -296,13 +297,29 @@ pub fn capture_checkpoint(
     adapter_name: &str,
     render_shader_hash: &str,
 ) -> impl FnOnce(&Path) -> Result<CheckpointMeta> + Send + 'static {
-    let state = engine.download_state();
-    let config = engine.config().clone();
-    let compute_shader_hash = engine.shader_hash();
+    state_checkpoint_writer(
+        Arc::new(engine.download_state()),
+        engine.config().clone(),
+        engine.shader_hash(),
+        adapter_name,
+        render_shader_hash,
+    )
+}
+
+/// Like [`capture_checkpoint`] for a state that was downloaded before, e.g. a fork point.
+/// `compute_shader_hash` is that of the engine the state came from.
+pub fn state_checkpoint_writer(
+    state: Arc<EngineState>,
+    config: SimConfig,
+    compute_shader_hash: String,
+    adapter_name: &str,
+    render_shader_hash: &str,
+) -> impl FnOnce(&Path) -> Result<CheckpointMeta> + Send + 'static {
     let adapter_name = adapter_name.to_owned();
     let render_shader_hash = render_shader_hash.to_owned();
     let created = SystemTime::now();
     move |path| {
+        let state = &*state;
         let format_version = CHECKPOINT_VERSION;
         let food = config.food_particles;
         let meta = CheckpointMeta {
@@ -362,11 +379,10 @@ pub fn read_checkpoint_meta(path: &Path) -> Result<CheckpointMeta> {
         .with_context(|| format!("cannot read {}", path.display()))
 }
 
-/// Restores a checkpoint, including its config. The file is fully decoded and verified against its
-/// state hash first, so a damaged checkpoint leaves the running world untouched.
-///
-/// On the same GPU model and shaders, stepping on is bit-identical to never having stopped.
-pub fn load_checkpoint(engine: &mut SimEngine, path: &Path) -> Result<CheckpointMeta> {
+/// Decodes a checkpoint on the CPU, without a GPU or an engine: the state as
+/// [`SimEngine::download_state`] would give it after [`load_checkpoint`], verified against its
+/// state hash. For tools that only measure a world.
+pub fn read_checkpoint_state(path: &Path) -> Result<(CheckpointMeta, EngineState)> {
     let (meta, mut state) = read_container(path, CHECKPOINT_MAGIC, read_state)?;
     ensure!(
         state_hash(&state, meta.format_version, stores_food(&meta)) == meta.state_hash,
@@ -374,6 +390,15 @@ pub fn load_checkpoint(engine: &mut SimEngine, path: &Path) -> Result<Checkpoint
         path.display()
     );
     upgrade_state(&mut state);
+    Ok((meta, state))
+}
+
+/// Restores a checkpoint, including its config. The file is fully decoded and verified against its
+/// state hash first, so a damaged checkpoint leaves the running world untouched.
+///
+/// On the same GPU model and shaders, stepping on is bit-identical to never having stopped.
+pub fn load_checkpoint(engine: &mut SimEngine, path: &Path) -> Result<CheckpointMeta> {
+    let (meta, state) = read_checkpoint_state(path)?;
 
     let current = engine.config();
     if (current.grid_size, current.max_cells) != (meta.grid_size, meta.max_cells)
@@ -548,7 +573,7 @@ fn state_hash(state: &EngineState, format_version: u32, food: bool) -> String {
 // State access helpers
 // ================================================================================================
 
-fn is_alive(cell: &Cell) -> bool {
+pub(crate) fn is_alive(cell: &Cell) -> bool {
     cell.flags_color & ALIVE_BIT != 0
 }
 
@@ -563,13 +588,13 @@ fn weight_column(state: &EngineState, slot: usize) -> (bool, usize, usize) {
     }
 }
 
-fn genome_of(state: &EngineState, slot: usize) -> Vec<u32> {
+pub(crate) fn genome_of(state: &EngineState, slot: usize) -> Vec<u32> {
     let (second, column, row) = weight_column(state, slot);
     let shard = if second { &state.weights_hi } else { &state.weights_lo };
     shard[column..].iter().step_by(row).copied().collect()
 }
 
-fn set_genome(state: &mut EngineState, slot: usize, genome: &[u32]) {
+pub(crate) fn set_genome(state: &mut EngineState, slot: usize, genome: &[u32]) {
     let (second, column, row) = weight_column(state, slot);
     let shard = if second { &mut state.weights_hi } else { &mut state.weights_lo };
     for (stored, &value) in shard[column..].iter_mut().step_by(row).zip(genome) {
@@ -578,13 +603,13 @@ fn set_genome(state: &mut EngineState, slot: usize, genome: &[u32]) {
 }
 
 /// Gathers the activations of one cell that do not fit into `Cell`.
-fn hidden_ext_of(state: &EngineState, slot: usize) -> Vec<u32> {
+pub(crate) fn hidden_ext_of(state: &EngineState, slot: usize) -> Vec<u32> {
     let slots = state.cells.len();
     let rows = state.hidden_ext.chunks_exact(slots);
     rows.map(|row| row[slot]).collect()
 }
 
-fn set_hidden_ext(state: &mut EngineState, slot: usize, values: &[u32]) {
+pub(crate) fn set_hidden_ext(state: &mut EngineState, slot: usize, values: &[u32]) {
     let slots = state.cells.len();
     for (row, &value) in state.hidden_ext.chunks_exact_mut(slots).zip(values) {
         row[slot] = value;
@@ -592,7 +617,7 @@ fn set_hidden_ext(state: &mut EngineState, slot: usize, values: &[u32]) {
 }
 
 /// Wraps a coordinate into `[0, g)`.
-fn wrap(v: f32, g: f32) -> f32 {
+pub(crate) fn wrap(v: f32, g: f32) -> f32 {
     let wrapped = v.rem_euclid(g);
     // rem_euclid can round up to exactly `g` for tiny negative inputs.
     if wrapped < g { wrapped } else { 0.0 }
