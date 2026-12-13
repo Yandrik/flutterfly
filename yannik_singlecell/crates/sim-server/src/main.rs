@@ -1125,7 +1125,7 @@ async fn main() -> Result<()> {
                 workers.insert(gpu_id, handle);
             }
 
-            let adapters = GpuContext::list_adapters()
+            let adapters: Vec<(usize, String)> = GpuContext::list_adapters()
                 .into_iter()
                 .map(|a| (a.index, a.name))
                 .collect();
@@ -1134,10 +1134,10 @@ async fn main() -> Result<()> {
                 checkpoints_dir.clone(),
                 eval_launcher,
                 network,
-                adapters,
+                adapters.clone(),
                 workers.clone(),
             ));
-            let tries = Arc::new(TriesManager::new(checkpoints_dir.clone(), workers.clone()));
+            let tries = Arc::new(TriesManager::new(checkpoints_dir.clone(), workers.clone(), adapters));
             let state = Arc::new(AppState {
                 workers,
                 gpu_order: gpu_indices.clone(),

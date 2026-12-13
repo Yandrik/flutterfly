@@ -10,8 +10,8 @@ import type {
   SweepStatus,
   TriesContinue,
   TriesDetail,
+  TriesList,
   TriesRequest,
-  TriesRun,
   VideoRequest,
   VideoStatus,
 } from "./protocol";
@@ -84,7 +84,6 @@ export const videoUrl = (name: string): string => `/api/videos/file/${encodeURIC
 
 // --- Random tries -------------------------------------------------------------------------------
 
-type TriesList = { runs: TriesRun[] };
 export const fetchTries = () => request<TriesList>("GET", "/api/tries");
 export const fetchTriesDetail = (id: string) =>
   request<TriesDetail>("GET", `/api/tries/${encodeURIComponent(id)}`, undefined, 30_000);

@@ -515,6 +515,18 @@ export interface TriesRun {
   warnings: string[];
 }
 
+export interface TriesGpu {
+  index: number;
+  name: string;
+  /** It runs a live world, which a run can pause. */
+  live: boolean;
+}
+
+export interface TriesList {
+  runs: TriesRun[];
+  gpus: TriesGpu[];
+}
+
 export interface TryResult {
   index: number;
   kind: TryKind;

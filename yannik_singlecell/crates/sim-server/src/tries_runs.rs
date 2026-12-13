@@ -156,9 +156,19 @@ pub struct RunDetail {
     pub by_kind: Vec<Value>,
 }
 
+/// A GPU of this machine that runs can use.
+#[derive(Clone, Debug, Serialize)]
+pub struct GpuChoice {
+    pub index: usize,
+    pub name: String,
+    /// It runs a live world, which a run can pause.
+    pub live: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct RunList {
     pub runs: Vec<RunEntry>,
+    pub gpus: Vec<GpuChoice>,
 }
 
 /// The run started from here that is running, or the last one that ran.
@@ -198,12 +208,18 @@ impl Job {
 pub struct TriesManager {
     checkpoints: PathBuf,
     workers: HashMap<usize, Arc<GpuWorkerHandle>>,
+    /// Every GPU of the machine, live world or not: a run opens its GPUs itself.
+    adapters: Vec<(usize, String)>,
     job: Mutex<Option<Job>>,
 }
 
 impl TriesManager {
-    pub fn new(checkpoints: PathBuf, workers: HashMap<usize, Arc<GpuWorkerHandle>>) -> Self {
-        Self { checkpoints, workers, job: Mutex::default() }
+    pub fn new(
+        checkpoints: PathBuf,
+        workers: HashMap<usize, Arc<GpuWorkerHandle>>,
+        adapters: Vec<(usize, String)>,
+    ) -> Self {
+        Self { checkpoints, workers, adapters, job: Mutex::default() }
     }
 
     fn root(&self) -> PathBuf {
@@ -220,14 +236,14 @@ impl TriesManager {
         self.workers.get(&gpu).with_context(|| format!("GPU {gpu} has no live world"))
     }
 
-    /// The GPUs to run on, sorted and without repeats; each must be one this server runs.
+    /// The GPUs to run on, sorted and without repeats; each must be a GPU of this machine.
     fn gpus(&self, gpus: Option<&[usize]>, source: usize) -> Result<Vec<usize>> {
         let mut gpus = gpus.map_or_else(|| vec![source], <[usize]>::to_vec);
         gpus.sort_unstable();
         gpus.dedup();
         ensure!(!gpus.is_empty(), "choose at least one GPU");
         for &gpu in &gpus {
-            self.worker(gpu)?;
+            ensure!(self.adapters.iter().any(|(i, _)| *i == gpu), "there is no GPU {gpu}");
         }
         Ok(gpus)
     }
@@ -519,7 +535,16 @@ impl TriesManager {
             runs.push(entry(j.id.clone(), None, 0, Some(j)));
         }
         runs.sort_by(|a, b| b.created_unix_ms.cmp(&a.created_unix_ms));
-        RunList { runs }
+        let gpus = self
+            .adapters
+            .iter()
+            .map(|(index, name)| GpuChoice {
+                index: *index,
+                name: name.clone(),
+                live: self.workers.contains_key(index),
+            })
+            .collect();
+        RunList { runs, gpus }
     }
 
     pub fn detail(&self, id: &str) -> Result<RunDetail> {

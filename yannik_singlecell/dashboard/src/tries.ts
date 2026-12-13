@@ -1,6 +1,6 @@
-import { continueTries, deleteTries, fetchGpus, fetchTries, fetchTriesDetail, startTries, stopTries } from "./api";
+import { continueTries, deleteTries, fetchTries, fetchTriesDetail, startTries, stopTries } from "./api";
 import { Segmented, Toggle } from "./controls";
-import type { Telemetry, TriesDetail, TriesRun, TryKind, TryResult } from "./protocol";
+import type { Telemetry, TriesDetail, TriesGpu, TriesList, TriesRun, TryKind, TryResult } from "./protocol";
 import { fmtInt, h, loadPref, savePref, setText } from "./util";
 
 const KINDS = [
@@ -133,7 +133,6 @@ export class TriesPanel {
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) void this.poll();
     });
-    void this.loadGpus();
     void this.poll();
   }
 
@@ -151,14 +150,13 @@ export class TriesPanel {
     return this.telemetry ? [this.telemetry.gpu_id] : [];
   }
 
-  private async loadGpus(): Promise<void> {
-    try {
-      const gpus = await fetchGpus();
-      this.available = gpus.map((g) => ({ id: g.gpu_id, name: g.name }));
+  /** Every GPU of the machine: a run does not need a live world on the GPUs it uses. */
+  private acceptList(list: TriesList): void {
+    if (Array.isArray(list.gpus)) {
+      this.available = list.gpus.map((g: TriesGpu) => ({ id: g.index, name: g.name }));
       this.paintGpus();
-    } catch {
-      // Shown again on the next poll.
     }
+    this.acceptRuns(list.runs);
   }
 
   private paintGpus(): void {
@@ -219,7 +217,7 @@ export class TriesPanel {
         workers_per_gpu: this.prefs.workers,
         pause_live: this.prefs.pauseLive,
       });
-      this.acceptRuns(list.runs);
+      this.acceptList(list);
       // The newest run is the one just started.
       const newest = list.runs[0];
       if (newest) this.select(newest.id);
@@ -231,9 +229,9 @@ export class TriesPanel {
     this.schedule();
   }
 
-  private async act(request: () => Promise<{ runs: TriesRun[] }>): Promise<void> {
+  private async act(request: () => Promise<TriesList>): Promise<void> {
     try {
-      this.acceptRuns((await request()).runs);
+      this.acceptList(await request());
     } catch (err) {
       this.handlers.onError(message(err));
     }
@@ -243,7 +241,7 @@ export class TriesPanel {
 
   private async poll(): Promise<void> {
     if (!document.hidden) {
-      await fetchTries().then((list) => this.acceptRuns(list.runs), () => undefined);
+      await fetchTries().then((list) => this.acceptList(list), () => undefined);
       await this.refreshDetail();
     }
     this.schedule();
