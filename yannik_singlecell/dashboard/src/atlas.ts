@@ -5,6 +5,7 @@ import { Segmented, Toggle } from "./controls";
 import { ColorScale, METRICS, isActive, type MetricKey } from "./metrics";
 import type { ArchiveEntry, ArchiveResponse, CheckpointInfo, GpuInfo } from "./protocol";
 import { Scatter } from "./scatter";
+import { SweepPanel } from "./sweep-panel";
 import { clamp, fmtCompact, fmtFixed, fmtInt, fmtSigned, h, loadPref, savePref, setText } from "./util";
 import { parseVlmVerdict, vlmPills } from "./vlm";
 
@@ -21,6 +22,7 @@ export interface AtlasActions extends Omit<PanelActions, "select" | "highlight">
   /** New archive contents arrived. */
   onArchive(activeCount: number): void;
   onError(message: string): void;
+  onInfo(message: string): void;
 }
 
 /** The Discovery Atlas view: scatter plot, its controls, hover card and side panel. */
@@ -144,14 +146,24 @@ export class Atlas {
       this.status,
       h("div", { class: "atlas-sync" }, this.auto.el, this.refreshButton),
     );
-    this.panel = new AtlasPanel(side, {
-      ...actions,
-      select: (id) => this.select(id),
-      highlight: (id) => this.scatter.setHovered(id),
+    const sweep = new SweepPanel({
+      onError: (message) => actions.onError(message),
+      onInfo: (message) => actions.onInfo(message),
+      // The first report can only arrive after this constructor, once the panel exists.
+      onSteer: () => this.panel.refreshSteering(),
     });
+    this.panel = new AtlasPanel(
+      side,
+      {
+        ...actions,
+        select: (id) => this.select(id),
+        highlight: (id) => this.scatter.setHovered(id),
+      },
+      sweep,
+    );
     this.empty.append(
       h("h2", {}, "No discoveries yet"),
-      h("p", {}, "Start a sweep on the GPU host, from the evaluator folder. Worlds appear here as the archive admits them."),
+      h("p", {}, "Start a sweep in the Sweep tab, or on the GPU host from the evaluator folder. Worlds appear here as the archive admits them."),
       this.sweepCommand,
     );
     this.setGpu([], null, "idle");
@@ -174,6 +186,7 @@ export class Atlas {
     this.hover(null, 0, 0);
     this.layout();
     this.scatter.setActive(visible);
+    this.panel.setVisible(visible);
     if (visible && this.auto.current) void this.poll();
   }
 

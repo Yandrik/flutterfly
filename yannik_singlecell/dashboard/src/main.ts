@@ -134,6 +134,7 @@ const atlas = new Atlas(byId("atlas"), {
     if (mode === "atlas") void refreshCheckpoints(false);
   },
   onError: (message) => toasts.show("error", message),
+  onInfo: (message) => toasts.show("info", message),
 });
 
 // --- Server events ------------------------------------------------------------------------------

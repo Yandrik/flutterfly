@@ -22,6 +22,13 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from .embedder import Embedder, TargetBank, calibrate_target_score, l2_normalize, score_against_target
+from .steering import (
+    DEFAULT_OBJECTIVE,
+    OE_MERIT_SCALE,
+    ORGANISM_MERIT_WEIGHT,
+    Objective,
+    population_fit,
+)
 from .symmetry import BACKGROUND, compute_bilateral_symmetry
 
 log = logging.getLogger(__name__)
@@ -31,8 +38,6 @@ SCORING_VERSION = 2
 TARGET_NAME = "synthetic_voronoi_butterfly"
 GENOME_BANK = "genome_bank.flgb"
 
-OE_MERIT_SCALE = 1.8
-ORGANISM_MERIT_WEIGHT = 0.60
 MIN_SIGMA = 0.02
 #: `target_z` of runs without a tracked organism: there is no crop to compare with a butterfly, so
 #: they rank below every run that has one and can only compete on novelty and `oe_score`.
@@ -69,15 +74,10 @@ def entry_rank_key(entry: ArchiveEntry | Mapping[str, object]) -> tuple[float, f
     """Shared ranking key across sweep, hero, VLM judge and report.
 
     Unifies Stage-1 organism isolation and Stage-2 butterfly score so an isolated organism beats
-    zero-score soup and ties break consistently.
+    zero-score soup and ties break consistently. A sweep with another objective ranks with
+    `Objective.rank_key` instead.
     """
-    if isinstance(entry, Mapping):
-        bf = float(entry.get("butterfly_score", 0.0) or 0.0)
-        org = float(entry.get("organism_score", 0.0) or 0.0)
-        oe = float(entry.get("oe_score", 0.0) or 0.0)
-    else:
-        bf, org, oe = entry.butterfly_score, entry.organism_score, entry.oe_score
-    return (bf + ORGANISM_MERIT_WEIGHT * org, bf, org, oe)
+    return DEFAULT_OBJECTIVE.rank_key(entry)
 
 
 def now_ms() -> int:
@@ -185,8 +185,15 @@ class Archive:
         embedder_model: str,
         novelty_threshold: float = 0.08,
         min_seed_entries: int = 4,
+        objective: Objective = DEFAULT_OBJECTIVE,
     ):
         self.directory = Path(directory)
+        #: What admission and the elites are judged by. A running sweep may replace both.
+        self.objective = objective
+        #: Manual bonus per `exp_id`, added to merit and selection score.
+        self.boosts: Mapping[str, float] = {}
+        #: Live population to breed towards; scales merit and selection score by the distance.
+        self.pop_goal: int | None = None
         self.embedder_model = embedder_model
         self.novelty_threshold = novelty_threshold
         self.min_seed_entries = min_seed_entries
@@ -375,6 +382,33 @@ class Archive:
 
     # -- admission -------------------------------------------------------------------------------
 
+    def selection_of(self, entry: ArchiveEntry) -> float:
+        """Fitness for parent selection under the current objective and manual boosts."""
+        return self._steered(entry, self.objective.selection_score(entry))
+
+    def merit_of(self, entry: ArchiveEntry) -> float:
+        """Niche merit under the current objective and manual boosts."""
+        return self._steered(entry, self.objective.merit(entry))
+
+    def rank_key(self, entry: ArchiveEntry) -> tuple[float, ...]:
+        key = self.objective.rank_key(entry)
+        return (self._steered(entry, key[0]), *key[1:])
+
+    def _steered(self, entry: ArchiveEntry, score: float) -> float:
+        fit = population_fit(entry.live_count, self.pop_goal)
+        return score * fit + self.boosts.get(entry.exp_id, 0.0)
+
+    def record_out_of_range(self) -> None:
+        """Counts a run that ended outside the steered population range."""
+        self.total_evaluated += 1
+
+    def retire(self, exp_ids: frozenset[str] | set[str]) -> list[str]:
+        """Retires the given active entries by hand. Returns the ones that changed."""
+        changed = [e for e in self.entries if e.status == "active" and e.exp_id in exp_ids]
+        for entry in changed:
+            entry.status = "retired"
+        return [e.exp_id for e in changed]
+
     def active(self) -> list[ArchiveEntry]:
         return [e for e in self.entries if e.status == "active"]
 
@@ -408,7 +442,7 @@ class Archive:
             reason = "seed"
         elif distance > self.novelty_threshold:
             reason = "novel"
-        elif entry.merit > nearest.merit:
+        elif self.merit_of(entry) > self.merit_of(nearest):
             reason = "replaced"
             nearest.status = "retired"
             replaced = nearest.exp_id
@@ -449,6 +483,7 @@ class Archive:
                 "target_name": TARGET_NAME,
                 "embedder_model": self.embedder_model,
                 "calibration": self.calibration,
+                "objective": asdict(self.objective),
                 "total_evaluated": self.total_evaluated,
                 "total_early_stopped": self.total_early_stopped,
                 "total_admitted": self.total_admitted,

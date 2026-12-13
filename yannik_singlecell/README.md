@@ -170,6 +170,21 @@ Key `sweep` sizing & override flags (all default to the `512²` / `80k–250k` s
 ./start_flutterfly.sh --tag wings --neurons 64                           # view it
 ```
 
+#### Sweeps from the dashboard
+
+The Discovery Atlas has a **Sweep** tab that starts, stops and steers sweeps on the archive the server shows. A sweep started there is the same process as `./run_eval.sh`, with the server's own `sim-server` binary and network size; one started in a terminal on the same archive can be steered there too.
+
+- **New sweep**: trials, GPUs, workers per GPU, world size preset, `--fast`, and whether the live worlds on those GPUs pause meanwhile. *Stop* ends it like Ctrl-C; it can be continued later.
+- **Steering** is saved as `steer.json` in the archive folder and read before every trial, so it applies to trials that start from then on and to later sweeps:
+  - *Optimize for*: `butterfly` (the default), `organism`, `open_ended`, or custom weights. `selection = butterfly·B + organism·O` chooses parents, `merit = max(selection, oe·OE)` decides who holds a niche. A CLI sweep takes `--objective NAME`; an objective in `steer.json` wins.
+  - *Resources*: 0 (almost no nutrients) to 100 (abundant) pins `ambient_energy` and `oasis_power` on a log scale; 50 is the simulator default.
+  - *Live population*: a minimum and maximum (worlds ending outside are not archived) and a goal (merit halves at ½× or 2× the goal).
+  - *Exploration* and *mutation strength* of the search.
+  - Per world, in the Inspector: **Breed From This** (mutations descend only from the pinned worlds), **Boost** (bonus on its merit) and **Ban** (retires it; permanent).
+- Anyone who can reach the server can run and steer sweeps, like the rest of the dashboard.
+
+Changing the objective does not bring back worlds that were retired under the previous one; use a new `--tag` for a clean comparison.
+
 ### 4. Direct Headless Trials & Video Export
 
 ```sh

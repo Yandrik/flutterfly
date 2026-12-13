@@ -417,3 +417,44 @@ button.accent:hover:enabled { background: rgb(242 199 127 / 0.24); border-color:
   .viewer figure { order: -1; flex-basis: 100%; }
   .viewer img { width: min(100vw - 32px, (100vh - 170px) * var(--ratio, 1)); }
 }
+
+/* --- Sweep tab and steering -------------------------------------------------------------------- */
+.badge-live { background: rgb(88 201 139 / 0.18); color: var(--good); }
+.sweep { display: grid; gap: 18px; align-content: start; }
+.sweep-section { display: grid; gap: 10px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.sweep-section + .sweep-section { padding-top: 16px; border-top: 1px solid var(--line); }
+.sweep-section h3 { font-size: 13px; font-weight: 600; }
+.sweep-section h4 { margin: 6px 0 0; font-size: 12px; font-weight: 600; color: var(--ink-2); }
+.sweep-section:disabled { opacity: 0.6; }
+.sweep-section summary { cursor: pointer; font-weight: 600; }
+.sweep-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.sweep-headline { font-weight: 600; }
+.sweep-head button { min-height: 28px; }
+.sweep progress { width: 100%; height: 4px; border: 0; border-radius: 2px; background: rgb(255 255 255 / 0.13); accent-color: var(--lamp); }
+.sweep progress::-webkit-progress-bar { border-radius: 2px; background: rgb(255 255 255 / 0.13); }
+.sweep progress::-webkit-progress-value { border-radius: 2px; background: var(--lamp); }
+.sweep progress::-moz-progress-bar { border-radius: 2px; background: var(--lamp); }
+.sweep .segmented { flex-wrap: wrap; }
+.sweep-chips { display: grid; gap: 10px; }
+.chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+button.chip { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; padding: 0 8px; font: 11px var(--mono); }
+.sweep-log {
+  max-height: 260px;
+  margin: 0;
+  padding: 10px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font: 11px/1.5 var(--mono);
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.steer-entry { display: flex; gap: 8px; align-items: stretch; }
+.steer-entry > button { white-space: nowrap; }
+.steer-entry > button:first-child { flex: 1; }
+.steer-boost-box { display: inline-flex; align-items: center; gap: 4px; }
+.steer-boost-box button { min-width: 30px; padding: 0; }
+.steer-boost { min-width: 78px; text-align: center; font: 12px var(--mono); color: var(--ink-3); }
+.steer-boost.is-set { color: var(--lamp); }
+button.danger { border-color: var(--bad); color: var(--bad); }

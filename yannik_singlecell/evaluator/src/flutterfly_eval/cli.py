@@ -19,6 +19,7 @@ from .search_space import (
     parse_override,
 )
 from .sim import _REPO, DEFAULT_SIM_SERVER, SimError, SimServer
+from .steering import OBJECTIVES
 
 
 def _gpu_list(text: str) -> list[int]:
@@ -149,6 +150,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--novelty-threshold", type=float, default=0.08, help="cosine distance of a new niche"
     )
     sweep.add_argument("--seed", type=int, default=0, help="seed of the search itself")
+    sweep.add_argument(
+        "--objective",
+        choices=tuple(OBJECTIVES),
+        default="butterfly",
+        help="what to optimize; an objective in the archive's steer.json takes precedence",
+    )
     sweep.add_argument("--min-persistence", type=_positive, default=3)
     sweep.add_argument("--min-lineage-purity", type=float, default=0.45)
     sweep.add_argument("--max-void-ratio", type=float, default=0.20)
@@ -318,6 +325,7 @@ def _sweep(args: argparse.Namespace) -> int:
         novelty_threshold=args.novelty_threshold,
         roi=roi,
         search_space=search_space,
+        objective=OBJECTIVES[args.objective],
     )
     # A plain `kill` should also stop the simulations and clean the work directory.
     signal.signal(signal.SIGTERM, signal.default_int_handler)

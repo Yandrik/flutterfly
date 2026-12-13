@@ -1,0 +1,621 @@
+import { fetchSweep, putSteer, startSweep, stopSweep } from "./api";
+import { Segmented, Slider, Toggle } from "./controls";
+import type { ObjectiveSpec, Steer, SweepRequest, SweepStatus } from "./protocol";
+import { clamp, fmtCompact, fmtInt, h, loadPref, savePref, setText } from "./util";
+
+const POLL_SHOWN_MS = 2000;
+const POLL_HIDDEN_MS = 15_000;
+/** Edits are sent this long after the last one, so a dragged slider is one request. */
+const PUSH_DELAY_MS = 450;
+const BOOST_STEP = 0.25;
+const MAX_BOOST = 5;
+
+type Weights = Required<Omit<ObjectiveSpec, "name">>;
+type ObjectiveName = "butterfly" | "organism" | "open_ended" | "custom";
+
+/** Mirrors `OBJECTIVES` in the evaluator's `steering.py`. */
+const OBJECTIVES: Record<Exclude<ObjectiveName, "custom">, Weights> = {
+  butterfly: { butterfly: 1, organism: 0.6, oe: 1.8, oe_share: 0.4 },
+  organism: { butterfly: 0, organism: 1, oe: 1.8, oe_share: 0.4 },
+  open_ended: { butterfly: 0, organism: 0.3, oe: 3, oe_share: 0.8 },
+};
+const DEFAULT_EXPLORE = 0.2;
+const DEFAULT_MUTATION = 0.15;
+const DEFAULT_RESOURCES = 50;
+
+const emptySteer = (): Steer => ({
+  objective: null,
+  parents: [],
+  boost: {},
+  ban: [],
+  explore_fraction: null,
+  mutation_strength: null,
+  resources: null,
+  pop_min: null,
+  pop_max: null,
+  pop_goal: null,
+});
+
+interface LaunchPrefs {
+  trials: number;
+  workers: number;
+  world: string;
+  fast: boolean;
+  pause: boolean;
+  gpus: number[] | null;
+}
+
+export interface SweepActions {
+  onError(message: string): void;
+  onInfo(message: string): void;
+  /** The steering of an archive entry changed, or the sweep status first arrived. */
+  onSteer(): void;
+}
+
+export interface EntrySteer {
+  pinned: boolean;
+  boost: number;
+  banned: boolean;
+}
+
+/** The atlas panel's Sweep tab: starts and stops sweeps and steers what they breed. */
+export class SweepPanel {
+  readonly el = h("div", {
+    id: "panel-sweep",
+    class: "panel-body sweep",
+    role: "tabpanel",
+    "aria-labelledby": "tab-sweep",
+    hidden: true,
+  });
+  /** Shown on the tab while a sweep runs. */
+  readonly badge = h("span", { class: "badge badge-live", hidden: true });
+
+  private status: SweepStatus | null = null;
+  private steer = emptySteer();
+  private shown = false;
+  private visible = false;
+  private timer: number | undefined;
+  private pushTimer: number | undefined;
+  private pushing = false;
+  private loading = false;
+  private busy = false;
+
+  private readonly headline = h("p", { class: "sweep-headline", role: "status" }, "Loading…");
+  private readonly detail = h("p", { class: "panel-note" });
+  private readonly bar = h("progress", { max: 1, value: 0, hidden: true });
+  private readonly stopButton = h("button", { type: "button" }, "Stop");
+  private readonly startButton = h("button", { type: "button", class: "primary" }, "Start Sweep");
+
+  private readonly launchBox: HTMLElement;
+  private readonly launchNote = h("p", { class: "panel-note" });
+  private readonly trials = h("input", { type: "number", min: 1, max: 1_000_000, step: 1 });
+  private readonly workers = h("input", { type: "number", min: 1, max: 16, step: 1 });
+  private readonly world = h("select", { "aria-label": "World size" });
+  private readonly gpuPills = h("div", { class: "segmented", role: "group", "aria-label": "Sweep GPUs" });
+  private readonly fast: Toggle;
+  private readonly pause: Toggle;
+  private gpus: Set<number> | null;
+
+  private readonly steerBox: HTMLFieldSetElement;
+  private readonly objective: Segmented<ObjectiveName>;
+  private readonly weights: Record<keyof Weights, Slider>;
+  private readonly pinResources: Toggle;
+  private readonly resources: Slider;
+  private readonly explore: Slider;
+  private readonly mutation: Slider;
+  private readonly pop: Record<"pop_min" | "pop_max" | "pop_goal", HTMLInputElement>;
+  private readonly chips = h("div", { class: "sweep-chips" });
+  private readonly resetButton = h("button", { type: "button" }, "Reset Steering");
+  private readonly log = h("pre", { class: "sweep-log", tabIndex: 0, "aria-label": "Sweep log" });
+
+  constructor(private readonly actions: SweepActions) {
+    const prefs = loadPref<LaunchPrefs>("sweep.launch", {
+      trials: 300,
+      workers: 1,
+      world: "",
+      fast: false,
+      pause: true,
+      gpus: null,
+    });
+    this.trials.valueAsNumber = prefs.trials;
+    this.workers.valueAsNumber = prefs.workers;
+    this.world.dataset.wanted = prefs.world;
+    this.gpus = prefs.gpus ? new Set(prefs.gpus) : null;
+    this.fast = new Toggle("Fast trials (800 ticks)", prefs.fast, () => this.saveLaunch());
+    this.pause = new Toggle("Pause live worlds on those GPUs", prefs.pause, () => this.saveLaunch());
+    for (const el of [this.trials, this.workers, this.world]) {
+      el.addEventListener("change", () => this.saveLaunch());
+    }
+    this.startButton.addEventListener("click", () => void this.start());
+    this.stopButton.addEventListener("click", () => void this.stop());
+
+    this.launchBox = h(
+      "div",
+      { class: "sweep-section" },
+      h("h3", {}, "New sweep"),
+      h("div", { class: "row" }, field("Trials", this.trials), field("Workers per GPU", this.workers)),
+      h("div", { class: "field" }, h("span", { class: "field-label" }, "GPUs"), this.gpuPills),
+      field("World size", this.world),
+      this.fast.el,
+      this.pause.el,
+      this.startButton,
+      this.launchNote,
+    );
+
+    // --- Steering ---
+    const slider = (
+      label: string,
+      min: number,
+      max: number,
+      step: number,
+      value: number,
+      onInput: (v: number) => void,
+      format?: (v: number) => string,
+    ) => new Slider({ label, min, max, step, value, onInput, format });
+    const weight = (key: keyof Weights, label: string, max: number) =>
+      slider(label, 0, max, 0.05, OBJECTIVES.butterfly[key], () => this.customObjective(), key === "oe_share" ? percent : undefined);
+    this.objective = new Segmented<ObjectiveName>(
+      "Optimize for",
+      [
+        ["butterfly", "Butterfly"],
+        ["organism", "Organism"],
+        ["open_ended", "Open-ended"],
+        ["custom", "Custom"],
+      ],
+      "butterfly",
+      (name) => {
+        if (name === "custom") this.customObjective();
+        else {
+          this.showWeights(OBJECTIVES[name]);
+          this.edit({ objective: { name } });
+        }
+      },
+    );
+    this.weights = {
+      butterfly: weight("butterfly", "Butterfly likeness", 2),
+      organism: weight("organism", "Organism quality", 2),
+      oe: weight("oe", "Open-endedness (niche merit)", 5),
+      oe_share: weight("oe_share", "Parents chosen by open-endedness", 1),
+    };
+    this.pinResources = new Toggle("Set resource level", false, (on) => {
+      this.resources.disabled = !on;
+      this.edit({ resources: on ? this.resources.current : null });
+    });
+    this.resources = slider(
+      "Resources (scarce → abundant)",
+      0,
+      100,
+      1,
+      DEFAULT_RESOURCES,
+      (v) => this.edit({ resources: this.pinResources.current ? v : null }),
+      (v) => `${v.toFixed(0)}${v <= 15 ? " · scarce" : v >= 85 ? " · abundant" : ""}`,
+    );
+    this.resources.disabled = true;
+    this.explore = slider("Exploration (random worlds)", 0, 1, 0.05, DEFAULT_EXPLORE, (v) => this.edit({ explore_fraction: v }), percent);
+    this.mutation = slider("Mutation strength", 0.05, 0.6, 0.01, DEFAULT_MUTATION, (v) => this.edit({ mutation_strength: v }));
+    const popInput = (key: "pop_min" | "pop_max" | "pop_goal") => {
+      const input = h("input", { type: "number", min: 0, step: 1000, placeholder: "off" });
+      input.addEventListener("change", () => {
+        const value = input.value.trim() === "" ? null : Math.max(0, Math.round(input.valueAsNumber));
+        this.edit({ [key]: Number.isFinite(value) && value !== 0 ? value : null });
+      });
+      return input;
+    };
+    this.pop = { pop_min: popInput("pop_min"), pop_max: popInput("pop_max"), pop_goal: popInput("pop_goal") };
+    this.resetButton.addEventListener("click", () => {
+      window.clearTimeout(this.pushTimer);
+      this.steer = emptySteer();
+      this.paintSteer(true);
+      this.actions.onSteer();
+      void this.push();
+    });
+    this.steerBox = h(
+      "fieldset",
+      { class: "sweep-section" },
+      h("h3", {}, "Steering"),
+      h("p", { class: "panel-note" }, "Applies to every trial that starts from now on, and to the next sweep."),
+      this.objective.el,
+      ...Object.values(this.weights).map((s) => s.el),
+      h("h4", {}, "Environment"),
+      this.pinResources.el,
+      this.resources.el,
+      h("h4", {}, "Live population at the end of a trial"),
+      h(
+        "div",
+        { class: "row" },
+        field("Minimum", this.pop.pop_min),
+        field("Maximum", this.pop.pop_max),
+        field("Goal", this.pop.pop_goal),
+      ),
+      h("p", { class: "panel-note" }, "Worlds outside minimum and maximum are not archived. A goal lowers the merit of worlds far from it (half at ½× or 2×)."),
+      h("h4", {}, "Search"),
+      this.explore.el,
+      this.mutation.el,
+      this.chips,
+      this.resetButton,
+    );
+
+    this.el.append(
+      h(
+        "div",
+        { class: "sweep-section" },
+        h("div", { class: "sweep-head" }, this.headline, this.stopButton),
+        this.bar,
+        this.detail,
+      ),
+      this.launchBox,
+      this.steerBox,
+      h("details", { class: "sweep-section" }, h("summary", {}, "Log"), this.log),
+    );
+    this.paint();
+    void this.poll();
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) void this.poll();
+    });
+  }
+
+  // --- State in ---------------------------------------------------------------------------------
+
+  /** `shown`: the Sweep tab is the open one. `visible`: the atlas is on screen. */
+  setShown(shown: boolean, visible = this.visible): void {
+    const before = this.shown && this.visible;
+    this.shown = shown;
+    this.visible = visible;
+    if (shown && visible && !before) void this.poll();
+  }
+
+  get canControl(): boolean {
+    return this.status !== null;
+  }
+
+  entry(id: string): EntrySteer {
+    return {
+      pinned: this.steer.parents.includes(id),
+      boost: this.steer.boost[id] ?? 0,
+      banned: this.steer.ban.includes(id),
+    };
+  }
+
+  togglePin(id: string): void {
+    const parents = this.steer.parents.filter((p) => p !== id);
+    if (parents.length === this.steer.parents.length) parents.push(id);
+    this.edit({ parents });
+  }
+
+  addBoost(id: string, delta: number): void {
+    const boost = { ...this.steer.boost };
+    const value = clamp(Math.round(((boost[id] ?? 0) + delta) * 100) / 100, -MAX_BOOST, MAX_BOOST);
+    if (value === 0) delete boost[id];
+    else boost[id] = value;
+    this.edit({ boost });
+  }
+
+  /** Retires the entry in the running or the next sweep. */
+  ban(id: string, on: boolean): void {
+    const ban = this.steer.ban.filter((b) => b !== id);
+    if (on) ban.push(id);
+    this.edit({ ban, parents: on ? this.steer.parents.filter((p) => p !== id) : this.steer.parents });
+  }
+
+  // --- Server -----------------------------------------------------------------------------------
+
+  private async poll(): Promise<void> {
+    window.clearTimeout(this.timer);
+    if (!document.hidden) await this.load();
+    window.clearTimeout(this.timer);
+    this.timer = window.setTimeout(
+      () => void this.poll(),
+      this.shown && this.visible ? POLL_SHOWN_MS : POLL_HIDDEN_MS,
+    );
+  }
+
+  private async load(): Promise<void> {
+    if (this.loading) return;
+    this.loading = true;
+    try {
+      this.take(await fetchSweep());
+    } catch (err) {
+      console.warn("Sweep status failed", err);
+      if (!this.status) setText(this.headline, "The sweep status is not loading right now.");
+    } finally {
+      this.loading = false;
+    }
+  }
+
+  private take(status: SweepStatus): void {
+    const could = this.canControl;
+    this.status = status;
+    // A local edit that is not sent yet outranks what the server still has.
+    const editing = this.pushTimer !== undefined || this.pushing;
+    if (!editing) {
+      const next = { ...emptySteer(), ...status.steer };
+      const changed = JSON.stringify(next) !== JSON.stringify(this.steer);
+      this.steer = next;
+      if (changed) {
+        this.paintSteer(false);
+        this.actions.onSteer();
+      }
+    }
+    if (could !== this.canControl) this.actions.onSteer();
+    this.paint();
+  }
+
+  private edit(change: Partial<Steer>): void {
+    this.steer = { ...this.steer, ...change };
+    this.paintChips();
+    this.actions.onSteer();
+    window.clearTimeout(this.pushTimer);
+    this.pushTimer = window.setTimeout(() => void this.push(), PUSH_DELAY_MS);
+  }
+
+  private async push(): Promise<void> {
+    this.pushTimer = undefined;
+    if (this.pushing) {
+      // The request in flight carries an older state; send again once it is back.
+      this.pushTimer = window.setTimeout(() => void this.push(), PUSH_DELAY_MS);
+      return;
+    }
+    this.pushing = true;
+    const sent = JSON.stringify(this.steer);
+    try {
+      const status = await putSteer(this.steer);
+      this.pushing = false;
+      if (this.pushTimer === undefined && sent === JSON.stringify(this.steer)) this.take(status);
+    } catch (err) {
+      this.pushing = false;
+      this.actions.onError(`Steering was not saved: ${message(err)}`);
+      // Fall back to what the server has, unless the user is already editing again.
+      if (this.pushTimer === undefined) await this.load();
+    }
+  }
+
+  private async start(): Promise<void> {
+    const gpus = [...(this.gpus ?? [])].filter((g) => this.status?.gpus.some((a) => a.index === g));
+    const request: SweepRequest = {
+      trials: Math.round(this.trials.valueAsNumber),
+      gpus,
+      workers_per_gpu: Math.round(this.workers.valueAsNumber),
+      fast: this.fast.current,
+      world: this.world.value || null,
+      pause_live: this.pause.current,
+    };
+    if (!(request.trials >= 1) || !(request.workers_per_gpu >= 1)) {
+      this.actions.onError("Trials and workers per GPU must be at least 1.");
+      return;
+    }
+    if (!gpus.length) {
+      this.actions.onError("Choose at least one GPU for the sweep.");
+      return;
+    }
+    await this.run(async () => {
+      // Steering edits still on their way must reach the file before the first proposal.
+      if (this.pushTimer !== undefined) {
+        window.clearTimeout(this.pushTimer);
+        await this.push();
+      }
+      this.take(await startSweep(request));
+      this.actions.onInfo(`Sweep started: ${fmtInt(request.trials)} trials on GPU ${gpus.join(", ")}.`);
+    });
+  }
+
+  private async stop(): Promise<void> {
+    const force = this.status?.stopping === true;
+    await this.run(async () => this.take(await stopSweep(force)));
+  }
+
+  private async run(job: () => Promise<void>): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    this.paint();
+    try {
+      await job();
+    } catch (err) {
+      this.actions.onError(message(err));
+      await this.load();
+    } finally {
+      this.busy = false;
+      this.paint();
+    }
+  }
+
+  // --- Painting ---------------------------------------------------------------------------------
+
+  private saveLaunch(): void {
+    const prefs: LaunchPrefs = {
+      trials: this.trials.valueAsNumber || 300,
+      workers: this.workers.valueAsNumber || 1,
+      world: this.world.value,
+      fast: this.fast.current,
+      pause: this.pause.current,
+      gpus: this.gpus ? [...this.gpus] : null,
+    };
+    savePref("sweep.launch", prefs);
+  }
+
+  private customObjective(): void {
+    this.objective.release();
+    this.objective.sync("custom");
+    const { butterfly, organism, oe, oe_share } = this.weights;
+    this.edit({
+      objective: {
+        name: "custom",
+        butterfly: butterfly.current,
+        organism: organism.current,
+        oe: oe.current,
+        oe_share: oe_share.current,
+      },
+    });
+  }
+
+  private showWeights(weights: Weights): void {
+    for (const key of Object.keys(this.weights) as (keyof Weights)[]) {
+      this.weights[key].release();
+      this.weights[key].sync(weights[key]);
+    }
+  }
+
+  /** Brings every steering control in line with `this.steer`. `force` also overrides fresh edits. */
+  private paintSteer(force: boolean): void {
+    const { steer } = this;
+    const set = <T>(control: { release(): void; sync(v: T): void }, value: T) => {
+      if (force) control.release();
+      control.sync(value);
+    };
+    const spec = steer.objective;
+    const name = (spec && spec.name in OBJECTIVES ? spec.name : spec ? "custom" : "butterfly") as ObjectiveName;
+    const base = OBJECTIVES[name === "custom" ? "butterfly" : name];
+    set(this.objective, name);
+    for (const key of Object.keys(this.weights) as (keyof Weights)[]) {
+      set(this.weights[key], spec?.[key] ?? base[key]);
+    }
+    set(this.pinResources, steer.resources !== null);
+    set(this.resources, steer.resources ?? DEFAULT_RESOURCES);
+    this.resources.disabled = steer.resources === null;
+    set(this.explore, steer.explore_fraction ?? DEFAULT_EXPLORE);
+    set(this.mutation, steer.mutation_strength ?? DEFAULT_MUTATION);
+    for (const key of Object.keys(this.pop) as (keyof typeof this.pop)[]) {
+      const input = this.pop[key];
+      if (force || document.activeElement !== input) input.value = steer[key] === null ? "" : String(steer[key]);
+    }
+    this.paintChips();
+  }
+
+  private paintChips(): void {
+    const { parents, boost, ban } = this.steer;
+    const chip = (label: string, title: string, remove: () => void) => {
+      const button = h("button", { type: "button", class: "chip", title }, label, h("span", { "aria-hidden": "true" }, "×"));
+      button.addEventListener("click", remove);
+      return button;
+    };
+    const group = (title: string, chips: HTMLElement[]) =>
+      chips.length ? [h("div", { class: "field" }, h("span", { class: "field-label" }, title), h("div", { class: "chip-row" }, ...chips))] : [];
+    this.chips.replaceChildren(
+      ...group(
+        "Breeding only from",
+        parents.map((id) => chip(id, `Stop breeding from ${id}`, () => this.togglePin(id))),
+      ),
+      ...group(
+        "Boosted",
+        Object.entries(boost).map(([id, value]) =>
+          chip(`${id} ${value > 0 ? "+" : "−"}${Math.abs(value).toFixed(2)}`, `Remove the boost of ${id}`, () =>
+            this.addBoost(id, -value),
+          ),
+        ),
+      ),
+      ...group(
+        "Banned (retired by the sweep)",
+        ban.map((id) => chip(id, `Remove ${id} from the ban list`, () => this.ban(id, false))),
+      ),
+    );
+    this.chips.hidden = this.chips.childElementCount === 0;
+  }
+
+  private paint(): void {
+    const s = this.status;
+    const p = s?.progress ?? null;
+    const active = s !== null && (s.running || s.external);
+    const controllable = this.canControl;
+
+    let headline = "Loading…";
+    let detail = "";
+    if (s) {
+      if (active && p?.state === "running") {
+        headline = `${fmtInt(p.finished)} of ${fmtInt(p.trials)} trials done`;
+        const parts = [`${p.running.length} running`];
+        if (p.failed) parts.push(`${fmtInt(p.failed)} failed`);
+        if (p.out_of_range) parts.push(`${fmtInt(p.out_of_range)} outside the population range`);
+        if (p.objective) parts.push(`optimizing ${p.objective.name.replace("_", "-")}`);
+        if (p.running.length) parts.push(p.running.map((t) => `${t.exp_id} on GPU ${t.gpu}`).join(", "));
+        detail = parts.join(" · ");
+      } else if (s.running) headline = s.stopping ? "Stopping…" : "Starting: loading models…";
+      else if (s.ended) {
+        headline =
+          s.exit_code === 0 ? "The last sweep finished." : s.exit_code === 130 ? "The last sweep was stopped." : "The last sweep failed.";
+        if (s.exit_code !== 0 && s.exit_code !== 130) detail = "See the log below.";
+      } else headline = "No sweep is running.";
+      if (s.stopping && p?.state === "running") detail = `Stopping… ${detail}`;
+      if (s.external) detail = `Started from a terminal: it can be steered here, but not stopped. ${detail}`;
+    }
+    setText(this.headline, headline);
+    setText(this.detail, detail);
+    this.detail.hidden = detail === "";
+    this.bar.hidden = !(active && p?.state === "running");
+    if (p) {
+      this.bar.max = Math.max(1, p.trials);
+      this.bar.value = p.finished;
+    }
+    this.badge.hidden = !active;
+    setText(this.badge, active && p?.state === "running" ? `${p.finished}/${fmtCompact(p.trials)}` : "…");
+
+    this.stopButton.hidden = !s?.running || !controllable;
+    this.stopButton.disabled = this.busy;
+    setText(this.stopButton, s?.stopping ? "Kill" : "Stop");
+    this.stopButton.title = s?.stopping
+      ? "End the sweep at once, without its bookkeeping"
+      : "Let the sweep stop its trials and exit. It can be continued later.";
+
+    this.launchBox.hidden = !s || active;
+    this.startButton.disabled = this.busy || !controllable || !s?.available;
+    setText(
+      this.launchNote,
+      !s
+        ? ""
+        : !s.available
+          ? "This server cannot start sweeps: run_eval.sh was not found next to it. Sweeps started in a terminal can still be steered here."
+          : "Continues the archive shown here. Trials appear in the atlas as they are admitted.",
+    );
+    this.steerBox.disabled = !controllable;
+    if (s) this.paintLaunch(s);
+
+    const log = this.log;
+    const text = s?.log.join("\n") ?? "";
+    if (log.textContent !== text) {
+      const pinned = log.scrollTop + log.clientHeight >= log.scrollHeight - 8;
+      log.textContent = text;
+      if (pinned) log.scrollTop = log.scrollHeight;
+    }
+  }
+
+  private paintLaunch(s: SweepStatus): void {
+    const key = s.gpus.map((g) => `${g.index}:${g.name}`).join("|");
+    if (this.gpuPills.dataset.key !== key) {
+      this.gpuPills.dataset.key = key;
+      // First visit: the GPUs with a live world, which are the ones this dashboard shows.
+      this.gpus ??= new Set((s.gpus.some((g) => g.live) ? s.gpus.filter((g) => g.live) : s.gpus.slice(0, 1)).map((g) => g.index));
+      this.gpuPills.replaceChildren(
+        ...s.gpus.map((g) => {
+          const pill = h("button", { type: "button", "data-gpu": g.index, title: g.name }, `GPU ${g.index}`);
+          pill.addEventListener("click", () => {
+            if (!this.gpus?.delete(g.index)) this.gpus?.add(g.index);
+            this.saveLaunch();
+            this.paintLaunch(s);
+          });
+          return pill;
+        }),
+      );
+    }
+    for (const pill of this.gpuPills.querySelectorAll("button")) {
+      pill.setAttribute("aria-pressed", String(this.gpus?.has(Number(pill.dataset.gpu)) ?? false));
+    }
+    const worlds = s.worlds.join();
+    if (this.world.dataset.key !== worlds) {
+      this.world.dataset.key = worlds;
+      const wanted = this.world.dataset.wanted ?? this.world.value;
+      this.world.replaceChildren(
+        h("option", { value: "" }, "Small (30k–90k cells, 512²)"),
+        ...s.worlds.map((w) => h("option", { value: w }, w.replace("-big", ", larger grid").replace(/^(\d+)([km])/, (_, n, u) => `${n}${u.toUpperCase()} cells`))),
+      );
+      this.world.value = s.worlds.includes(wanted) ? wanted : "";
+      delete this.world.dataset.wanted;
+    }
+  }
+}
+
+const percent = (v: number): string => `${Math.round(v * 100)}%`;
+const message = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+function field(label: string, control: HTMLElement): HTMLElement {
+  return h("label", { class: "field" }, h("span", { class: "field-label" }, label), control);
+}
+
+export { BOOST_STEP };

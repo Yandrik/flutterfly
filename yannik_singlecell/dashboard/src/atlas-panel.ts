@@ -3,12 +3,14 @@ import type { LinkState } from "./connection";
 import { Segmented, Toggle } from "./controls";
 import { METRICS, isActive, rankValue, type ColorScale, type MetricKey } from "./metrics";
 import type { ArchiveEntry, ArchiveRoiSummary, CheckpointInfo, GpuInfo } from "./protocol";
+import { BOOST_STEP, type SweepPanel } from "./sweep-panel";
 import { fmtCompact, fmtFixed, fmtInt, fmtSigned, h, loadPref, savePref, setText } from "./util";
 import { openViewer } from "./viewer";
 import { parseVlmVerdict, vlmPills, type VlmVerdict } from "./vlm";
 
 type SortKey = Exclude<MetricKey, "generation"> | "created_unix_ms";
-type Tab = "leaderboard" | "inspector";
+type Tab = "leaderboard" | "inspector" | "sweep";
+const TABS: readonly Tab[] = ["leaderboard", "inspector", "sweep"];
 
 export interface PanelActions {
   select(id: string): void;
@@ -60,6 +62,12 @@ export class AtlasPanel {
     savePref("focusBest", on),
   );
   private readonly actionNote = h("p", { class: "panel-note" });
+  private readonly pinButton = h("button", { type: "button" }, "Breed From This");
+  private readonly boostDown = h("button", { type: "button", title: "Lower this world's merit in the sweep", "aria-label": "Lower boost" }, "−");
+  private readonly boostUp = h("button", { type: "button", title: "Raise this world's merit in the sweep", "aria-label": "Raise boost" }, "+");
+  private readonly boostValue = h("span", { class: "steer-boost" });
+  private readonly banButton = h("button", { type: "button" }, "Ban");
+  private banArmed: string | null = null;
   private readonly footer: HTMLElement;
 
   private entries: readonly ArchiveEntry[] = [];
@@ -75,6 +83,7 @@ export class AtlasPanel {
   constructor(
     root: HTMLElement,
     private readonly actions: PanelActions,
+    private readonly sweep: SweepPanel,
   ) {
     const tab = (name: Tab, ...label: (string | HTMLElement)[]) => {
       const button = h(
@@ -88,12 +97,14 @@ export class AtlasPanel {
     this.tabs = {
       leaderboard: tab("leaderboard", "Leaderboard", this.count),
       inspector: tab("inspector", "Inspector"),
+      sweep: tab("sweep", "Sweep", sweep.badge),
     };
     const order = Object.values(this.tabs);
     const tablist = h("div", { class: "tabs", role: "tablist", "aria-label": "Atlas panel" }, ...order);
     tablist.addEventListener("keydown", (e) => {
       if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-      this.show(this.tab === "leaderboard" ? "inspector" : "leaderboard");
+      const step = e.key === "ArrowRight" ? 1 : TABS.length - 1;
+      this.show(TABS[(TABS.indexOf(this.tab) + step) % TABS.length] ?? "leaderboard");
       this.tabs[this.tab].focus();
     });
 
@@ -133,6 +144,28 @@ export class AtlasPanel {
       const id = entry && this.checkpointId(entry);
       if (id && entry.best_roi) this.actions.breed(entry, id, entry.best_roi, this.breedScale.current);
     });
+    this.pinButton.addEventListener("click", () => {
+      if (this.selected) this.sweep.togglePin(this.selected.exp_id);
+    });
+    this.boostDown.addEventListener("click", () => {
+      if (this.selected) this.sweep.addBoost(this.selected.exp_id, -BOOST_STEP);
+    });
+    this.boostUp.addEventListener("click", () => {
+      if (this.selected) this.sweep.addBoost(this.selected.exp_id, BOOST_STEP);
+    });
+    this.banButton.addEventListener("click", () => {
+      const id = this.selected?.exp_id;
+      if (!id) return;
+      if (this.sweep.entry(id).banned) this.sweep.ban(id, false);
+      else if (this.banArmed === id) {
+        this.banArmed = null;
+        this.sweep.ban(id, true);
+      } else {
+        // Retiring cannot be undone, so it takes a second click.
+        this.banArmed = id;
+        this.paintActions();
+      }
+    });
     this.footer = h(
       "footer",
       {},
@@ -141,6 +174,13 @@ export class AtlasPanel {
       h("div", { class: "row" }, this.launchButton, this.checkpointButton),
       this.focusBest.el,
       this.actionNote,
+      h(
+        "div",
+        { class: "steer-entry", role: "group", "aria-label": "Sweep steering for this world" },
+        this.pinButton,
+        h("span", { class: "steer-boost-box" }, this.boostDown, this.boostValue, this.boostUp),
+        this.banButton,
+      ),
     );
     root.append(
       tablist,
@@ -150,6 +190,7 @@ export class AtlasPanel {
         { id: "panel-inspector", class: "panel-body", role: "tabpanel", "aria-labelledby": "tab-inspector" },
         this.details,
       ),
+      sweep.el,
       this.footer,
     );
     this.show("leaderboard");
@@ -180,9 +221,19 @@ export class AtlasPanel {
     for (const id of this.rows.keys()) if (!known.has(id)) this.rows.delete(id);
   }
 
+  /** The sweep's steering changed. */
+  refreshSteering(): void {
+    this.paintActions();
+  }
+
+  setVisible(visible: boolean): void {
+    this.sweep.setShown(this.tab === "sweep", visible);
+  }
+
   setSelected(entry: ArchiveEntry | null): void {
     const previous = this.selected?.exp_id;
     this.selected = entry;
+    if (entry?.exp_id !== previous) this.banArmed = null;
     for (const [id, row] of this.rows) row.selected = id === entry?.exp_id;
     this.paintEntry();
     if (entry && entry.exp_id !== previous) {
@@ -213,6 +264,8 @@ export class AtlasPanel {
     this.board.hidden = tab !== "leaderboard";
     const inspector = this.details.parentElement;
     if (inspector) inspector.hidden = tab !== "inspector";
+    this.sweep.el.hidden = tab !== "sweep";
+    this.sweep.setShown(tab === "sweep");
     this.footer.hidden = tab !== "inspector" || !this.selected;
   }
 
@@ -348,6 +401,31 @@ export class AtlasPanel {
     const name = gpu === null ? "GPU" : `GPU ${gpu}`;
     setText(this.launchButton, `Launch Live on ${name}`);
     if (!entry) return;
+
+    const steer = this.sweep.entry(entry.exp_id);
+    const steerable = this.sweep.canControl;
+    const hasParentConfig = Object.keys(entry.config).length > 0;
+    this.pinButton.disabled = !steerable || !hasParentConfig || steer.banned;
+    this.pinButton.setAttribute("aria-pressed", String(steer.pinned));
+    this.pinButton.classList.toggle("accent", steer.pinned);
+    setText(this.pinButton, steer.pinned ? "Breeding From This" : "Breed From This");
+    this.pinButton.title = !steerable
+      ? "Waiting for the server's sweep status."
+      : steer.pinned
+        ? "The sweep mutates only the pinned worlds. Click to release this one."
+        : "Make the sweep mutate this world (and other pinned ones) instead of choosing parents itself.";
+    this.boostDown.disabled = this.boostUp.disabled = !steerable || steer.banned;
+    setText(this.boostValue, `Boost ${steer.boost < 0 ? "−" : "+"}${Math.abs(steer.boost).toFixed(2)}`);
+    this.boostValue.classList.toggle("is-set", steer.boost !== 0);
+    const armed = this.banArmed === entry.exp_id && !steer.banned;
+    this.banButton.disabled = !steerable || (!steer.banned && !isActive(entry));
+    this.banButton.classList.toggle("danger", armed);
+    setText(this.banButton, steer.banned ? "Unban" : armed ? "Confirm Ban" : "Ban");
+    this.banButton.title = steer.banned
+      ? isActive(entry)
+        ? "Take this world off the ban list before the sweep retires it."
+        : "Take this world off the ban list. It stays retired."
+      : "Retire this world: the sweep stops breeding from it and frees its niche. This cannot be undone.";
     const online = link === "open";
     const hasConfig = Object.keys(entry.config).length > 0;
     const exactSeed = Number.isSafeInteger(entry.seed);

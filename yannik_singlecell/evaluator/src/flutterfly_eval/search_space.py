@@ -13,6 +13,7 @@ import numpy as np
 from scipy.stats import qmc
 
 from .archive import ArchiveEntry
+from .steering import DEFAULT_OBJECTIVE, Objective
 
 # Fields that are not listed here keep the defaults of `SimConfig::search_default()`, which serde
 # fills in. The values below are the defaults of the searched fields that have a derived setter.
@@ -460,13 +461,27 @@ def mutate(
     return child
 
 
-def select_parent(active: list[ArchiveEntry], rng: random.Random, pool: int = 12) -> ArchiveEntry:
-    """Tournament of three among the leaders of one objective, organism/butterfly 60% of the time.
+def select_parent(
+    active: list[ArchiveEntry],
+    rng: random.Random,
+    pool: int = 12,
+    *,
+    objective: Objective = DEFAULT_OBJECTIVE,
+    score: Callable[[ArchiveEntry], float] | None = None,
+) -> ArchiveEntry:
+    """Tournament of three among the leaders of one score.
+
+    The score is the objective's selection score (organism/butterfly 60% of the time by default)
+    or else open-endedness. `score` replaces the selection score, e.g. `Archive.selection_of`,
+    which adds manual boosts and the population goal.
 
     Shuffles before sorting so equal-score plateaus (e.g. early zero-score soup) sample uniformly
     instead of starving newer runs in favor of the oldest archive entries.
     """
-    key = (lambda e: e.selection_score) if rng.random() < 0.6 else (lambda e: e.oe_score)
+    if rng.random() < 1.0 - objective.oe_share:
+        key = score or objective.selection_score
+    else:
+        key = lambda e: e.oe_score  # noqa: E731
     shuffled = list(active)
     rng.shuffle(shuffled)
     leaders = sorted(shuffled, key=key, reverse=True)[:pool]
@@ -482,21 +497,35 @@ def propose_config(
     explore_fraction: float = 0.2,
     min_parents: int = 4,
     space: SearchSpace = DEFAULT_SPACE,
+    objective: Objective = DEFAULT_OBJECTIVE,
+    score: Callable[[ArchiveEntry], float] | None = None,
+    pinned: Sequence[ArchiveEntry] = (),
+    mutation_strength: float = 0.15,
 ) -> Proposal:
-    """Trial number `index`: Sobol exploration first, then mostly mutations of archive elites."""
+    """Trial number `index`: Sobol exploration first, then mostly mutations of archive elites.
+
+    While `pinned` holds entries, every mutation descends from one of them, also during the
+    initial exploration phase; `explore_fraction` of the trials still explore.
+    """
     rng = random.Random(f"{base_seed}:{index}")
     exp_id = f"exp-{index:05d}"
     seed = rng.randrange(2**31)
-    explore = (
-        index <= explore_trials or len(active) < min_parents or rng.random() < explore_fraction
-    )
+    if pinned:
+        explore = rng.random() < explore_fraction
+    else:
+        explore = (
+            index <= explore_trials or len(active) < min_parents or rng.random() < explore_fraction
+        )
     if explore:
         raw = decode(sobol_point(index, base_seed), space=space)
         name = f"g0_{raw['init_mode']}_{raw['sensor_frame']}"
         return Proposal(exp_id, 0, None, finalize_config(raw, name=name, seed=seed, space=space))
 
-    parent = select_parent(active, rng)
-    raw = mutate(parent.config, rng, space=space)
+    if pinned:
+        parent = rng.choice(list(pinned))
+    else:
+        parent = select_parent(active, rng, objective=objective, score=score)
+    raw = mutate(parent.config, rng, strength=mutation_strength, space=space)
     generation = parent.generation + 1
     # Evaluate the draw first: it must not depend on the parent, or resumed sweeps would diverge.
     inherit = rng.random() < 0.7 and network_shape(raw) == network_shape(parent.config)

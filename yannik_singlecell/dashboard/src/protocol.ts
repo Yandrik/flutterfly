@@ -166,6 +166,77 @@ export interface ArchiveResponse {
   entries: ArchiveEntry[];
 }
 
+// --- Sweeps (`/api/sweep`) ---------------------------------------------------------------------
+
+/** Weights of what a sweep optimizes; a preset name alone stands for that preset's weights. */
+export interface ObjectiveSpec {
+  name: string;
+  butterfly?: number;
+  organism?: number;
+  oe?: number;
+  oe_share?: number;
+}
+
+/** `steer.json` of the archive: read by a running sweep before each trial. `null` means default. */
+export interface Steer {
+  objective: ObjectiveSpec | null;
+  /** Entries every mutation descends from, while any is listed. */
+  parents: string[];
+  /** Bonus on an entry's merit and selection score. */
+  boost: Record<string, number>;
+  /** Entries to retire. */
+  ban: string[];
+  explore_fraction: number | null;
+  mutation_strength: number | null;
+  /** Nutrient supply of new trials, 0 (almost none) to 100 (abundant). */
+  resources: number | null;
+  /** Trials ending outside this live population are not archived. */
+  pop_min: number | null;
+  pop_max: number | null;
+  /** Live population to breed towards. */
+  pop_goal: number | null;
+}
+
+export interface SweepRequest {
+  trials: number;
+  gpus: number[];
+  workers_per_gpu: number;
+  fast: boolean;
+  world: string | null;
+  pause_live: boolean;
+}
+
+export interface SweepProgress {
+  state: "running" | "finished" | "interrupted" | "failed";
+  started_unix_ms: number;
+  updated_unix_ms: number;
+  trials: number;
+  started: number;
+  finished: number;
+  failed: number;
+  out_of_range?: number;
+  objective?: ObjectiveSpec;
+  running: { exp_id: string; gpu: number; generation: number; parent_exp_id: string | null }[];
+}
+
+export interface SweepStatus {
+  /** Whether this server can start sweeps at all. */
+  available: boolean;
+  running: boolean;
+  /** A sweep started from a terminal is writing to this archive. */
+  external: boolean;
+  stopping: boolean;
+  started_unix_ms: number | null;
+  exit_code: number | null;
+  ended: boolean;
+  request: SweepRequest | null;
+  progress: SweepProgress | null;
+  steer: Partial<Steer>;
+  gpus: { index: number; name: string; live: boolean }[];
+  worlds: string[];
+  log: string[];
+}
+
 // --- Server -> client JSON --------------------------------------------------------------------
 
 export interface Telemetry {

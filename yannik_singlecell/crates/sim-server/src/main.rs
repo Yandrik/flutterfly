@@ -1,4 +1,5 @@
 mod protocol;
+mod sweep;
 mod synthetic;
 mod video;
 mod worker;
@@ -17,7 +18,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post, put};
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::{SinkExt, StreamExt};
 use sim_core::GpuContext;
@@ -31,6 +32,7 @@ use crate::protocol::{
     ClientMessage, NetworkArgs, ServerMessage, builtin_presets, list_checkpoints, pack_binary_frame,
     resolve_preset,
 };
+use crate::sweep::{Steer, StopRequest, SweepManager, SweepRequest};
 use crate::synthetic::{generate_synthetic_suite, render_crops_batch};
 use crate::video::{
     BreedHeroArgs, HeadlessRunArgs, RenderVideoArgs, breed_hero_cli, export_specimen_cli,
@@ -106,6 +108,10 @@ enum Commands {
         /// Static web dashboard build directory (`dashboard/dist`).
         #[arg(long)]
         dashboard_dir: Option<PathBuf>,
+
+        /// Launcher the dashboard starts sweeps with (default: `run_eval.sh` next to the server).
+        #[arg(long)]
+        eval_launcher: Option<PathBuf>,
     },
 
     /// Export a 2x supersampled H.264 BT.709 MP4 video via ffmpeg.
@@ -377,6 +383,7 @@ struct AppState {
     gpu_order: Vec<usize>,
     checkpoints_dir: PathBuf,
     archive_dir: PathBuf,
+    sweeps: Arc<SweepManager>,
 }
 
 fn parse_gpu_indices(spec: &str) -> Result<Vec<usize>> {
@@ -508,6 +515,51 @@ async fn api_archive_media(
                 .into_response()
         }
         Err(_) => (StatusCode::NOT_FOUND, "Archive media not found").into_response(),
+    }
+}
+
+fn api_error(status: StatusCode, message: impl ToString) -> Response {
+    (status, axum::Json(serde_json::json!({ "error": message.to_string() }))).into_response()
+}
+
+async fn api_sweep(
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let sweeps = state.sweeps.clone();
+    match tokio::task::spawn_blocking(move || sweeps.status()).await {
+        Ok(status) => axum::Json(status).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_sweep_start(
+    State(state): State<Arc<AppState>>,
+    axum::Json(request): axum::Json<SweepRequest>,
+) -> Response {
+    match state.sweeps.start(request) {
+        Ok(()) => axum::Json(state.sweeps.status()).into_response(),
+        Err(e) => api_error(StatusCode::CONFLICT, format!("{e:#}")),
+    }
+}
+
+async fn api_sweep_stop(
+    State(state): State<Arc<AppState>>,
+    request: Option<axum::Json<StopRequest>>,
+) -> Response {
+    let force = request.is_some_and(|r| r.force);
+    match state.sweeps.stop(force) {
+        Ok(()) => axum::Json(state.sweeps.status()).into_response(),
+        Err(e) => api_error(StatusCode::CONFLICT, format!("{e:#}")),
+    }
+}
+
+async fn api_sweep_steer(
+    State(state): State<Arc<AppState>>,
+    axum::Json(steer): axum::Json<Steer>,
+) -> Response {
+    match state.sweeps.steer(&steer) {
+        Ok(()) => axum::Json(state.sweeps.status()).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
     }
 }
 
@@ -882,6 +934,7 @@ async fn main() -> Result<()> {
             checkpoints_dir,
             archive_dir,
             dashboard_dir,
+            eval_launcher,
         } => {
             std::fs::create_dir_all(&checkpoints_dir)?;
             let gpu_indices = parse_gpu_indices(&gpus)?;
@@ -901,11 +954,24 @@ async fn main() -> Result<()> {
                 workers.insert(gpu_id, handle);
             }
 
+            let adapters = GpuContext::list_adapters()
+                .into_iter()
+                .map(|a| (a.index, a.name))
+                .collect();
+            let sweeps = Arc::new(SweepManager::new(
+                archive_dir.clone(),
+                checkpoints_dir.clone(),
+                eval_launcher,
+                network,
+                adapters,
+                workers.clone(),
+            ));
             let state = Arc::new(AppState {
                 workers,
                 gpu_order: gpu_indices.clone(),
                 checkpoints_dir,
                 archive_dir,
+                sweeps,
             });
 
             let mut app = Router::new()
@@ -914,6 +980,10 @@ async fn main() -> Result<()> {
                 .route("/api/checkpoints", get(api_checkpoints))
                 .route("/api/archive", get(api_archive))
                 .route("/api/archive/media/{*path}", get(api_archive_media))
+                .route("/api/sweep", get(api_sweep))
+                .route("/api/sweep/start", post(api_sweep_start))
+                .route("/api/sweep/stop", post(api_sweep_stop))
+                .route("/api/sweep/steer", put(api_sweep_steer))
                 .route("/api/gpu/{id}/eval-map", get(api_eval_map))
                 .route("/ws/gpu/{id}", get(ws_gpu))
                 .layer(CorsLayer::permissive())
@@ -941,6 +1011,12 @@ async fn main() -> Result<()> {
                 .with_graceful_shutdown(async move {
                     let _ = tokio::signal::ctrl_c().await;
                     info!("Received Ctrl-C, shutting down GPU workers");
+                    // The sweep has its own process group, so the terminal's Ctrl-C misses it.
+                    if state.sweeps.is_running() {
+                        if let Err(e) = state.sweeps.stop(false) {
+                            warn!("Could not stop the running sweep: {e:#}");
+                        }
+                    }
                     for worker in state.workers.values() {
                         let _ = worker.cmd_tx.send(WorkerCommand::Shutdown);
                     }

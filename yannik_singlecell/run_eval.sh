@@ -58,8 +58,11 @@ if [[ -n "$NEURONS" ]]; then
   ARGS+=(--set "rnn_hidden=$NEURONS")
 fi
 
-echo "Building sim-server..."
-cargo build --release -p sim-server
+# sim-server sets FLUTTERFLY_SKIP_BUILD for sweeps it starts itself and passes --sim-server.
+if [[ -z "${FLUTTERFLY_SKIP_BUILD:-}" ]]; then
+  echo "Building sim-server..."
+  cargo build --release -p sim-server
+fi
 
 # The locked torch wheel is CUDA-only and embeds on the CPU on an AMD card, so such a machine gets
 # the ROCm build instead. FLUTTERFLY_TORCH=rocm|locked overrides the detection.
@@ -89,5 +92,5 @@ echo "Starting sweep (archive=${ARCHIVE_DIR}, checkpoints=${CHECKPOINTS_DIR})...
 exec "${UV_RUN[@]}" flutterfly-eval sweep \
   --archive-dir "$ARCHIVE_DIR" \
   --checkpoints-dir "$CHECKPOINTS_DIR" \
-  --work-dir "/dev/shm/flutterfly_work$SUFFIX" \
+  --work-dir "${FLUTTERFLY_WORK_DIR:-/dev/shm/flutterfly_work$SUFFIX}" \
   ${ARGS[@]+"${ARGS[@]}"}

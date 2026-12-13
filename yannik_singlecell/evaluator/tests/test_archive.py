@@ -245,7 +245,7 @@ def test_round_trip_and_schema(tmp_path):
     data = json.loads((tmp_path / "archive.json").read_text())
     assert list(data) == [
         "format_version", "scoring_version", "updated_unix_ms", "target_name", "embedder_model",
-        "calibration", "total_evaluated", "total_early_stopped", "total_admitted",
+        "calibration", "objective", "total_evaluated", "total_early_stopped", "total_admitted",
         "genome_bank_path", "entries",
     ]  # fmt: skip
     assert (data["total_evaluated"], data["total_early_stopped"]) == (5, 1)

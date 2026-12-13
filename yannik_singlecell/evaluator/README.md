@@ -31,6 +31,40 @@ is started from the parent directory.
 A sweep can be interrupted and started again on the same archive. One archive holds embeddings of
 one CLIP model and accepts one sweep at a time; `vlm-judge` may run next to it.
 
+## Objective and steering
+
+`steering.py` holds what a sweep optimizes and how it is steered while it runs. `--objective
+butterfly|organism|open_ended` picks the weights of `selection = butterfly * B + organism * O` and
+`merit = max(selection, oe * OE)`.
+
+Before every proposal the sweep reads `steer.json` in the archive directory, which the dashboard's
+Sweep tab writes (`sim-server` checks it first). All keys are optional:
+
+```json
+{
+  "objective": {"name": "custom", "butterfly": 1.0, "organism": 0.6, "oe": 1.8, "oe_share": 0.4},
+  "parents": ["exp-00012"],
+  "boost": {"exp-00031": 0.5},
+  "ban": ["exp-00007"],
+  "explore_fraction": 0.2,
+  "mutation_strength": 0.15,
+  "resources": 20,
+  "pop_min": 20000,
+  "pop_max": 200000,
+  "pop_goal": 60000
+}
+```
+
+- `parents`: while any is listed, every mutation descends from one of them.
+- `boost` is added to an entry's merit and selection score; `ban` retires entries.
+- `resources` (0 to 100) pins `ambient_energy` and `oasis_power`; 50 is the simulator default.
+- Trials ending outside `pop_min..pop_max` live cells are counted but not archived. `pop_min` also
+  replaces the "extinct" threshold of the Tier-0 gate. `pop_goal` scales merit by the distance of
+  the live population from it.
+
+A broken file is ignored with a warning and the last valid one stays in force. A steered sweep is
+no longer reproducible from its seed alone. `sweep_status.json` next to it reports progress.
+
 ## Hero world
 
 `breed-hero` takes the best organism of the archive and films it in a larger world (`hero.py`):

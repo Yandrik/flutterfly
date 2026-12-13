@@ -13,7 +13,7 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, wait
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -21,25 +21,36 @@ from PIL import Image
 
 from .archive import (
     GENOME_BANK,
-    ORGANISM_MERIT_WEIGHT,
     Archive,
     ArchiveEntry,
+    _replace,
     compose_motion_strip,
-    entry_rank_key,
     exclusive_sweep,
     media_url,
+    now_ms,
 )
 from .embedder import Embedder, TargetBank, build_butterfly_target_bank, compute_open_endedness
-from .flm import Tier0Verdict, check_tier0, load_flm, load_flm_sequence
+from .flm import Tier0Config, Tier0Verdict, check_tier0, load_flm, load_flm_sequence
 from .roi import RoiConfig, track_rois
 from .scoring import ScoredROI, score_rois
 from .search_space import Proposal, SearchSpace, propose_config
 from .sim import SimError, SimServer, read_container_meta
+from .steering import (
+    DEFAULT_OBJECTIVE,
+    NO_STEERING,
+    STEER_FILE,
+    Objective,
+    Steering,
+    SteeringFile,
+    resource_overrides,
+)
 
 log = logging.getLogger(__name__)
 
 #: A worker whose trials keep crashing has a broken GPU or binary; stop instead of spinning.
 MAX_CONSECUTIVE_FAILURES = 3
+#: Progress of the running sweep, next to `archive.json`. `sim-server` serves it to the dashboard.
+STATUS_FILE = "sweep_status.json"
 
 
 @dataclass(frozen=True)
@@ -63,6 +74,8 @@ class SweepConfig:
     max_rois: int = 4
     roi: RoiConfig = field(default_factory=RoiConfig)
     search_space: SearchSpace = field(default_factory=SearchSpace)
+    #: What to optimize, unless `steer.json` in the archive directory names another objective.
+    objective: Objective = DEFAULT_OBJECTIVE
 
     def __post_init__(self) -> None:
         if not self.gpus:
@@ -77,9 +90,12 @@ class OnlineGate:
     `sim-server` already aborts on non-finite and extinct worlds by itself.
     """
 
-    def __init__(self, run_dir: Path, grace_ticks: int = 1000):
+    def __init__(
+        self, run_dir: Path, grace_ticks: int = 1000, config: Tier0Config = Tier0Config()
+    ):
         self.run_dir = run_dir
         self.grace_ticks = grace_ticks
+        self.config = config
         self.verdict: Tier0Verdict | None = None
         self._seen = 0
         self._strikes = 0
@@ -92,7 +108,7 @@ class OnlineGate:
         maps = [load_flm(p) for p in paths[-2:]]
         if maps[-1].tick < self.grace_ticks:
             return False
-        verdict = check_tier0(maps)
+        verdict = check_tier0(maps, self.config)
         self._strikes = 0 if verdict else self._strikes + 1
         if self._strikes >= 2:
             self.verdict = verdict
@@ -115,11 +131,20 @@ class Sweep:
         self.config = config
         self.sim = sim
         self.embedder = embedder
-        self.archive = Archive(config.archive_dir, embedder.name, config.novelty_threshold)
+        self.archive = Archive(
+            config.archive_dir, embedder.name, config.novelty_threshold, objective=config.objective
+        )
         self.bank: TargetBank | None = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._started = 0
+        self._finished = 0
+        self._failed = 0
+        self._out_of_range = 0
+        self._running: dict[str, dict] = {}
+        self._started_ms = now_ms()
+        self._steer_file = SteeringFile(config.archive_dir / STEER_FILE)
+        self._steering: Steering = NO_STEERING
         ids = [int(e.exp_id.rsplit("-", 1)[1]) for e in self.archive.entries]
         self._next_index = max([self.archive.total_evaluated, *ids]) + 1
 
@@ -131,7 +156,10 @@ class Sweep:
             self.sim.render_synthetic(targets, gpu=cfg.gpus[0])
             self.bank = build_butterfly_target_bank(targets, self.embedder)
             self.archive.configure_calibration(self.embedder, self.bank)
-            self.archive.save()
+            with self._lock:
+                self._apply_steering()
+                self.archive.save()
+                self._write_status("running")
             start = time.monotonic()
             slots = [gpu for _ in range(cfg.workers_per_gpu) for gpu in cfg.gpus]
             log.info(
@@ -159,18 +187,27 @@ class Sweep:
                 if count > 1
                 else nullcontext()
             )
-            with analysis as cpu, ThreadPoolExecutor(len(slots), thread_name_prefix="gpu") as pool:
-                workers = [pool.submit(self._worker, gpu, cpu) for gpu in slots]
-                # Futures rather than `Thread.join`: on Python 3.12 an interrupted join marks the
-                # running thread as finished, and its simulation would outlive this process.
-                try:
-                    wait(workers)
-                except KeyboardInterrupt:
-                    log.warning("Interrupted: stopping the running trials")
-                    self._stop.set()
-                    wait(workers)
-            for worker in workers:
-                worker.result()  # Raises what a worker did not expect.
+            state = "failed"
+            try:
+                with (
+                    analysis as cpu,
+                    ThreadPoolExecutor(len(slots), thread_name_prefix="gpu") as pool,
+                ):
+                    workers = [pool.submit(self._worker, gpu, cpu) for gpu in slots]
+                    # Futures rather than `Thread.join`: on Python 3.12 an interrupted join marks
+                    # the running thread as finished, and its simulation would outlive this process.
+                    try:
+                        wait(workers)
+                    except KeyboardInterrupt:
+                        log.warning("Interrupted: stopping the running trials")
+                        self._stop.set()
+                        wait(workers)
+                for worker in workers:
+                    worker.result()  # Raises what a worker did not expect.
+                state = "interrupted" if self._stop.is_set() else "finished"
+            finally:
+                # Also after a crash, so the dashboard does not show a sweep that is gone.
+                self._write_status(state)
             archive = self.archive
             log.info(
                 "Sweep finished in %.0f s: %d evaluated, %d stopped early, %d admitted, %d active",
@@ -189,23 +226,120 @@ class Sweep:
             self._started += 1
             index = self._next_index
             self._next_index += 1
+            steering = self._apply_steering()
+            by_id = {e.exp_id: e for e in self.archive.entries}
+            # A pinned parent may be retired, but it needs a config to mutate.
+            pinned = [by_id[p] for p in steering.parents if p in by_id and by_id[p].config]
+            extra = {}
+            if steering.explore_fraction is not None:
+                extra["explore_fraction"] = steering.explore_fraction
+            if steering.mutation_strength is not None:
+                extra["mutation_strength"] = steering.mutation_strength
+            space = self.config.search_space
+            if steering.resources is not None:
+                pinned_supply = resource_overrides(steering.resources)
+                space = replace(space, overrides={**space.overrides, **pinned_supply})
             return propose_config(
                 index,
                 self.archive.active(),
                 base_seed=self.config.base_seed,
                 explore_trials=self.config.explore_trials,
-                space=self.config.search_space,
+                space=space,
+                objective=self.archive.objective,
+                score=self.archive.selection_of,
+                pinned=pinned,
+                **extra,
             )
+
+    # -- steering and progress -------------------------------------------------------------------
+
+    def _apply_steering(self) -> Steering:
+        """Takes over `steer.json` if it changed. The caller holds the lock."""
+        steering = self._steer_file.read()
+        if steering is self._steering:
+            return steering
+        self._steering = steering
+        archive = self.archive
+        archive.objective = steering.objective or self.config.objective
+        archive.boosts = dict(steering.boost)
+        archive.pop_goal = steering.pop_goal
+        retired = archive.retire(steering.ban)
+        if retired:
+            archive.save()
+        log.info(
+            "Steering: objective=%s (butterfly=%g organism=%g oe=%g oe_share=%g) parents=%s "
+            "boosted=%d retired=%s explore=%s mutation=%s resources=%s pop=%s..%s goal=%s",
+            archive.objective.name,
+            archive.objective.butterfly,
+            archive.objective.organism,
+            archive.objective.oe,
+            archive.objective.oe_share,
+            ",".join(steering.parents) or "-",
+            len(steering.boost),
+            ",".join(retired) or "-",
+            steering.explore_fraction,
+            steering.mutation_strength,
+            steering.resources,
+            steering.pop_min,
+            steering.pop_max,
+            steering.pop_goal,
+        )
+        return steering
+
+    def _write_status(self, state: str) -> None:
+        """Publishes progress for the dashboard. The caller holds the lock while trials run."""
+        payload = {
+            "state": state,
+            "pid": os.getpid(),
+            "started_unix_ms": self._started_ms,
+            "updated_unix_ms": now_ms(),
+            "trials": self.config.trials,
+            "started": self._started,
+            "finished": self._finished,
+            "failed": self._failed,
+            "out_of_range": self._out_of_range,
+            "ticks": self.config.ticks,
+            "gpus": list(self.config.gpus),
+            "workers_per_gpu": self.config.workers_per_gpu,
+            "objective": asdict(self.archive.objective),
+            "steering": self._steering.to_json(),
+            "running": list(self._running.values()),
+        }
+        try:
+            self.config.archive_dir.mkdir(parents=True, exist_ok=True)
+            _replace(self.config.archive_dir / STATUS_FILE, json.dumps(payload).encode())
+        except OSError as error:
+            log.warning("Could not write %s: %s", STATUS_FILE, error)
+
+    def _track(self, proposal: Proposal, gpu: int | None, *, failed: bool = False) -> None:
+        """Records a trial as started on `gpu`, or as over when `gpu` is None."""
+        with self._lock:
+            if gpu is None:
+                if self._running.pop(proposal.exp_id, None) is not None:
+                    self._finished += 1
+                    self._failed += failed
+            else:
+                self._running[proposal.exp_id] = {
+                    "exp_id": proposal.exp_id,
+                    "gpu": gpu,
+                    "generation": proposal.generation,
+                    "parent_exp_id": proposal.parent_exp_id,
+                    "started_unix_ms": now_ms(),
+                }
+            self._write_status("running")
 
     def _worker(self, gpu: int, cpu: ProcessPoolExecutor | None) -> None:
         failures = 0
         while (proposal := self._next_proposal()) is not None:
             work = self.config.work_dir / proposal.exp_id
             shutil.rmtree(work, ignore_errors=True)
+            self._track(proposal, gpu)
+            failed = False
             try:
                 self._trial(proposal, gpu, work, cpu)
                 failures = 0
             except (SimError, OSError, ValueError) as error:
+                failed = True
                 if self._stop.is_set():
                     return
                 failures += 1
@@ -215,6 +349,7 @@ class Sweep:
                     return
             finally:
                 shutil.rmtree(work, ignore_errors=True)
+                self._track(proposal, None, failed=failed)
 
     # -- one trial -------------------------------------------------------------------------------
 
@@ -232,7 +367,16 @@ class Sweep:
             path = cfg.archive_dir / "runs" / proposal.parent_exp_id / "genomes.flgb"
             parent_bank = path if path.exists() else None
 
-        gate = OnlineGate(run_dir)
+        # The population range of the moment this trial started applies to it until its end.
+        with self._lock:
+            pop_min, pop_max = self._steering.pop_min, self._steering.pop_max
+        tier0 = Tier0Config()
+        target = float(proposal.config["target_pop"])
+        if pop_min is not None and target > 0:
+            # A steered minimum replaces the "extinct" share of the simulator's own target, so
+            # scarce worlds that settle far below that target are not stopped as dead.
+            tier0 = replace(tier0, min_pop_fraction=pop_min / target)
+        gate = OnlineGate(run_dir, config=tier0)
         self.sim.run_trial(
             config_path,
             run_dir,
@@ -249,7 +393,7 @@ class Sweep:
 
         simulated = time.monotonic()
         maps = load_flm_sequence(run_dir)
-        verdict = gate.verdict if gate.verdict is not None else check_tier0(maps)
+        verdict = gate.verdict if gate.verdict is not None else check_tier0(maps, tier0)
         if not verdict:
             with self._lock:
                 self.archive.record_early_stop()
@@ -263,6 +407,18 @@ class Sweep:
                 verdict.reason,
                 time.monotonic() - start,
             )
+            return
+
+        live = maps[-1].metrics.live_count
+        if (pop_min is not None and live < pop_min) or (pop_max is not None and live > pop_max):
+            with self._lock:
+                self._out_of_range += 1
+                self.archive.record_out_of_range()
+                self.archive.save()
+            log.info(
+                "%s gpu%d left out: %d live cells, wanted %s..%s [%.0f s]",
+                proposal.exp_id, gpu, live, pop_min, pop_max, time.monotonic() - start,
+            )  # fmt: skip
             return
 
         checkpoints = {int(p.stem.split("_t")[1]): p for p in run_dir.glob("ckpt_t*.flf")}
@@ -306,7 +462,7 @@ class Sweep:
         best = max(
             scored,
             key=lambda s: (
-                s.butterfly_score + ORGANISM_MERIT_WEIGHT * s.organism_score,
+                archive.objective.selection(s.butterfly_score, s.organism_score),
                 s.butterfly_score,
                 s.organism_score,
                 s.target_cal,
@@ -387,7 +543,7 @@ class Sweep:
     def _update_elites(self, entry: ArchiveEntry, checkpoint: Path) -> None:
         """Keeps full checkpoints for the best active entries and publishes the best genomes."""
         cfg, active = self.config, self.archive.active()
-        winners = sorted(active, key=lambda e: e.merit, reverse=True)[: cfg.max_checkpoints]
+        winners = sorted(active, key=self.archive.merit_of, reverse=True)[: cfg.max_checkpoints]
         keep = {e.exp_id for e in winners}
         if entry.exp_id in keep:
             cfg.checkpoints_dir.mkdir(parents=True, exist_ok=True)
@@ -402,7 +558,7 @@ class Sweep:
                 (cfg.checkpoints_dir / known.checkpoint_id).unlink(missing_ok=True)
                 known.checkpoint_id = None
 
-        leader = max(active, key=entry_rank_key)
+        leader = max(active, key=self.archive.rank_key)
         source = cfg.archive_dir / "runs" / leader.exp_id / "genomes.flgb"
         if source.exists():
             partial = cfg.archive_dir / f".{GENOME_BANK}.tmp"
