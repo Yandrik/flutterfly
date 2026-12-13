@@ -236,6 +236,7 @@ function onLinkState(state: LinkState): void {
 function onMessage(msg: ServerMessage): void {
   switch (msg.type) {
     case "telemetry":
+      if (telemetry && msg.tick < telemetry.tick) inspector.close();
       telemetry = msg;
       if (camera.onTelemetry(msg.camera, msg.grid_size)) stage.cameraChanged();
       hud.setTelemetry(msg);
@@ -474,6 +475,9 @@ window.addEventListener("keydown", (e) => {
       // Shift+Tab, or Tab from a focused control, keeps normal focus navigation.
       if (e.shiftKey || onControl) return;
       if (!e.repeat) setDrawer(!drawerOpen());
+      break;
+    case ",":
+      if (!e.repeat) drawer.rewind();
       break;
     case ".":
       drawer.stepOnce();

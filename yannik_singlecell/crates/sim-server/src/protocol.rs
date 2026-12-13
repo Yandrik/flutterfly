@@ -260,6 +260,7 @@ pub enum ServerMessage {
         mean_energy: f32,
         non_finite_count: u32,
         paused: bool,
+        rewind_tick: Option<u32>,
         camera: CameraState,
         render_style: RenderStyleSnapshot,
         physics: PhysicsSnapshot,
@@ -319,6 +320,7 @@ pub enum ClientMessage {
         target_fps: Option<u8>,
         quality: Option<u8>,
     },
+    Rewind,
     SimControl {
         paused: Option<bool>,
         target_steps_per_sec: Option<f32>,

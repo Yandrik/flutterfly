@@ -263,6 +263,12 @@ fn run_worker_thread(
                     let _ = reply_tx.send(res);
                 }
                 WorkerCommand::Client { msg, reply_tx } => {
+                    if matches!(msg, ClientMessage::Rewind) {
+                        step_accum = 0.0;
+                        field_auto_range = FieldAutoRange::default();
+                        last_telemetry_sent = Instant::now() - Duration::from_secs(1);
+                        last_gini_poll = last_telemetry_sent;
+                    }
                     let reply = handle_client_command(
                         msg,
                         &gpu,
@@ -315,8 +321,8 @@ fn run_worker_thread(
             step_accum = (step_accum - steps_this_iter as f64).min(4.0);
         }
 
+        engine.step_with_rewind(steps_this_iter);
         if steps_this_iter > 0 {
-            engine.step(steps_this_iter);
             if dt > 1e-6 {
                 let inst = steps_this_iter as f32 / dt as f32;
                 sps_ema = sps_ema * 0.88 + inst * 0.12;
@@ -434,6 +440,7 @@ fn run_worker_thread(
                 mean_energy,
                 non_finite_count: last_stats.non_finite_count,
                 paused,
+                rewind_tick: engine.rewind_tick(),
                 camera,
                 render_style: RenderStyleSnapshot::from(&render_cfg),
                 physics: PhysicsSnapshot::from(&config),
@@ -536,6 +543,19 @@ fn handle_client_command(
             if let Some(q) = quality {
                 *pinned_quality = if q == 0 { None } else { Some(q.clamp(70, 96)) };
             }
+            *force_render = true;
+            None
+        }
+        ClientMessage::Rewind => {
+            if !engine.rewind_once() {
+                return Some(ServerMessage::Status {
+                    ok: false,
+                    message: "No earlier snapshot available".into(),
+                });
+            }
+            *config = engine.config().clone();
+            *paused = true;
+            *step_once = false;
             *force_render = true;
             None
         }

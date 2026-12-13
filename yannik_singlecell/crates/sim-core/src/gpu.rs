@@ -44,6 +44,13 @@ impl GpuContext {
     }
 
     pub fn create_instance() -> wgpu::Instance {
+        // Parallel GPU tests can crash inside the Linux Vulkan loader during
+        // simultaneous instance extension enumeration. Only serialize initialization.
+        #[cfg(all(test, target_os = "linux"))]
+        let _init = {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        };
         wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: Self::preferred_backends(),
             ..Default::default()

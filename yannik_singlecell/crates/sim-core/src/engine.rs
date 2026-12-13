@@ -13,6 +13,8 @@
 //! Grid side `[0]` is therefore always the authoritative post-tick state, and the complete
 //! simulation state is `{tick, cells, weights, hidden_ext, grids[0], stats, cell_ids}`.
 
+mod rewind;
+
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::path::Path;
@@ -728,6 +730,7 @@ pub struct SimEngine {
     shader_hash: String,
     gpu: GpuState,
     in_flight: VecDeque<wgpu::SubmissionIndex>,
+    rewind: rewind::Rewind,
 }
 
 impl SimEngine {
@@ -756,6 +759,7 @@ impl SimEngine {
             pipelines,
             gpu,
             in_flight: VecDeque::new(),
+            rewind: Default::default(),
         };
         engine.initialize();
         Ok(engine)
@@ -777,6 +781,7 @@ impl SimEngine {
 
     /// Overrides the tick counter (checkpoint restore). Does not touch GPU state.
     pub fn set_tick(&mut self, tick: u32) {
+        self.rewind = Default::default();
         self.tick = tick;
     }
 
@@ -895,6 +900,7 @@ impl SimEngine {
             self.shape = shape;
         }
         self.config = config;
+        self.rewind = Default::default();
         self.tick = 0;
         self.initialize();
         Ok(())
@@ -1231,6 +1237,7 @@ impl SimEngine {
         self.write_grid(coarse, &state.coarse);
         self.write_buffer(&self.gpu.cell_ids, 0, bytemuck::cast_slice(&state.cell_ids));
         self.flush();
+        self.rewind = Default::default();
         self.tick = state.tick;
         Ok(())
     }
@@ -1435,6 +1442,7 @@ impl SimEngine {
         }
         self.pipelines = Pipelines::build(&self.device, &self.layouts, &specialized)?;
         self.sources = sources;
+        self.rewind = Default::default();
         self.shader_hash = hash;
         tracing::info!(hash = %self.shader_hash, "compute shaders reloaded");
         Ok(())

@@ -731,6 +731,18 @@ impl ViewerState {
         }
     }
 
+    fn rewind(&mut self) {
+        if self.engine.rewind_once() {
+            self.paused = true;
+            self.step_once = false;
+            self.step_accumulator = 0.0;
+            self.config = self.engine.config().clone();
+            self.last_stats = self.engine.read_stats();
+            self.field_auto_range = FieldAutoRange::default();
+            self.inspected = None;
+        }
+    }
+
     fn build_ui(&mut self, ctx: &egui::Context) {
         let mut config_dirty = false;
         let mut reset_request: Option<SimConfig> = None;
@@ -943,6 +955,16 @@ impl ViewerState {
                         ui.horizontal(|ui| {
                             if ui.button(if self.paused { "Resume" } else { "Pause" }).clicked() {
                                 self.paused = !self.paused;
+                            }
+                            let target = self.engine.rewind_tick();
+                            if ui.add_enabled(target.is_some(), egui::Button::new("Rewind"))
+                                .on_hover_text(target.map_or_else(
+                                    || "No earlier snapshot".into(),
+                                    |t| format!("Pause at tick {t} (,)"),
+                                ))
+                                .clicked()
+                            {
+                                self.rewind();
                             }
                             if ui.button("Step").clicked() {
                                 self.paused = true;
@@ -1324,8 +1346,8 @@ impl ViewerState {
             self.step_accumulator = (self.step_accumulator - steps_to_run as f64).min(2.0);
         }
 
+        self.engine.step_with_rewind(steps_to_run);
         if steps_to_run > 0 {
-            self.engine.step(steps_to_run);
             if dt > 1e-6 {
                 let inst_sps = steps_to_run as f32 / dt as f32;
                 self.sps_ema = self.sps_ema * 0.88 + inst_sps * 0.12;
@@ -1543,6 +1565,7 @@ impl ApplicationHandler for ViewerApp {
                     match code {
                         KeyCode::Escape => event_loop.exit(),
                         KeyCode::Space => state.paused = !state.paused,
+                        KeyCode::Comma if !event.repeat => state.rewind(),
                         KeyCode::Period => {
                             state.paused = true;
                             state.step_once = true;

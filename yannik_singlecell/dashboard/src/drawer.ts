@@ -113,6 +113,7 @@ export class Drawer {
 
   private readonly gpuPills = h("div", { class: "pills", role: "group", "aria-label": "GPU" });
   private readonly gpuDetail = h("p", { class: "note" }, "Waiting for the GPU list…");
+  private readonly rewindButton = h("button", { type: "button" }, "Rewind");
   private readonly playButton = h("button", { type: "button", class: "primary" }, "Pause");
   /** Everything that needs a live stream. */
   private readonly live: HTMLFieldSetElement[] = [];
@@ -323,6 +324,7 @@ export class Drawer {
 
   /** On a new stream or job, take its preset and seed as the starting point again. */
   adoptJob(): void {
+    this.rewindButton.disabled = true;
     this.jobTouched = false;
     this.runningPreset = "";
     this.neurons.release();
@@ -333,6 +335,10 @@ export class Drawer {
       this.paused = t.paused;
       this.paintPlay();
     }
+    this.rewindButton.disabled = t.rewind_tick == null;
+    this.rewindButton.title = t.rewind_tick == null
+      ? "No earlier snapshot"
+      : `Pause at tick ${t.rewind_tick} (,)`;
     this.steps.sync(t.target_steps_per_sec);
     if (this.stream.settings.autoQuality) this.quality.sync(this.stream.settings.quality);
 
@@ -402,6 +408,12 @@ export class Drawer {
     this.field.commit(this.field.current === "off" ? this.lastField : "off");
   }
 
+  rewind(): void {
+    if (this.rewindButton.disabled) return;
+    this.pausedHeldUntil = 0;
+    this.actions.send({ type: "rewind" });
+  }
+
   stepOnce(): void {
     this.actions.send({ type: "sim_control", step_once: true });
   }
@@ -415,11 +427,13 @@ export class Drawer {
   private playback(): HTMLElement {
     const step = h("button", { type: "button" }, "Step");
     this.playButton.addEventListener("click", () => this.togglePause());
+    this.rewindButton.disabled = true;
+    this.rewindButton.addEventListener("click", () => this.rewind());
     step.addEventListener("click", () => this.stepOnce());
     return this.section(
       "Playback",
       true,
-      h("div", { class: "row" }, this.playButton, step),
+      h("div", { class: "row" }, this.playButton, this.rewindButton, step),
       this.steps.el,
     );
   }
@@ -617,6 +631,7 @@ function shortcuts(): HTMLElement {
     [["Right-click"], "Inspect cell"],
     [["R", "Double-click"], "Reset view"],
     [["Space"], "Play or pause"],
+    [[","], "Rewind to previous snapshot"],
     [["."], "Single step"],
     [["[", "]"], "Halve or double steps/s"],
     [["M"], "Next render mode"],

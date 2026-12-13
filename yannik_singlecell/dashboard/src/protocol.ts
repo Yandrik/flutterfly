@@ -275,6 +275,7 @@ export interface Telemetry {
   mean_energy: number;
   non_finite_count: number;
   paused: boolean;
+  rewind_tick: number | null;
   camera: Camera;
   render_style: RenderStyle;
   physics: Physics;
@@ -334,6 +335,7 @@ export type ClientMessage =
   | { type: "frame_ack"; seq: number }
   | ({ type: "camera_set" } & Camera)
   | { type: "viewport_set"; width: number; height: number; target_fps: number; quality: number }
+  | { type: "rewind" }
   | { type: "sim_control"; paused?: boolean; target_steps_per_sec?: number; step_once?: boolean }
   | ({ type: "render_style" } & Partial<RenderStyle>)
   | ({ type: "update_physics" } & Partial<Physics>)
