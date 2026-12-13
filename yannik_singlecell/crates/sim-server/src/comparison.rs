@@ -539,9 +539,10 @@ pub fn shoot(
             return Ok(false);
         }
         if frame > 0 {
-            main.step(ticks_per_frame);
-            if let Some(f) = fork.as_deref_mut() {
-                f.step(ticks_per_frame);
+            // The altered world takes the original's food, as it did live.
+            match fork.as_deref_mut() {
+                Some(f) => main.step_with_follower(f, ticks_per_frame),
+                None => main.step(ticks_per_frame),
             }
         }
         let fork_ref = fork.as_deref();

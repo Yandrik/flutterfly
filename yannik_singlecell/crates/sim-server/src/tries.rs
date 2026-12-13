@@ -1,13 +1,14 @@
 //! `random-tries`: one world forked N times, each try changing a random cell in a random way.
 //!
-//! The world is warmed up once and its nutrient supply frozen, as when forking in the dashboard.
-//! Every try starts from that same fork state, makes its change and runs to each measuring point,
-//! where it is compared with the unchanged world. Try `i` depends only on the seed, the fork state
+//! The world is warmed up once. Every try starts from that same fork state, makes its change and
+//! runs to each measuring point, where it is compared with the unchanged world. As in the
+//! dashboard, the altered world takes the unchanged world's food supply after every tick in place
+//! of its own thermostat's, so a change spreads from its cell instead of reaching everywhere. Try `i` depends only on the seed, the fork state
 //! and the kinds, so the results do not depend on how many workers ran them or in which order.
 //!
 //! The output folder holds:
-//! - `run.json`: the settings, the fork tick and hash, and the frozen config;
-//! - `origin.flf`: the world at the fork (with its unfrozen config, like a saved experiment);
+//! - `run.json`: the settings, the fork tick and hash, and the config;
+//! - `origin.flf`: the world at the fork, like a saved experiment's;
 //! - `tries.jsonl`: one line per finished try, written as tries finish. Running the command again
 //!   on the folder continues the run, and a larger `--tries` adds tries;
 //! - `summary.json`: rankings and divergence by kind and size of change.
@@ -23,11 +24,10 @@ use serde_json::json;
 use sim_core::butterfly::{InterventionRecord, Intervention, RandomTries, Target, TryKind, resolve};
 use sim_core::checkpoint::state_checkpoint_writer;
 use sim_core::config::{CameraState, RenderConfig};
-use sim_core::engine::frozen_supply;
 use sim_core::experiment::altered_state;
 use sim_core::{
     EngineState, EvalMap, EvalMapExtractor, GpuContext, SimConfig, SimEngine, SimRenderer,
-    read_checkpoint_state,
+    SimStats, read_checkpoint_state,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Write};
@@ -97,7 +97,7 @@ struct RunFile {
     fork_live: u32,
     /// Hash of the fork state on the GPU.
     fork_hash: String,
-    /// The config every world runs with: the original's, with its nutrient supply frozen.
+    /// The config every world runs with.
     config: SimConfig,
     gpu: String,
     compute_shader_hash: String,
@@ -148,6 +148,8 @@ impl TryLine {
 
 /// The unchanged world at every measuring point, on one GPU.
 struct Control {
+    /// Its food supply on every tick up to each measuring point from the one before.
+    supply: Vec<Vec<SimStats>>,
     maps: Vec<EvalMap>,
     hashes: Vec<[u8; 32]>,
     refused: Vec<u64>,
@@ -241,7 +243,7 @@ fn start_run(args: &Args, gpu: &GpuContext) -> Result<(RunFile, EngineState)> {
     }
     let (engine, warmup) = warm_up(gpu, &input, args.warmup)?;
     let origin = engine.download_state();
-    let config = frozen_supply(engine.config(), &origin.stats);
+    let config = engine.config().clone();
     let kinds = args.kinds.clone().unwrap_or(TryKind::ALL.to_vec());
     let seed = args.seed.unwrap_or(1);
     let kinds_used = RandomTries::new(&origin, &config, seed, &kinds)?.kinds().to_vec();
@@ -266,11 +268,9 @@ fn start_run(args: &Args, gpu: &GpuContext) -> Result<(RunFile, EngineState)> {
     };
     drop(fork);
     std::fs::create_dir_all(&args.output)?;
-    // The world as it was before the fork, with its own config: the dashboard freezes the supply
-    // again when it opens a saved try, and gets the config above.
     let write = state_checkpoint_writer(
         Arc::new(origin.clone()),
-        engine.config().clone(),
+        run.config.clone(),
         engine.shader_hash(),
         &gpu.info.name,
         &SimRenderer::embedded_shader_hash(),
@@ -500,8 +500,8 @@ fn duration(seconds: f64) -> String {
     }
 }
 
-/// Runs the unchanged world twice in lockstep to every measuring point, checking that it replays
-/// exactly, and keeps its maps.
+/// Runs the unchanged world to every measuring point, recording its food supply, and a copy that
+/// follows that supply as the tries do, checking that they stay identical. Keeps the maps.
 fn control(gpu: &GpuContext, shared: &Shared) -> Result<Control> {
     let new = || -> Result<SimEngine> {
         let mut engine = SimEngine::new(gpu.device.clone(), gpu.queue.clone(), shared.run.config.clone())?;
@@ -516,11 +516,11 @@ fn control(gpu: &GpuContext, shared: &Shared) -> Result<Control> {
         "GPU {} does not reproduce the fork state",
         gpu.info.name
     );
-    let mut control = Control { maps: Vec::new(), hashes: Vec::new(), refused: Vec::new() };
+    let mut control = Control { supply: Vec::new(), maps: Vec::new(), hashes: Vec::new(), refused: Vec::new() };
     let (mut previous, mut refused) = (0, 0);
     for &offset in &shared.run.samples {
-        let left = a.step_counting_refusals(offset - previous);
-        let right = b.step_counting_refusals(offset - previous);
+        let (left, supply) = a.step_recording_stats(offset - previous);
+        let right = b.step_supplied_counting_refusals(&supply);
         let hash = a.compute_state_hash();
         ensure!(
             left == right && hash == b.compute_state_hash(),
@@ -530,6 +530,7 @@ fn control(gpu: &GpuContext, shared: &Shared) -> Result<Control> {
         refused += left;
         let map = extractor.extract(&a)?;
         ensure!(map.metrics.non_finite_count == 0, "non-finite unchanged world at +{offset}");
+        control.supply.push(supply);
         control.maps.push(map);
         control.hashes.push(hash);
         control.refused.push(refused);
@@ -603,10 +604,9 @@ fn one_try(
     line.description = record.describe();
     line.record = Some(record);
     engine.upload_state(&altered_state(shared.origin, &record)?)?;
-    let (mut previous, mut refused) = (0, 0);
+    let mut refused = 0;
     for (i, &offset) in run.samples.iter().enumerate() {
-        refused += engine.step_counting_refusals(offset - previous);
-        previous = offset;
+        refused += engine.step_supplied_counting_refusals(&control.supply[i]);
         let identical = engine.compute_state_hash() == control.hashes[i];
         let map = extractor.extract(engine)?;
         ensure!(map.metrics.non_finite_count == 0, "non-finite world in try {index} at +{offset}");
@@ -620,7 +620,7 @@ fn one_try(
             difference: diff,
         });
         line.capacity_limited = refused > 0 || control.refused[i] > 0;
-        // Identical worlds stay identical, and an empty one stays empty: nothing more to measure.
+        // Identical worlds stay identical (they get the same food), and an empty one stays empty.
         if identical {
             line.absorbed_at = Some(offset);
             break;
@@ -921,7 +921,7 @@ mod tests {
         assert!(run(args(&dir, "one", None, 4, 1)).is_err(), "a run cannot shrink");
 
         // The saved tries open in the dashboard as the same change: it loads the fork point and
-        // forks it again with the frozen supply.
+        // forks it again.
         let summary: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("one").join(SUMMARY)).unwrap()).unwrap();
         let saved: Vec<_> = summary["most_divergent"]
@@ -941,10 +941,6 @@ mod tests {
             let target = Target { tick: r.tick, slot: r.slot, cell_id: r.cell_id };
             let exp = Experiment::create(&mut main, state, &target, r.action).unwrap();
             assert_eq!(exp.record, r);
-            assert_eq!(
-                serde_json::to_value(exp.config()).unwrap()["oasis_power"],
-                serde_json::to_value(&file.config).unwrap()["oasis_power"]
-            );
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

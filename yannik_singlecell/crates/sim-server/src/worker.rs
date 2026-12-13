@@ -338,7 +338,7 @@ fn run_worker_thread(
                     if matches!(msg, ClientMessage::LoadJob { .. } | ClientMessage::BreedSpecimen { .. })
                         && let Some(live) = experiment.take()
                     {
-                        // A new world ends the experiment; the original keeps its thermostat.
+                        // A new world ends the experiment.
                         if let Err(e) = live.exp.end(&mut engine, Keep::Original) {
                             warn!(gpu = gpu_id, "Ending the experiment failed: {e:#}");
                         }
@@ -1418,14 +1418,14 @@ fn handle_fork_command(msg: ClientMessage, lab: &mut Lab) -> Option<ServerMessag
         ClientMessage::ForkEnd { keep } => status((|| {
             let live = lab.experiment.take().context("There is no experiment")?;
             let record = live.exp.record;
-            let restore = live.exp.restore_config().clone();
+            let config = live.exp.config().clone();
             let origin = live.exp.end(lab.engine, keep)?;
             *lab.config = lab.engine.config().clone();
             *lab.force_render = true;
             Ok(match keep {
                 Keep::Original => "Continuing the original world".to_owned(),
                 Keep::Altered => {
-                    *lab.run_start = RunStart::Fork { origin, record, config: Box::new(restore) };
+                    *lab.run_start = RunStart::Fork { origin, record, config: Box::new(config) };
                     "Continuing the altered world".to_owned()
                 }
                 Keep::ForkPoint => {
@@ -1454,7 +1454,7 @@ fn handle_fork_command(msg: ClientMessage, lab: &mut Lab) -> Option<ServerMessag
         ClientMessage::ForkSave { name } => status((|| {
             let live = lab.experiment.as_ref().context("There is no experiment to save")?;
             let exp = &live.exp;
-            let config = exp.restore_config();
+            let config = exp.config();
             let render_hash = lab.renderer.shader_hash();
             let file = ExperimentFile {
                 version: 0,

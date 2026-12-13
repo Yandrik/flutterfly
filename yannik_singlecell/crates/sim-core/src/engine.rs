@@ -781,16 +781,15 @@ fn texels(n: u32) -> u64 {
 // SimEngine
 // ================================================================================================
 
-/// `config` with the food supply held at the level `stats` shows: see [`SimEngine::freeze_supply`].
-pub fn frozen_supply(config: &SimConfig, stats: &SimStats) -> SimConfig {
-    let mut config = config.clone();
-    if !config.replace_energy {
-        config.oasis_power = stats.oasis_power_eff;
-        config.ambient_energy = stats.ambient_energy_eff;
-        config.thermostat_gamma = 0.0;
-    }
-    config
-}
+/// Where the food supply set by the thermostat sits in [`SimStats`]: `oasis_power_eff`, then
+/// `ambient_energy_eff`. A follower world takes these 8 bytes from its leader after every tick.
+const SUPPLY_OFFSET: u64 = std::mem::offset_of!(SimStats, oasis_power_eff) as u64;
+const SUPPLY_SIZE: u64 = 8;
+const _: () = assert!(
+    std::mem::offset_of!(SimStats, ambient_energy_eff) as u64 == SUPPLY_OFFSET + 4
+        && SUPPLY_OFFSET % wgpu::COPY_BUFFER_ALIGNMENT == 0
+        && STATS_SIZE % wgpu::COPY_BUFFER_ALIGNMENT == 0
+);
 
 pub struct SimEngine {
     device: Arc<wgpu::Device>,
@@ -941,23 +940,6 @@ impl SimEngine {
         self.config = config;
     }
 
-    /// Holds the food supply at its current level from the next tick on, i.e. switches the
-    /// population thermostat off without a jump. Blocks until all submitted ticks are done.
-    ///
-    /// The thermostat feeds the live count back into every oasis at once. Worlds that are forked to
-    /// compare a small local change must call this at the fork, on the shared state; otherwise one
-    /// cell more or less reaches the whole world within a tick. Without the thermostat the
-    /// population slowly drifts, and once it hits `max_cells` births compete world-wide for slots
-    /// (`SimStats::births_refused`), which couples distant regions as well.
-    pub fn freeze_supply(&mut self) {
-        self.config = self.frozen_supply_config();
-    }
-
-    /// The config [`Self::freeze_supply`] would switch to, without switching.
-    pub fn frozen_supply_config(&self) -> SimConfig {
-        frozen_supply(&self.config, &self.read_stats())
-    }
-
     /// Forgets the rewind history, freeing its memory. It starts again with the next
     /// [`Self::step_with_rewind`].
     pub fn clear_rewind(&mut self) {
@@ -998,28 +980,113 @@ impl SimEngine {
     /// Submits `steps` ticks. Returns without waiting for them, except that the CPU is throttled
     /// once the GPU is more than a few submissions behind.
     pub fn step(&mut self, steps: u32) {
-        self.step_recording(steps, None);
+        self.step_recording(steps, None, None);
+    }
+
+    /// Advances this world and `follower` by `steps` ticks each, the follower taking this world's
+    /// food supply after every tick in place of what its own thermostat set.
+    ///
+    /// The thermostat scales every oasis by the live count, so one cell more or less in a forked
+    /// world would change its food everywhere within a tick. Following the leader, both worlds get
+    /// the same food while the leader runs exactly as it would alone. Neither waits for the GPU.
+    ///
+    /// # Panics
+    /// If the two engines are on different devices.
+    pub fn step_with_follower(&mut self, follower: &mut SimEngine, steps: u32) {
+        assert!(Arc::ptr_eq(&self.device, &follower.device), "a follower must share the device");
+        const CHUNK: u32 = 256;
+        if steps == 0 {
+            return;
+        }
+        // The queue runs submissions in order, so the follower has read each chunk of the tape
+        // before the leader overwrites it.
+        let tape = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("supply tape"),
+            size: STATS_SIZE * u64::from(steps.min(CHUNK)),
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut remaining = steps;
+        while remaining > 0 {
+            let n = remaining.min(CHUNK);
+            self.step_recording(n, Some(&tape), None);
+            follower.step_recording(n, None, Some(&tape));
+            remaining -= n;
+        }
     }
 
     /// Count refused divisions even on ticks between experiment samples. Copy the
     /// small stats block on the GPU each tick, then synchronize once per chunk.
-    pub fn step_counting_refusals(&mut self, mut steps: u32) -> u64 {
-        let staging = self.readback_buffer(STATS_SIZE * u64::from(steps.clamp(1, 1024)));
+    pub fn step_counting_refusals(&mut self, steps: u32) -> u64 {
         let mut refused = 0;
-        while steps > 0 {
-            let n = steps.min(1024);
-            self.step_recording(n, Some(&staging));
-            self.visit_mapped(&staging, STATS_SIZE * u64::from(n), &mut |bytes| {
-                for stats in bytemuck::cast_slice::<u8, SimStats>(bytes) {
-                    refused += u64::from(stats.births_refused());
-                }
-            });
-            steps -= n;
-        }
+        self.step_tracked(steps, None, &mut |stats| refused += u64::from(stats.births_refused()));
         refused
     }
 
-    fn step_recording(&mut self, steps: u32, record: Option<&wgpu::Buffer>) {
+    /// Like [`Self::step_counting_refusals`], also returning the stats after every tick: the food
+    /// supply a follower takes with [`Self::step_supplied_counting_refusals`].
+    pub fn step_recording_stats(&mut self, steps: u32) -> (u64, Vec<SimStats>) {
+        let mut refused = 0;
+        let mut tape = Vec::with_capacity(steps as usize);
+        self.step_tracked(steps, None, &mut |stats| {
+            refused += u64::from(stats.births_refused());
+            tape.push(*stats);
+        });
+        (refused, tape)
+    }
+
+    /// Steps `supply.len()` ticks as a follower of the world that recorded `supply` with
+    /// [`Self::step_recording_stats`] (see [`Self::step_with_follower`]). Returns refused births.
+    pub fn step_supplied_counting_refusals(&mut self, supply: &[SimStats]) -> u64 {
+        let mut refused = 0;
+        let steps = u32::try_from(supply.len()).expect("fewer than 2^32 ticks");
+        self.step_tracked(steps, Some(supply), &mut |stats| {
+            refused += u64::from(stats.births_refused());
+        });
+        refused
+    }
+
+    fn step_tracked(
+        &mut self,
+        steps: u32,
+        supply: Option<&[SimStats]>,
+        visit: &mut dyn FnMut(&SimStats),
+    ) {
+        const CHUNK: u32 = 1024;
+        let staging = self.readback_buffer(STATS_SIZE * u64::from(steps.clamp(1, CHUNK)));
+        let mut done = 0;
+        while done < steps {
+            let n = (steps - done).min(CHUNK);
+            let tape = supply.map(|supply| {
+                let ticks = &supply[done as usize..(done + n) as usize];
+                let tape = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("supply tape"),
+                    size: STATS_SIZE * u64::from(n),
+                    usage: wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: true,
+                });
+                tape.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(ticks));
+                tape.unmap();
+                tape
+            });
+            self.step_recording(n, Some(&staging), tape.as_ref());
+            self.visit_mapped(&staging, STATS_SIZE * u64::from(n), &mut |bytes| {
+                for stats in bytemuck::cast_slice::<u8, SimStats>(bytes) {
+                    visit(stats);
+                }
+            });
+            done += n;
+        }
+    }
+
+    /// Submits `steps` ticks. `record` receives the stats after each tick, and `supply` (a tape
+    /// recorded that way from a leader) overwrites the food supply after each tick.
+    fn step_recording(
+        &mut self,
+        steps: u32,
+        record: Option<&wgpu::Buffer>,
+        supply: Option<&wgpu::Buffer>,
+    ) {
         // Short command buffers keep the desktop responsive with millions of cells or large networks.
         // A tick costs about as much as 400 weight words per cell plus the weights themselves.
         let cost = |words: u32| 400 + u64::from(words);
@@ -1031,7 +1098,7 @@ impl SimEngine {
             let n = remaining.min(batch);
             remaining -= n;
             let mut encoder = self.encoder("sim step");
-            self.encode_ticks(&mut encoder, n, record, steps - remaining - n);
+            self.encode_ticks(&mut encoder, n, record, supply, steps - remaining - n);
             self.in_flight
                 .push_back(self.queue.submit([encoder.finish()]));
             if self.in_flight.len() > MAX_IN_FLIGHT
@@ -1045,7 +1112,7 @@ impl SimEngine {
 
     /// Records one tick. May be called repeatedly on the same encoder.
     pub fn step_into_encoder(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        self.encode_ticks(encoder, 1, None, 0);
+        self.encode_ticks(encoder, 1, None, None, 0);
     }
 
     fn encoder(&self, label: &str) -> wgpu::CommandEncoder {
@@ -1058,6 +1125,7 @@ impl SimEngine {
         encoder: &mut wgpu::CommandEncoder,
         n: u32,
         record: Option<&wgpu::Buffer>,
+        supply: Option<&wgpu::Buffer>,
         first: u32,
     ) {
         // Uniforms travel inside the command stream: `queue.write_buffer` would collapse several
@@ -1086,6 +1154,16 @@ impl SimEngine {
                 UNIFORM_SIZE,
             );
             self.encode_tick(encoder, u);
+            if let Some(tape) = supply {
+                // The next tick's field step reads it; the thermostat wrote it last in this one.
+                encoder.copy_buffer_to_buffer(
+                    tape,
+                    (u64::from(first) + i) * STATS_SIZE + SUPPLY_OFFSET,
+                    &self.gpu.stats,
+                    SUPPLY_OFFSET,
+                    SUPPLY_SIZE,
+                );
+            }
             if let Some(buffer) = record {
                 encoder.copy_buffer_to_buffer(
                     &self.gpu.stats, 0, buffer, (u64::from(first) + i) * STATS_SIZE, STATS_SIZE,
@@ -2457,8 +2535,6 @@ mod tests {
         for gpu in gpus().into_iter().take(1) {
             let mut control = engine(&gpu, &SimConfig::clonal_butterfly_512());
             control.step(400);
-            let before = control.read_stats();
-            control.freeze_supply();
             let state = control.download_state();
 
             // Births fill the lowest free slots first, so a death down there shifts all of them.
@@ -2479,14 +2555,14 @@ mod tests {
             let control_shape = control.rnn_shape();
             let mut births = 0;
             for _ in 0..20 {
-                control.step(1);
-                fork.step(1);
+                // The fork eats what the control's thermostat serves.
+                control.step_with_follower(&mut fork, 1);
                 let stats = [control.read_stats(), fork.read_stats()];
                 births += stats[0].births_accepted;
+                assert_eq!(stats[1].oasis_power_eff, stats[0].oasis_power_eff);
+                assert_eq!(stats[1].ambient_energy_eff, stats[0].ambient_energy_eff);
                 for s in stats {
                     assert_eq!(s.births_refused(), 0);
-                    assert_eq!(s.oasis_power_eff, before.oasis_power_eff);
-                    assert_eq!(s.ambient_energy_eff, before.ambient_energy_eff);
                 }
             }
             assert!(births > 1_000, "{births}");
