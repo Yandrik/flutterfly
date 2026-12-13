@@ -20,6 +20,13 @@ use crate::protocol::{ClientMessage, NetworkArgs};
 use crate::worker::{GpuWorkerHandle, WorkerCommand};
 
 const STEER_FILE: &str = "steer.json";
+/// The ranges of the sweep started last, which it reads at its start (`--ranges`).
+const RANGES_FILE: &str = "sweep_ranges.json";
+/// Every lever a sweep searches, with default ranges and limits; shared with the evaluator.
+pub const SEARCH_RANGES: &str =
+    include_str!("../../../evaluator/src/flutterfly_eval/search_ranges.json");
+/// Where cells get energy: the dissolved field, pellets alone, or both.
+const ENERGY_SOURCES: [&str; 3] = ["fields", "food", "mix"];
 const STATUS_FILE: &str = "sweep_status.json";
 const LOG_LINES: usize = 400;
 const WORLDS: [&str; 6] = ["256k", "512k", "1m", "1m-big", "2m", "2m-big"];
@@ -41,6 +48,88 @@ pub struct SweepRequest {
     /// Pause the live worlds on the sweep's GPUs until it ends.
     #[serde(default)]
     pub pause_live: bool,
+    /// `fields`, `food` or `mix`; none keeps the field-only default.
+    #[serde(default)]
+    pub energy: Option<String>,
+    /// Search ranges replacing the defaults of `search_ranges.json`, checked against its limits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ranges: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct RangeOption {
+    value: Value,
+}
+
+#[derive(Deserialize)]
+struct RangeSpec {
+    key: String,
+    kind: String,
+    #[serde(default)]
+    options: Vec<RangeOption>,
+    #[serde(default)]
+    limits: Option<(f64, f64)>,
+}
+
+#[derive(Deserialize)]
+struct RangeSpecs {
+    params: Vec<RangeSpec>,
+}
+
+fn range_specs() -> &'static [RangeSpec] {
+    static SPECS: std::sync::OnceLock<Vec<RangeSpec>> = std::sync::OnceLock::new();
+    SPECS.get_or_init(|| {
+        serde_json::from_str::<RangeSpecs>(SEARCH_RANGES)
+            .expect("search_ranges.json is valid")
+            .params
+    })
+}
+
+/// Mirrors `validate_range` in the evaluator's `search_space.py`.
+fn validate_range(key: &str, value: &Value) -> Result<()> {
+    let spec = range_specs()
+        .iter()
+        .find(|s| s.key == key)
+        .with_context(|| format!("'{key}' is not a searched parameter"))?;
+    let items = value
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .with_context(|| format!("the range of {key} must be a non-empty list"))?;
+    if spec.kind == "choice" {
+        for item in items {
+            ensure!(
+                spec.options.iter().any(|o| &o.value == item),
+                "{key} has no option {item}"
+            );
+        }
+        return Ok(());
+    }
+    let max_len = if spec.kind == "chirality" { 3 } else { 2 };
+    ensure!(
+        (2..=max_len).contains(&items.len()),
+        "the range of {key} must be [low, high]"
+    );
+    let numbers: Vec<f64> = items
+        .iter()
+        .map(|v| v.as_f64().filter(|n| n.is_finite()))
+        .collect::<Option<_>>()
+        .with_context(|| format!("the range of {key} must hold finite numbers"))?;
+    let (lo, hi) = (numbers[0], numbers[1]);
+    let (min, max) = spec.limits.context("range spec without limits")?;
+    ensure!(
+        min <= lo && lo <= hi && hi <= max,
+        "{key} needs {min} <= low <= high <= {max}, got {lo}..{hi}"
+    );
+    if spec.kind.starts_with("int") {
+        ensure!(
+            lo.fract() == 0.0 && hi.fract() == 0.0,
+            "the range of {key} must hold whole numbers"
+        );
+    }
+    if let Some(&share) = numbers.get(2) {
+        ensure!((0.0..=1.0).contains(&share), "the zero share of {key} must be within 0..1");
+    }
+    Ok(())
 }
 
 fn one() -> u32 {
@@ -206,6 +295,26 @@ fn find_launcher(explicit: Option<PathBuf>) -> Option<PathBuf> {
         .and_then(|p| p.canonicalize().ok())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_follow_the_shared_spec() {
+        assert!(range_specs().len() > 30);
+        assert!(validate_range("motor_strength", &json!([0.1, 0.3])).is_ok());
+        assert!(validate_range("motor_strength", &json!([0.3, 0.1])).is_err());
+        assert!(validate_range("motor_strength", &json!([0.1, 5.0])).is_err());
+        assert!(validate_range("chirality_scale", &json!([-0.5, 0.5, 0.2])).is_ok());
+        assert!(validate_range("chirality_scale", &json!([-0.5, 0.5, 2.0])).is_err());
+        assert!(validate_range("predation", &json!([true, false])).is_ok());
+        assert!(validate_range("predation", &json!([1])).is_err());
+        assert!(validate_range("food_oasis_count", &json!([1.5, 3])).is_err());
+        assert!(validate_range("seed", &json!([1, 2])).is_err());
+        assert!(validate_range("sensor_frame", &json!([])).is_err());
+    }
+}
+
 fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
@@ -313,6 +422,15 @@ impl SweepManager {
                 "unknown world preset '{world}'"
             );
         }
+        if let Some(energy) = &request.energy {
+            ensure!(
+                ENERGY_SOURCES.contains(&energy.as_str()),
+                "unknown energy source '{energy}'"
+            );
+        }
+        for (key, value) in &request.ranges {
+            validate_range(key, value)?;
+        }
         Ok(())
     }
 
@@ -389,6 +507,21 @@ impl SweepManager {
         if self.network.dense {
             args.push("--dense".into());
         }
+        let (food, replace) = match request.energy.as_deref() {
+            Some("food") => (true, true),
+            Some("mix") => (true, false),
+            _ => (false, false),
+        };
+        args.extend([
+            "--set".into(),
+            format!("food_particles={food}"),
+            "--set".into(),
+            format!("replace_energy={replace}"),
+        ]);
+        let ranges_path = archive.join(RANGES_FILE);
+        std::fs::write(&ranges_path, serde_json::to_vec_pretty(&request.ranges)?)
+            .context("could not write the search ranges")?;
+        args.extend(["--ranges".into(), ranges_path.to_string_lossy().into_owned()]);
 
         let mut command = tokio::process::Command::new("bash");
         command

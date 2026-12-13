@@ -1,6 +1,7 @@
 import { fetchSweep, putSteer, startSweep, stopSweep } from "./api";
 import { Segmented, Slider, Toggle } from "./controls";
 import type { ObjectiveSpec, Steer, SweepRequest, SweepStatus } from "./protocol";
+import { SearchRanges } from "./sweep-ranges";
 import { clamp, fmtCompact, fmtInt, h, loadPref, savePref, setText } from "./util";
 
 const POLL_SHOWN_MS = 2000;
@@ -99,6 +100,7 @@ export class SweepPanel {
   private readonly gpuPills = h("div", { class: "segmented", role: "group", "aria-label": "Sweep GPUs" });
   private readonly fast: Toggle;
   private readonly pause: Toggle;
+  private readonly searchRanges = new SearchRanges();
   private gpus: Set<number> | null;
 
   private readonly steerBox: HTMLFieldSetElement;
@@ -143,6 +145,7 @@ export class SweepPanel {
       field("World size", this.world),
       this.fast.el,
       this.pause.el,
+      this.searchRanges.el,
       this.startButton,
       this.launchNote,
     );
@@ -226,6 +229,7 @@ export class SweepPanel {
       h("h4", {}, "Environment"),
       this.pinResources.el,
       this.resources.el,
+      h("p", { class: "panel-note" }, "While set, overrides Ambient energy and Oasis power of the search ranges."),
       h("h4", {}, "Live population at the end of a trial"),
       h(
         "div",
@@ -349,6 +353,7 @@ export class SweepPanel {
 
   private edit(change: Partial<Steer>): void {
     this.steer = { ...this.steer, ...change };
+    this.searchRanges.setResourcesSet(this.steer.resources !== null);
     this.paintChips();
     this.actions.onSteer();
     window.clearTimeout(this.pushTimer);
@@ -385,6 +390,7 @@ export class SweepPanel {
       fast: this.fast.current,
       world: this.world.value || null,
       pause_live: this.pause.current,
+      ...this.searchRanges.request(),
     };
     if (!(request.trials >= 1) || !(request.workers_per_gpu >= 1)) {
       this.actions.onError("Trials and workers per GPU must be at least 1.");
@@ -477,6 +483,7 @@ export class SweepPanel {
       set(this.weights[key], spec?.[key] ?? base[key]);
     }
     set(this.pinResources, steer.resources !== null);
+    this.searchRanges.setResourcesSet(steer.resources !== null);
     set(this.resources, steer.resources ?? DEFAULT_RESOURCES);
     this.resources.disabled = steer.resources === null;
     set(this.explore, steer.explore_fraction ?? DEFAULT_EXPLORE);

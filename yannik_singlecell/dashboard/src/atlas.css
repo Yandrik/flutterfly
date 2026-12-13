@@ -458,3 +458,56 @@ button.chip { display: inline-flex; align-items: center; gap: 6px; min-height: 2
 .steer-boost { min-width: 78px; text-align: center; font: 12px var(--mono); color: var(--ink-3); }
 .steer-boost.is-set { color: var(--lamp); }
 button.danger { border-color: var(--bad); color: var(--bad); }
+
+/* --- Sweep search ranges ----------------------------------------------------------------------- */
+.sweep-ranges { display: grid; gap: 10px; }
+.range-groups { display: grid; gap: 10px; }
+.range-groups[open] > summary { margin-bottom: 8px; }
+.range-body { display: grid; gap: 14px; margin-bottom: 10px; }
+.range-group { display: grid; gap: 12px; }
+.range-group h4 { margin: 0; }
+.range-row { display: grid; gap: 6px; padding-left: 8px; border-left: 2px solid transparent; }
+.range-row.changed { border-left-color: var(--lamp); }
+.range-row.overridden { opacity: 0.6; }
+.range-row .panel-note { margin: 0; font-size: 11px; }
+
+.range2 { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; align-items: center; }
+.range2 > label { color: var(--ink-2); }
+.range2-ends { display: inline-flex; align-items: center; gap: 4px; color: var(--ink-3); }
+.range2-ends input[type="number"] {
+  width: 72px;
+  min-height: 22px;
+  padding: 0 4px;
+  font: 12px var(--mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.range2-track { grid-column: 1 / -1; position: relative; height: 18px; }
+/* Thumbs are 13px wide, so their centres run from 6.5px to the width minus 6.5px. */
+.range2-track::before,
+.range2-track::after {
+  content: "";
+  position: absolute;
+  top: 7.5px;
+  height: 3px;
+  border-radius: 2px;
+}
+.range2-track::before { left: 6.5px; right: 6.5px; background: rgb(255 255 255 / 0.13); }
+.range2-track::after {
+  left: calc(6.5px + (100% - 13px) * var(--lo, 0));
+  width: calc((100% - 13px) * (var(--hi, 1) - var(--lo, 0)));
+  background: var(--lamp);
+}
+.range2-track input[type="range"] {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  --track: none;
+}
+.range2-track input[type="range"].top { z-index: 1; }
+.range2-track input[type="range"]::-webkit-slider-thumb { pointer-events: auto; cursor: pointer; }
+.range2-track input[type="range"]::-moz-range-thumb { pointer-events: auto; cursor: pointer; }
+.range2-track input[type="range"]:focus-visible { outline: none; }
+.range2-track input[type="range"]:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--lamp); outline-offset: 2px; }
+.range2-track input[type="range"]:focus-visible::-moz-range-thumb { outline: 2px solid var(--lamp); outline-offset: 2px; }
+.range2-track:has(input:disabled) { opacity: 0.45; }
