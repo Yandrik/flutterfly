@@ -1,8 +1,8 @@
-"""Real Vulkan regression suite. Run after cargo build --release."""
+"""Real Vulkan regression suite. Run after the locked MSVC release build."""
 import json, subprocess, tempfile, sys, hashlib
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-EXE=ROOT/'target/release/flutter-wgpu.exe'
+EXE=ROOT/'target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe'
 
 def main(root):
     rows={}

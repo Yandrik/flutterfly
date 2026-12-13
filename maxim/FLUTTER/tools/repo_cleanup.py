@@ -26,6 +26,9 @@ def plan(root):
         if rel.is_absolute() or '..' in rel.parts or rel.parts[0]!='docs':raise ValueError('Unsafe cleanup manifest')
         f=root/rel;path=to_repo(rel)
         if f.is_symlink() or not f.resolve().is_relative_to(root.resolve()):raise ValueError('Unsafe cleanup path')
+        if path not in tracked:
+            if f.exists():skipped.append([path,'untracked local file; preserve']);continue
+            absent.append(path);continue
         if path in tracked and dirty(path):skipped.append([path,'already staged']);continue
         if f.is_file():data=f.read_bytes()
         elif path in tracked:data=index_bytes(path)

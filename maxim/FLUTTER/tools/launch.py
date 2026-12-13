@@ -6,6 +6,23 @@ import os, json, math, re, secrets, subprocess, sys, threading, time, webbrowser
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 ROOT = Path(__file__).resolve().parent.parent
+def application_version():
+    section = None
+    for line in (ROOT / 'Cargo.toml').read_text(encoding='utf-8').splitlines():
+        text = line.split('#', 1)[0].strip()
+        if text.startswith('[') and text.endswith(']'):
+            section = text[1:-1].strip()
+            continue
+        if section == 'package.metadata.flutter' and '=' in text:
+            key, value = text.split('=', 1)
+            if key.strip() == 'application-version':
+                version = value.strip().strip('"')
+                if re.fullmatch(r'\d+\.\d+(?:\.\d+)?', version):
+                    return version
+                raise RuntimeError('Cargo.toml has an invalid Flutter application-version')
+    raise RuntimeError('Cargo.toml is missing package.metadata.flutter.application-version')
+
+APP_VERSION = application_version()
 SMOKE_TICKS = 96
 from videos import VideoManager
 from analysis_wire import MAGIC as ANALYSIS_MAGIC, json_payload as analysis_json_payload
@@ -623,7 +640,7 @@ class Handler(BaseHTTPRequestHandler):
         assets={'/videos.js':('videos.js','text/javascript; charset=utf-8'),'/field-view.js':('field-view.js','text/javascript; charset=utf-8'),'/discovery.js':('discovery.js','text/javascript; charset=utf-8'),'/analysis-wire.js':('analysis-wire.js','text/javascript; charset=utf-8'),'/app.js':('app.js','text/javascript; charset=utf-8'),'/environments.js':('environments.js','text/javascript; charset=utf-8'),'/optics.js':('optics.js','text/javascript; charset=utf-8'),'/morphology.js':('morphology.js','text/javascript; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8')}
         if u.path in assets:
             name,kind=assets[u.path];return self.reply((ROOT/'web'/name).read_bytes(),kind=kind)
-        if u.path=='/api/meta':return self.reply({'version':'0.40','environments':catalog(),'schema':{k:[v[0].__name__,*v[1:]] for k,v in SCHEMA.items()},'presets':[{'name':n,'description':d,'config':DEFAULT|p,'primary':i<len(ACTIVE_PRESETS)} for i,(n,d,p) in enumerate(PRESETS)],'initial':m.initial,'defaults':DEFAULT,'adapters':{i:v[2] for i,v in m.found.items()},'token':m.token,'architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4}})
+        if u.path=='/api/meta':return self.reply({'version':APP_VERSION,'environments':catalog(),'schema':{k:[v[0].__name__,*v[1:]] for k,v in SCHEMA.items()},'presets':[{'name':n,'description':d,'config':DEFAULT|p,'primary':i<len(ACTIVE_PRESETS)} for i,(n,d,p) in enumerate(PRESETS)],'initial':m.initial,'defaults':DEFAULT,'adapters':{i:v[2] for i,v in m.found.items()},'token':m.token,'architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4}})
         if u.path=='/api/videos':return self.reply(m.videos.status())
         if u.path.startswith('/api/videos/file/'):
             try:path=m.videos.path(u.path.split('/')[-1]);return self.video_file(path)

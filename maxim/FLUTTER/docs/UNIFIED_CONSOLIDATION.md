@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Source baseline: the supplied `flutterfly.zip`, `maxim/FLUTTER` v0.21. Both `yannik/` and `yannik_singlecell/` were inspected and left untouched. The delivered directory is standalone FLUTTER. Prior peer-specific runtime code and fixtures are preserved as non-runtime archival material in `docs/archive/v021-dual-runtime-source.zip` and `peer-configs/`. The supplied checkout contains no `sources/` tree. Historical findings and peer observations are secondary evidence; Fraser's original source and FrankenLife source are not available. No Fraser parity, exact peer dynamics, or functional multicellularity claim is made.
+Source baseline: the supplied `flutterfly.zip`, `maxim/FLUTTER` v0.21. Both `yannik/` and `yannik_singlecell/` were inspected and left untouched. The delivered directory is standalone FLUTTER. Prior peer-specific runtime code and fixtures are preserved as non-runtime archival material; curated peer configurations remain under `docs/archive/peer-configs/`. The historical v0.21 source ZIP is retained with the external FLUTTER synchronization evidence archive rather than the current source bundle. The supplied checkout contains no `sources/` tree. Historical findings and peer observations are secondary evidence; Fraser's original source and FrankenLife source are not available. No Fraser parity, exact peer dynamics, or functional multicellularity claim is made.
 
 ## Mechanism comparison and decision register
 

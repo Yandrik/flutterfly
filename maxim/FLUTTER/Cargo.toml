@@ -2,6 +2,10 @@
 name = "flutter-wgpu"
 version = "0.22.0"
 edition = "2021"
+
+[package.metadata.flutter]
+application-version = "0.40"
+
 [dependencies]
 wgpu = "=0.19.4"
 pollster = "=0.3.0"

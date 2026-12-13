@@ -30,6 +30,8 @@ param(
     [ValidateRange(0,200)][int]$Chemotaxis = 0,
     [ValidateRange(1,8)][int]$Reach = 3,
     [switch]$SetupOnly,
+    [switch]$Validate,
+    [switch]$Rebuild,
     [switch]$NoBrowser,
     [switch]$AutoStart,
     [switch]$RecordSnapshots,
@@ -38,6 +40,12 @@ param(
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $Root
+$script:RustToolchain = 'stable-x86_64-pc-windows-msvc'
+$script:CargoTarget = 'x86_64-pc-windows-msvc'
+$script:RustupExe = $null
+$script:CargoExe = $null
+$script:TargetDir = $null
+$script:Engine = $null
 function Say([string]$Message) { Write-Host "`n== $Message ==" -ForegroundColor Cyan }
 function Refresh-Path {
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
@@ -51,6 +59,85 @@ function Require-Command([string]$Name) {
 function Run-Checked([string]$Exe, [string[]]$Arguments) {
     & $Exe @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Exe failed (exit $LASTEXITCODE). See the error above." }
+}
+function Invoke-Cargo([string[]]$Arguments) {
+    if ($script:RustupExe) {
+        & $script:RustupExe run $script:RustToolchain cargo @Arguments
+    } else {
+        & $script:CargoExe @Arguments
+    }
+    if ($LASTEXITCODE -ne 0) { throw "Cargo $($Arguments -join ' ') failed (exit $LASTEXITCODE). See the error above." }
+}
+function Set-BuildPaths {
+    if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+        $script:TargetDir = Join-Path $Root 'target'
+    } elseif ([IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) {
+        $script:TargetDir = [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
+    } else {
+        $script:TargetDir = [IO.Path]::GetFullPath((Join-Path $Root $env:CARGO_TARGET_DIR))
+    }
+    $script:Engine = Join-Path $script:TargetDir (Join-Path $script:CargoTarget 'release\flutter-wgpu.exe')
+}
+function Ensure-Rust([bool]$AllowInstall) {
+    Refresh-Path
+    $rustup = Get-Command rustup.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($rustup) {
+        $script:RustupExe = $rustup.Source
+        $installed = @(& $script:RustupExe toolchain list)
+        if (-not ($installed -match '^stable-x86_64-pc-windows-msvc(\s|$)')) {
+            if (-not $AllowInstall) { throw "Rust toolchain $script:RustToolchain is missing. Run Start-FLUTTER.cmd -SetupOnly to install missing prerequisites." }
+            Run-Checked $script:RustupExe @('toolchain','install',$script:RustToolchain,'--profile','minimal')
+        }
+        $targets = @(& $script:RustupExe target list --toolchain $script:RustToolchain --installed)
+        if ($targets -notcontains $script:CargoTarget) {
+            if (-not $AllowInstall) { throw "Rust target $script:CargoTarget is missing. Run Start-FLUTTER.cmd -SetupOnly to install missing prerequisites." }
+            Run-Checked $script:RustupExe @('target','add','--toolchain',$script:RustToolchain,$script:CargoTarget)
+        }
+        Run-Checked $script:RustupExe @('run',$script:RustToolchain,'cargo','--version')
+        Run-Checked $script:RustupExe @('run',$script:RustToolchain,'rustc','-Vv')
+        Write-Host "Rust toolchain: $script:RustToolchain"
+        return
+    }
+
+    $rustc = Get-Command rustc.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $cargo = Get-Command cargo.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $hostInfo = if ($rustc -and $cargo) { @(& $rustc.Source -vV) } else { @() }
+    if ($hostInfo -notmatch 'host: x86_64-pc-windows-msvc') {
+        if (-not $AllowInstall) { throw 'A native x86_64-pc-windows-msvc Rust toolchain is missing. Run Start-FLUTTER.cmd -SetupOnly to install missing prerequisites.' }
+        Install-Package 'Rustlang.Rustup'
+        Refresh-Path
+        $rustup = Get-Command rustup.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $rustup) { throw 'Rustup was installed but is not available on PATH. Restart the launcher and rerun -SetupOnly.' }
+        $script:RustupExe = $rustup.Source
+        Ensure-Rust $AllowInstall
+        return
+    }
+    $script:CargoExe = $cargo.Source
+    Run-Checked $script:CargoExe @('--version')
+    Run-Checked $rustc.Source @('-Vv')
+    Write-Host 'Rust toolchain: standalone native MSVC toolchain'
+}
+function Ensure-BuildTools([bool]$AllowInstall) {
+    $vs = Find-MSVC
+    $sdk = Find-SDK
+    if ($vs -and $sdk) { Write-Host "Reusing MSVC: $vs"; return }
+    if (-not $AllowInstall) { throw 'MSVC Build Tools and the Windows SDK are required to build. Run Start-FLUTTER.cmd -SetupOnly to install missing prerequisites.' }
+
+    # Repair an existing Build Tools installation via the official installer if necessary.
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $buildTools = $null
+    if (Test-Path -LiteralPath $vswhere) { $buildTools = & $vswhere -latest -products Microsoft.VisualStudio.Product.BuildTools -property installationPath | Select-Object -First 1 }
+    if (-not $vs -and $buildTools) {
+        Say 'Adding C++ tools and Windows SDK to existing Build Tools'
+        $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\setup.exe'
+        $modifyArgs = 'modify --installPath "' + $buildTools.Trim() + '" --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive --norestart'
+        $p = Start-Process -FilePath $installer -ArgumentList $modifyArgs -Verb RunAs -Wait -PassThru
+        if ($p.ExitCode -ne 0) { throw "Visual Studio installer returned $($p.ExitCode). Restart if required or complete the C++ workload in Visual Studio Installer, then rerun." }
+    } else {
+        Install-Package 'Microsoft.VisualStudio.2022.BuildTools' '--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
+    }
+    if (-not (Find-MSVC) -or -not (Find-SDK)) { throw 'MSVC or Windows SDK still missing. Open Visual Studio Installer and complete Desktop development with C++, then rerun.' }
+    Write-Host "Reusing MSVC: $(Find-MSVC)"
 }
 function Install-Package([string]$Id, [string]$Override = '') {
     $winget = Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -110,55 +197,53 @@ try {
     if (-not (Test-Path -LiteralPath 'Cargo.toml')) { throw 'Extract the complete ZIP before starting.' }
     if ($PSBoundParameters.ContainsKey('Initial') -and $PSBoundParameters.ContainsKey('Capacity') -and $Initial -gt $Capacity) { throw 'Initial must not exceed Capacity.' }
     if ($Adapters -and (($Task -eq 'Observatory' -and $Adapters -notmatch '^\d+,\d+,\d+$') -or ($Task -ne 'Observatory' -and $Adapters -notmatch '^\d+(,\d+){0,2}$'))) { throw 'Adapter indices must be comma-separated (three for Observatory; one to three for batch tasks).' }
-    Say 'Checking prerequisites (internet access needed for first setup)'
+    $modeCount = @(@($SetupOnly,$Validate,$Rebuild) | Where-Object { [bool]$_ }).Count
+    if ($modeCount -gt 1) { throw 'Choose only one of -SetupOnly, -Validate or -Rebuild.' }
+    Set-BuildPaths
+    $isSetup = [bool]$SetupOnly
+    Say $(if ($isSetup) { 'Checking setup prerequisites (only missing prerequisites are installed)' } elseif ($Validate) { 'Checking validation prerequisites' } else { 'Checking launch prerequisites' })
     Refresh-Path
-    $vs = Find-MSVC
-    $sdk = Find-SDK
-    if (-not $vs -or -not $sdk) {
-        # Repair an existing Build Tools installation via the official installer if necessary.
-        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-        $buildTools = $null
-        if (Test-Path -LiteralPath $vswhere) { $buildTools = & $vswhere -latest -products Microsoft.VisualStudio.Product.BuildTools -property installationPath | Select-Object -First 1 }
-        if ($buildTools) {
-            Say 'Adding C++ tools and Windows SDK to existing Build Tools'
-            $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\setup.exe'
-            $modifyArgs = 'modify --installPath "' + $buildTools.Trim() + '" --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive --norestart'
-            $p = Start-Process -FilePath $installer -ArgumentList $modifyArgs -Verb RunAs -Wait -PassThru
-            if ($p.ExitCode -ne 0) { throw "Visual Studio installer returned $($p.ExitCode). Restart if required or complete the C++ workload in Visual Studio Installer, then rerun." }
-        } else {
-            Install-Package 'Microsoft.VisualStudio.2022.BuildTools' '--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
-        }
-        if (-not (Find-MSVC) -or -not (Find-SDK)) { throw 'MSVC or Windows SDK still missing. Open Visual Studio Installer and complete Desktop development with C++, then rerun.' }
-    } else { Write-Host "Reusing MSVC: $vs" }
-    if (-not (Get-Command rustup.exe -ErrorAction SilentlyContinue)) {
-        # Existing standalone cargo/rustc are supported if they target MSVC.
-        $rustc = Get-Command rustc.exe -ErrorAction SilentlyContinue
-        $cargo = Get-Command cargo.exe -ErrorAction SilentlyContinue
-        $hostInfo = if ($rustc -and $cargo) { & $rustc.Source -vV } else { @() }
-        if (-not ($hostInfo -match 'host: x86_64-pc-windows-msvc')) { Install-Package 'Rustlang.Rustup' }
-    }
-    Refresh-Path
-    $rustup = Get-Command rustup.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    $toolchain = @()
-    if ($rustup) {
-        $tc = 'stable-x86_64-pc-windows-msvc'
-        $installed = & $rustup.Source toolchain list
-        if (-not ($installed -match '^stable-x86_64-pc-windows-msvc(\s|$)')) { Run-Checked $rustup.Source @('toolchain','install',$tc,'--profile','minimal') }
-        $toolchain = @("+$tc")
-    }
-    $cargoExe = Require-Command 'cargo.exe'
-    Run-Checked $cargoExe ($toolchain + @('--version'))
+    if ($isSetup) { Ensure-BuildTools $true }
+    elseif (-not (Find-MSVC) -or -not (Find-SDK)) { throw 'MSVC Build Tools and the Windows SDK are required to build. Run Start-FLUTTER.cmd -SetupOnly to install missing prerequisites.' }
+    Ensure-Rust $isSetup
     $pythonExe = Find-Python
-    if (-not $pythonExe) { Install-Package 'Python.Python.3.14'; $pythonExe = Find-Python }
-    if (-not $pythonExe) { throw 'Python 3.9+ not detected. Install Python from python.org and rerun.' }
+    if (-not $pythonExe -and $isSetup) { Install-Package 'Python.Python.3.14'; $pythonExe = Find-Python }
+    if (-not $pythonExe) { throw 'Python 3.9+ not detected. Run Start-FLUTTER.cmd -SetupOnly to install missing prerequisites.' }
     Write-Host "Python: $pythonExe"
-    Say 'Validating source and building release engine'
-    Run-Checked $pythonExe @('tests/run_reference.py')
-    Run-Checked $cargoExe ($toolchain + @('test','--locked','--release','--target','x86_64-pc-windows-msvc','--target-dir','target'))
-    Run-Checked $cargoExe ($toolchain + @('build','--locked','--release','--bin','flutter-wgpu','--target','x86_64-pc-windows-msvc','--target-dir','target'))
-    if ($SetupOnly) { Say 'Setup and source tests complete'; exit 0 }
-    $engine = Join-Path $Root 'target\x86_64-pc-windows-msvc\release\flutter-wgpu.exe'
-    if (-not (Test-Path -LiteralPath $engine)) { throw "Release executable missing: $engine" }
+    Write-Host "Cargo target: $script:CargoTarget; release profile; target directory: $script:TargetDir"
+
+    if ($Validate) {
+        Say 'Running portable reference tests'
+        Run-Checked $pythonExe @('tests/run_reference.py')
+        Say 'Running Rust unit tests'
+        Invoke-Cargo @('test','--locked','--release','--target',$script:CargoTarget,'--','--nocapture')
+        Say 'Running native GPU regression tests sequentially'
+        Invoke-Cargo @('test','--locked','--release','--target',$script:CargoTarget,'--','--ignored','--nocapture','--test-threads=1')
+        Say 'Portable and native validation complete'
+        exit 0
+    }
+
+    if ($isSetup) {
+        Say 'Building locked release engine'
+        Invoke-Cargo @('build','--locked','--release','--bin','flutter-wgpu','--target',$script:CargoTarget)
+        if (-not (Test-Path -LiteralPath $script:Engine)) { throw "Release executable missing after successful Cargo build: $script:Engine" }
+        Write-Host "Release executable: $script:Engine"
+        Say 'Setup and release build complete'
+        exit 0
+    }
+
+    if ($Rebuild) {
+        Say 'Rebuilding the application package; Cargo dependencies are retained'
+        # Cargo's target-scoped clean does not match the configured target-dir on
+        # some Cargo versions. Package+profile keeps dependencies and clears only
+        # FLUTTER's release outputs across any legacy target subdirectory.
+        Invoke-Cargo @('clean','--package','flutter-wgpu','--profile','release')
+    }
+    Say 'Checking Cargo freshness and building only when inputs require it'
+    Invoke-Cargo @('build','--locked','--release','--bin','flutter-wgpu','--target',$script:CargoTarget)
+    if (-not (Test-Path -LiteralPath $script:Engine)) { throw "Release executable missing after successful Cargo build: $script:Engine" }
+    Write-Host "Release executable: $script:Engine"
+    $engine = $script:Engine
     if ($Task -ne 'Observatory') {
         # Headless tasks are finite. Explicitly supplied values override task defaults.
         $taskTicks = if ($PSBoundParameters.ContainsKey('Ticks')) { $Ticks } elseif ($Task -eq 'Benchmark') { 4000 } else { 30000 }
