@@ -568,6 +568,7 @@ class Sweep:
                 trajectory,
                 macro_paths[-1],
                 last_ckpt,
+                seed_bank,
                 work / "genomes.flgb",
                 organism_dna if organism_dna.exists() else None,
                 gpu,
@@ -591,6 +592,7 @@ class Sweep:
         trajectory: np.ndarray,
         macro: Path,
         checkpoint: Path,
+        seed_bank: Path | None,
         genomes: Path,
         organism_dna: Path | None,
         gpu: int,
@@ -629,7 +631,10 @@ class Sweep:
         dna_parents = [
             p for p in (proposal.parent_exp_id, *proposal.partner_exp_ids) if p is not None
         ]
+        hash_path = checkpoint.parent / "initial_state_hash.txt"
         entry = ArchiveEntry(
+            used_founder_bank=seed_bank is not None,
+            initial_state_hash=hash_path.read_text().strip() if hash_path.exists() else None,
             exp_id=proposal.exp_id,
             generation=proposal.generation,
             parent_exp_id=proposal.parent_exp_id,
@@ -671,6 +676,9 @@ class Sweep:
             if best:
                 best.best_crop.save(out / "best_crop.png")
                 compose_motion_strip(best.crops, best.ticks).save(out / "motion_strip.png")
+            # Save the actual input, including merge fallbacks, before trial cleanup.
+            if seed_bank is not None:
+                shutil.copyfile(seed_bank, out / "founders.flgb")
             if genomes.exists():
                 shutil.copyfile(genomes, out / "genomes.flgb")
             if organism_dna is not None and organism_dna.exists():

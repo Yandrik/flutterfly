@@ -128,6 +128,8 @@ export interface ArchiveEntry {
   /** Entries whose DNA founded this run, and how it was combined. */
   dna_parents?: string[];
   dna_merge_op?: string | null;
+  used_founder_bank?: boolean | null;
+  initial_state_hash?: string | null;
   /** A tag on lifeforms: 0 for anything that fails as a lifeform. */
   butterfly_score: number;
   organism_score?: number;
@@ -311,6 +313,7 @@ export interface LoadJob {
   config?: Record<string, unknown>;
   /** Genome bank in the archive folder that seeds the founders of a `preset` or `config` world. */
   genome_bank_id?: string;
+  initial_state_hash?: string;
   /** Neurons per cell of a `preset` world. */
   rnn_hidden?: number;
 }

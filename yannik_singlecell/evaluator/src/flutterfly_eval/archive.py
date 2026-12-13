@@ -188,6 +188,9 @@ class ArchiveEntry:
     lifeform_breakdown: dict | None = None
     dna_parents: list[str] = field(default_factory=list)
     dna_merge_op: str | None = None
+    # None means an older run whose actual input was not recorded.
+    used_founder_bank: bool | None = None
+    initial_state_hash: str | None = None
 
     @property
     def selection_score(self) -> float:

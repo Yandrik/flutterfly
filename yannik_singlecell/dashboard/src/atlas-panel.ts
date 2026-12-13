@@ -458,8 +458,12 @@ export class AtlasPanel {
       if (running) notes.push(`Replaces ${running.preset_name}, seed ${running.seed}, on ${name}.`);
       if (!hasConfig) notes.push("This entry has no config, so it cannot be replayed.");
       else if (!exactSeed) notes.push("Its seed is too large for the browser to replay exactly.");
-      else if (entry.parent_exp_id || entry.config["init_mode"] === "genome_bank") {
-        // Sweeps seed most children from the parent's genome bank, which the config does not record.
+      else if (entry.used_founder_bank) {
+        notes.push("Replay starts at tick 0 with the original founder genomes.");
+      } else if (
+        entry.used_founder_bank == null &&
+        (entry.parent_exp_id || entry.config["init_mode"] === "genome_bank")
+      ) {
         notes.push("Replay starts at tick 0 without inherited genomes, so it may grow a different world.");
       } else notes.push(`Replay starts at tick 0; this capture is from tick ${fmtInt(entry.tick)}.`);
       if (!checkpoint) notes.push("No checkpoint was saved.");

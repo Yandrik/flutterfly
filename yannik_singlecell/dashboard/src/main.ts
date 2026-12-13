@@ -105,7 +105,10 @@ const drawer = new Drawer(
 const atlas = new Atlas(byId("atlas"), {
   selectGpu,
   launch: (entry) => {
-    if (loadJob({ config: entry.config, seed: entry.seed })) setMode("live");
+    const job: LoadJob = { config: entry.config, seed: entry.seed };
+    if (entry.used_founder_bank) job.genome_bank_id = `runs/${entry.exp_id}/founders.flgb`;
+    if (entry.initial_state_hash) job.initial_state_hash = entry.initial_state_hash;
+    if (loadJob(job)) setMode("live");
   },
   loadCheckpoint: (entry, checkpointId, focus) => {
     if (!loadJob({ checkpoint_id: checkpointId })) return;

@@ -467,6 +467,26 @@ fn engine_initial_stats(engine: &SimEngine) -> SimStats {
     engine.read_stats()
 }
 
+// Allow existing archive-root filenames and only the fixed per-run founder path.
+fn bank_path(archive: &Path, id: &str) -> Result<PathBuf> {
+    if let Some(run) = id
+        .strip_prefix("runs/")
+        .and_then(|s| s.strip_suffix("/founders.flgb"))
+    {
+        anyhow::ensure!(
+            run.strip_prefix("exp-")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+            "Invalid founder bank id"
+        );
+    } else {
+        anyhow::ensure!(
+            !id.contains(['/', '\\']) && Path::new(id).file_name() == Some(id.as_ref()),
+            "Invalid genome bank name"
+        );
+    }
+    Ok(archive.join(id))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_client_command(
     msg: ClientMessage,
@@ -636,6 +656,7 @@ fn handle_client_command(
             checkpoint_id,
             config: inline_cfg,
             genome_bank_id,
+            initial_state_hash,
             rnn_hidden,
         } => {
             if let Some(ckpt_id) = checkpoint_id.filter(|s| !s.is_empty()) {
@@ -687,39 +708,49 @@ fn handle_client_command(
                     };
                     resolve_preset(&preset_name, seed).and_then(|cfg| network.apply(cfg))
                 };
-                match target_cfg_res.and_then(|cfg| engine.reset(cfg.clone()).map(|_| cfg)) {
-                    Ok(cfg) => {
-                        let mut bank_note = String::new();
-                        if let Some(bank_id) = genome_bank_id.filter(|s| !s.is_empty()) {
-                            if let Some(safe) = Path::new(&bank_id).file_name() {
-                                let bank_path = archive_dir.join(safe);
-                                if bank_path.is_file() {
-                                    match load_genome_bank(&bank_path)
-                                        .and_then(|(_, g)| seed_engine_from_genome_bank(engine, &g))
-                                    {
-                                        Ok(n) => bank_note = format!(" + {n} bank cells"),
-                                        Err(e) => {
-                                            warn!("Failed loading genome bank {:?}: {e}", bank_path);
-                                            bank_note = format!(" without genome bank: {e}");
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        *config = cfg;
-                        *camera = CameraState::centered(config.grid_size);
-                        *force_render = true;
-                        Some(ServerMessage::Status {
-                            ok: true,
-                            message: format!(
-                                "Launched '{}' (seed {}, G={}, {} neurons){bank_note}",
-                                config.preset_name,
-                                config.seed,
-                                config.grid_size,
-                                config.rnn_hidden
-                            ),
-                        })
+                let launch = target_cfg_res.and_then(|cfg| {
+                    let mut genomes = Vec::new();
+                    if let Some(id) = genome_bank_id.filter(|s| !s.is_empty()) {
+                        let path = bank_path(archive_dir, &id)?;
+                        genomes = load_genome_bank(&path)
+                            .with_context(|| format!("Cannot load genome bank {id}"))?
+                            .1;
+                        let shape = cfg.rnn_shape()?;
+                        anyhow::ensure!(!genomes.is_empty(), "Empty genome bank {id}");
+                        anyhow::ensure!(
+                            genomes.iter().all(|g| g.shape == shape),
+                            "Genome bank {id} does not match {shape}"
+                        );
                     }
+                    engine.reset(cfg.clone())?;
+                    *config = cfg;
+                    *camera = CameraState::centered(config.grid_size);
+                    *force_render = true;
+                    let mut bank_note = String::new();
+                    if !genomes.is_empty() {
+                        let n = seed_engine_from_genome_bank(engine, &genomes)?;
+                        bank_note = format!(" + {n} bank cells");
+                    }
+                    if let Some(expected) = initial_state_hash {
+                        let actual = blake3::Hash::from_bytes(engine.compute_state_hash());
+                        if actual.to_hex().as_str() != expected {
+                            *paused = true;
+                            *step_once = false;
+                            anyhow::bail!(
+                                "Replay paused: tick 0 differs from the archived initial state"
+                            );
+                        }
+                    }
+                    Ok(bank_note)
+                });
+                match launch {
+                    Ok(bank_note) => Some(ServerMessage::Status {
+                        ok: true,
+                        message: format!(
+                            "Launched '{}' (seed {}, G={}, {} neurons){bank_note}",
+                            config.preset_name, config.seed, config.grid_size, config.rnn_hidden
+                        ),
+                    }),
                     Err(e) => Some(ServerMessage::Status {
                         ok: false,
                         message: format!("World launch failed: {e}"),
@@ -865,6 +896,29 @@ fn handle_client_command(
                     message: "No cell under cursor".to_string(),
                 }),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn only_run_founders_and_root_banks_are_resolved() {
+        let archive = Path::new("archive");
+        for id in ["genome_bank.flgb", "runs/exp-00045/founders.flgb"] {
+            assert_eq!(bank_path(archive, id).unwrap(), archive.join(id));
+        }
+        for id in [
+            "../other.flgb",
+            "runs/exp-1/../founders.flgb",
+            "runs/exp-/founders.flgb",
+            "runs/exp-1/genomes.flgb",
+            "/founders.flgb",
+            r"..\other.flgb",
+        ] {
+            assert!(bank_path(archive, id).is_err());
         }
     }
 }

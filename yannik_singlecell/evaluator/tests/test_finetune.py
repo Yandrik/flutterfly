@@ -142,6 +142,7 @@ class _RealFlfFakeSim:
     def __init__(self):
         self.configs: list[dict] = []
         self.seed_banks: list[object] = []
+        self.inputs = {}
 
     def render_synthetic(self, out_dir, gpu=0, count=16):
         (out_dir / "butterflies").mkdir(parents=True, exist_ok=True)
@@ -176,6 +177,9 @@ class _RealFlfFakeSim:
         config = json.loads(config_path.read_text())
         self.configs.append(config)
         self.seed_banks.append(genome_bank)
+        self.inputs[config["seed"]] = genome_bank.read_bytes() if genome_bank else None
+        out_dir.mkdir(exist_ok=True, parents=True)
+        (out_dir / "initial_state_hash.txt").write_text("a" * 64)
         rng = np.random.default_rng(config["seed"])
         shape = RnnShape(8, 8)
 
@@ -341,3 +345,10 @@ def test_sweep_performs_real_organism_harvest_and_dna_merges(tmp_path):
     assert merge_ops & {"hungarian_crossover", "symbiotic_merge"}
     # All seed banks passed to sim-server were valid loadable `.flgb` files!
     assert any(b is not None for b in sim.seed_banks)
+
+    for entry in data["entries"]:
+        original = sim.inputs[entry["seed"]]
+        bank = cfg.archive_dir / "runs" / entry["exp_id"] / "founders.flgb"
+        assert entry["initial_state_hash"] == "a" * 64
+        assert entry["used_founder_bank"] is (original is not None)
+        assert (bank.read_bytes() if bank.exists() else None) == original

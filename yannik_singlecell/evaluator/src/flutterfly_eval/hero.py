@@ -128,9 +128,12 @@ def replay_config(entry: dict) -> dict:
 def genome_bank_candidates(archive_dir: Path, entry: dict) -> list[Path | None]:
     """What may have seeded the run, most likely first; `None` means no genome bank.
 
-    The archive does not record whether a child started from its parent's genomes. Uniform worlds
-    tell by their number of founders, clonal ones do not.
+    Only legacy entries need the parent-bank heuristic.
     """
+    if entry.get("used_founder_bank") is not None:
+        if entry["used_founder_bank"]:
+            return [archive_dir / "runs" / entry["exp_id"] / "founders.flgb"]
+        return [None]
     if not entry.get("parent_exp_id"):
         return [None]
     bank = archive_dir / "runs" / entry["parent_exp_id"] / "genomes.flgb"
@@ -154,6 +157,8 @@ def _regenerate_checkpoint(
     config_path = scratch / "config.json"
     config_path.write_text(json.dumps(replay_config(entry)))
     for i, bank in enumerate(genome_bank_candidates(archive_dir, entry)):
+        if bank is not None and not bank.is_file():
+            raise FileNotFoundError(f"Missing archived founder bank: {bank}")
         run_dir = scratch / f"run{i}"
         sim.run_trial(
             config_path,
@@ -168,6 +173,10 @@ def _regenerate_checkpoint(
         checkpoint = run_dir / f"ckpt_t{tick:06}.flf"
         if not checkpoint.exists():
             continue  # The run ended early, so it is not the archived one.
+        if expected := entry.get("initial_state_hash"):
+            digest = run_dir / "initial_state_hash.txt"
+            if not digest.exists() or digest.read_text().strip() != expected:
+                raise SimError(f"Replay of {entry['exp_id']} failed tick-zero verification")
         metrics = load_flm(run_dir / f"eval_t{tick:06}.flm").metrics
         if all(
             math.isclose(getattr(metrics, key), entry[key], rel_tol=1e-6)

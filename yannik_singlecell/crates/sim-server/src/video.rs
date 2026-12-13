@@ -593,6 +593,14 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
         info!(bank = ?bank_path, seeded, "Seeded trial from genome bank");
     }
 
+    // Sweeps and checkpoint regeneration both request rolling checkpoints.
+    if args.keep_last_checkpoints > 0 {
+        std::fs::write(
+            args.out_dir.join("initial_state_hash.txt"),
+            blake3::Hash::from_bytes(engine.compute_state_hash()).to_hex().as_str(),
+        )?;
+    }
+
     let mut eval_extractor = EvalMapExtractor::new(gpu.device.clone(), gpu.queue.clone())?;
     let need_renderer = args.save_preview_png || args.macro_interval > 0;
     let mut renderer = if need_renderer {

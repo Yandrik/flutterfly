@@ -355,6 +355,7 @@ pub enum ClientMessage {
         checkpoint_id: Option<String>,
         config: Option<SimConfig>,
         genome_bank_id: Option<String>,
+        initial_state_hash: Option<String>,
         /// Neurons per cell of a `preset` world; defaults to the size the server was started with.
         rnn_hidden: Option<u32>,
     },

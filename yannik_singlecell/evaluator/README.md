@@ -68,6 +68,14 @@ breaks ties between equal lifeform scores.
 5. Every trial, admitted or not, is logged in `<archive>/trials.jsonl` with its DNA operator,
    parents and scores.
 
+### Replaying an admitted experiment
+
+New entries record whether the trial used a founder bank. When it did, keep
+`runs/<exp>/founders.flgb` with the archive. This is the exact input to the trial, including
+any merge or fallback. The other banks contain DNA harvested at the end of the run.
+Launch Live and Hero checkpoint regeneration use this input and verify the tick-zero state
+hash. A missing required bank stops replay. Older entries retain their previous behavior.
+
 ## Objective and steering
 
 `steering.py` holds what a sweep optimizes and how it is steered while it runs. `--objective` picks
