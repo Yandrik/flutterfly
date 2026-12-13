@@ -8,6 +8,10 @@ import type {
   Steer,
   SweepRequest,
   SweepStatus,
+  TriesContinue,
+  TriesDetail,
+  TriesRequest,
+  TriesRun,
   VideoRequest,
   VideoStatus,
 } from "./protocol";
@@ -77,3 +81,16 @@ export const cancelVideo = (id: number) => request<VideoStatus>("DELETE", `/api/
 export const deleteVideo = (name: string) =>
   request<VideoStatus>("DELETE", `/api/videos/${encodeURIComponent(name)}`);
 export const videoUrl = (name: string): string => `/api/videos/file/${encodeURIComponent(name)}`;
+
+// --- Random tries -------------------------------------------------------------------------------
+
+type TriesList = { runs: TriesRun[] };
+export const fetchTries = () => request<TriesList>("GET", "/api/tries");
+export const fetchTriesDetail = (id: string) =>
+  request<TriesDetail>("GET", `/api/tries/${encodeURIComponent(id)}`, undefined, 30_000);
+/** Takes a while for big worlds: the server saves a snapshot before it answers. */
+export const startTries = (tries: TriesRequest) => request<TriesList>("POST", "/api/tries", tries, 180_000);
+export const continueTries = (id: string, tries: TriesContinue) =>
+  request<TriesList>("POST", `/api/tries/${encodeURIComponent(id)}/continue`, tries);
+export const stopTries = (id: string) => request<TriesList>("POST", `/api/tries/${encodeURIComponent(id)}/stop`);
+export const deleteTries = (id: string) => request<TriesList>("DELETE", `/api/tries/${encodeURIComponent(id)}`);

@@ -617,6 +617,11 @@ pub enum ClientMessage {
     ForkLoad {
         id: String,
     },
+    /// Opens one finished random try at its fork point, paused.
+    ForkOpenTry {
+        run: String,
+        index: u32,
+    },
 }
 
 impl ClientMessage {
@@ -636,6 +641,7 @@ impl ClientMessage {
                 | Self::ForkHistory
                 | Self::ForkSave { .. }
                 | Self::ForkLoad { .. }
+                | Self::ForkOpenTry { .. }
         )
     }
 }

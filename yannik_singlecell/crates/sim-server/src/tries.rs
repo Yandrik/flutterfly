@@ -30,15 +30,15 @@ use sim_core::{
     SimStats, read_checkpoint_state,
 };
 use std::collections::{BTreeMap, HashSet};
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const RUN: &str = "run.json";
-const ORIGIN: &str = "origin.flf";
-const TRIES: &str = "tries.jsonl";
+pub(crate) const RUN: &str = "run.json";
+pub(crate) const ORIGIN: &str = "origin.flf";
+pub(crate) const TRIES: &str = "tries.jsonl";
 const SUMMARY: &str = "summary.json";
 const VERSION: u32 = 1;
 const DEFAULT_SAMPLES: [u32; 3] = [100, 500, 2000];
@@ -83,65 +83,65 @@ pub struct Args {
 
 /// The settings of a run, fixed when it starts.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct RunFile {
-    version: u32,
-    input: String,
-    warmup: u32,
-    tries: u32,
-    seed: u64,
-    samples: Vec<u32>,
+pub(crate) struct RunFile {
+    pub version: u32,
+    pub input: String,
+    pub warmup: u32,
+    pub tries: u32,
+    pub seed: u64,
+    pub samples: Vec<u32>,
     /// The kinds asked for; `kinds_used` leaves out those that cannot apply.
-    kinds: Vec<TryKind>,
-    kinds_used: Vec<TryKind>,
-    fork_tick: u32,
-    fork_live: u32,
+    pub kinds: Vec<TryKind>,
+    pub kinds_used: Vec<TryKind>,
+    pub fork_tick: u32,
+    pub fork_live: u32,
     /// Hash of the fork state on the GPU.
-    fork_hash: String,
+    pub fork_hash: String,
     /// The config every world runs with.
-    config: SimConfig,
-    gpu: String,
-    compute_shader_hash: String,
-    created_unix_ms: u64,
+    pub config: SimConfig,
+    pub gpu: String,
+    pub compute_shader_hash: String,
+    pub created_unix_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct TrySample {
-    offset: u32,
-    live: u32,
-    refused_total: u64,
+pub(crate) struct TrySample {
+    pub offset: u32,
+    pub live: u32,
+    pub refused_total: u64,
     /// The state is bit-identical to the unchanged world's.
-    identical: bool,
-    difference: Difference,
+    pub identical: bool,
+    pub difference: Difference,
 }
 
 /// One finished try, as a line of `tries.jsonl`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct TryLine {
-    index: u32,
-    target: Target,
-    action: Intervention,
-    kind: TryKind,
-    description: String,
+pub(crate) struct TryLine {
+    pub index: u32,
+    pub target: Target,
+    pub action: Intervention,
+    pub kind: TryKind,
+    pub description: String,
     /// The exact change, or `None` when it could not be made.
-    record: Option<InterventionRecord>,
+    pub record: Option<InterventionRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    skipped: Option<String>,
-    samples: Vec<TrySample>,
+    pub skipped: Option<String>,
+    pub samples: Vec<TrySample>,
     /// Regional density difference at the last measuring point reached; higher is more divergent.
-    score: Option<f64>,
+    pub score: Option<f64>,
     /// First measuring point at which the world had become identical to the unchanged one again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    absorbed_at: Option<u32>,
+    pub absorbed_at: Option<u32>,
     /// First measuring point at which the altered world had no live cell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    extinct_at: Option<u32>,
-    capacity_limited: bool,
-    gpu: usize,
-    seconds: f64,
+    pub extinct_at: Option<u32>,
+    pub capacity_limited: bool,
+    pub gpu: usize,
+    pub seconds: f64,
 }
 
 impl TryLine {
-    fn population_delta(&self) -> i64 {
+    pub fn population_delta(&self) -> i64 {
         self.samples.last().map_or(0, |s| s.difference.population_delta)
     }
 }
@@ -328,19 +328,34 @@ fn continue_run(args: &Args, gpu: &GpuContext) -> Result<(RunFile, EngineState)>
     Ok((run, origin))
 }
 
-/// The finished tries of a run. A line cut off by an interrupted run is ignored.
-fn read_lines(path: &Path) -> Result<Vec<TryLine>> {
-    let Ok(file) = std::fs::File::open(path) else { return Ok(Vec::new()) };
+/// The finished tries of a run. A line cut off by an interrupted run is ignored, and so is a last
+/// line still being written.
+pub(crate) fn read_lines(path: &Path) -> Result<Vec<TryLine>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let complete = text.rfind('\n').map_or("", |end| &text[..end]);
     let mut seen = HashSet::new();
     let mut lines = Vec::new();
-    for line in std::io::BufReader::new(file).lines() {
-        match serde_json::from_str::<TryLine>(&line?) {
+    for line in complete.lines().filter(|l| !l.is_empty()) {
+        match serde_json::from_str::<TryLine>(line) {
             Ok(l) if seen.insert(l.index) => lines.push(l),
             Ok(_) => {}
             Err(_) => eprintln!("Ignoring an unfinished line in {}", path.display()),
         }
     }
     Ok(lines)
+}
+
+/// The fork point of the run in `dir` and its try `index`.
+pub(crate) fn find_try(dir: &Path, index: u32) -> Result<(PathBuf, TryLine)> {
+    let line = read_lines(&dir.join(TRIES))?
+        .into_iter()
+        .find(|l| l.index == index)
+        .with_context(|| format!("try #{index} has not finished"))?;
+    Ok((dir.join(ORIGIN), line))
 }
 
 /// Runs the remaining tries on every GPU and appends them to `tries.jsonl` as they finish.
@@ -635,7 +650,7 @@ fn one_try(
 }
 
 /// Most divergent first: by score, then by the population difference, then by index.
-fn ranked(lines: &[TryLine]) -> Vec<&TryLine> {
+pub(crate) fn ranked(lines: &[TryLine]) -> Vec<&TryLine> {
     let mut ranked: Vec<_> = lines.iter().filter(|l| l.score.is_some()).collect();
     ranked.sort_by(|a, b| {
         b.score
@@ -729,7 +744,7 @@ fn size_bucket(action: &Intervention) -> &'static str {
     }
 }
 
-fn stats(lines: &[&TryLine]) -> serde_json::Value {
+pub(crate) fn stats(lines: &[&TryLine]) -> serde_json::Value {
     let mut scores: Vec<f64> = lines.iter().filter_map(|l| l.score).collect();
     scores.sort_by(f64::total_cmp);
     let mean = scores.iter().sum::<f64>() / scores.len().max(1) as f64;

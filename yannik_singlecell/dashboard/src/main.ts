@@ -24,6 +24,7 @@ import { ALTERED_COLOR, ORIGINAL_COLOR, Stage } from "./stage";
 import { StreamControl } from "./stream";
 import { Toasts } from "./toasts";
 import { clamp, fmtInt, loadPref, savePref, setText } from "./util";
+import { TriesPanel } from "./tries";
 import { VideoPanel } from "./videos";
 
 const GPU_POLL_MS = 4000;
@@ -110,6 +111,19 @@ const videos = new VideoPanel({
   onError: (message) => toasts.show("error", message),
   onInfo: (message) => toasts.show("ok", message),
 });
+const tries = new TriesPanel({
+  openTry: (run, index) => {
+    if (breeding) return;
+    inspector.close();
+    fork.cancel();
+    // The server centres the camera on the change.
+    camera.release();
+    drawer.adoptJob();
+    fork.openTry(run, index);
+  },
+  onError: (message) => toasts.show("error", message),
+  onInfo: (message) => toasts.show("ok", message),
+});
 const fork: ForkController = new ForkController(stage, {
   send,
   pause: () => {
@@ -156,6 +170,7 @@ const drawer = new Drawer(
   },
   stream,
   videos,
+  tries,
 );
 const atlas = new Atlas(byId("atlas"), {
   selectGpu,

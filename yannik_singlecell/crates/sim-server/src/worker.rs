@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use sim_core::butterfly::Target;
+use sim_core::butterfly::{InterventionRecord, Target};
 use sim_core::checkpoint::{capture_checkpoint, state_checkpoint_writer};
 use sim_core::config::{CameraState, RenderConfig, SimConfig};
 use sim_core::experiment::{Experiment, Keep, preview};
@@ -76,6 +76,10 @@ pub enum WorkerCommand {
     CaptureScene {
         request: Box<VideoRequest>,
         reply_tx: oneshot::Sender<Result<Scene>>,
+    },
+    /// Hands over a writer for the live world as it is now (the original during an experiment).
+    Snapshot {
+        reply_tx: oneshot::Sender<SnapshotWriter>,
     },
     ForceFrame,
     Shutdown,
@@ -311,6 +315,11 @@ fn run_worker_thread(
                         });
                     let _ = reply_tx.send(res);
                 }
+                WorkerCommand::Snapshot { reply_tx } => {
+                    let writer: SnapshotWriter =
+                        Box::new(capture_checkpoint(&engine, &gpu.info.name, &renderer.shader_hash()));
+                    let _ = reply_tx.send(writer);
+                }
                 WorkerCommand::CaptureScene { request, reply_tx } => {
                     let scene = capture_scene(
                         &request,
@@ -329,7 +338,7 @@ fn run_worker_thread(
                     if !keeps_snapshot(&msg) {
                         snapshot = None;
                     }
-                    if matches!(msg, ClientMessage::Rewind | ClientMessage::ForkReplay | ClientMessage::ForkEnd { .. } | ClientMessage::ForkLoad { .. }) {
+                    if matches!(msg, ClientMessage::Rewind | ClientMessage::ForkReplay | ClientMessage::ForkEnd { .. } | ClientMessage::ForkLoad { .. } | ClientMessage::ForkOpenTry { .. }) {
                         step_accum = 0.0;
                         field_auto_range = FieldAutoRange::default();
                         last_telemetry_sent = Instant::now() - Duration::from_secs(1);
@@ -352,7 +361,8 @@ fn run_worker_thread(
                         | ClientMessage::ForkView { .. }
                         | ClientMessage::ForkHistory
                         | ClientMessage::ForkSave { .. }
-                        | ClientMessage::ForkLoad { .. } => handle_fork_command(msg, &mut Lab {
+                        | ClientMessage::ForkLoad { .. }
+                        | ClientMessage::ForkOpenTry { .. } => handle_fork_command(msg, &mut Lab {
                             gpu: &gpu,
                             engine: &mut engine,
                             renderer: &renderer,
@@ -1165,7 +1175,8 @@ fn handle_client_command(
         | ClientMessage::ForkView { .. }
         | ClientMessage::ForkHistory
         | ClientMessage::ForkSave { .. }
-        | ClientMessage::ForkLoad { .. } => None,
+        | ClientMessage::ForkLoad { .. }
+        | ClientMessage::ForkOpenTry { .. } => None,
     }
 }
 
@@ -1485,35 +1496,57 @@ fn handle_fork_command(msg: ClientMessage, lab: &mut Lab) -> Option<ServerMessag
         })()),
         ClientMessage::ForkLoad { id } => status((|| {
             let (origin, file) = fork::open(lab.checkpoints_dir, &id)?;
-            if let Some(live) = lab.experiment.take() {
-                live.exp.end(lab.engine, Keep::Original)?;
-                *lab.config = lab.engine.config().clone();
-            }
-            let meta = load_checkpoint(lab.engine, &origin)?;
-            *lab.config = meta.config.clone();
-            *lab.run_start = RunStart::Checkpoint(origin);
-            *lab.snapshot = None;
-            let state = lab.current_state();
             let r = file.record;
-            let target = Target { tick: r.tick, slot: r.slot, cell_id: r.cell_id };
-            let exp = lab.fork(state, &target, r.action)?;
-            if exp.record != r {
-                let _ = exp.end(lab.engine, Keep::Original);
-                bail!("The saved intervention no longer resolves to the same change");
-            }
+            open_fork_point(lab, origin, r, file.view)?;
             *lab.camera = file.camera;
             lab.camera.wrap(lab.engine.config().grid_size);
             *lab.render_cfg = file.render_style;
-            lab.start(exp, file.view);
-            *lab.paused = true;
-            *lab.step_once = false;
             Ok(format!(
                 "Opened {id} at its fork point, tick {}: {} (it was saved after {} ticks)",
                 r.tick, file.description, file.elapsed
             ))
         })()),
+        ClientMessage::ForkOpenTry { run, index } => status((|| {
+            let dir = crate::tries_runs::run_dir(lab.checkpoints_dir, &run)?;
+            let (origin, line) = crate::tries::find_try(&dir, index)?;
+            let r = line.record.with_context(|| format!("Try #{index} could not be made"))?;
+            open_fork_point(lab, origin, r, ForkView::Both)?;
+            // Keep the zoom, and look at the change.
+            let [cx, cy] = r.focus();
+            lab.camera.cx = cx;
+            lab.camera.cy = cy;
+            lab.camera.wrap(lab.engine.config().grid_size);
+            Ok(format!(
+                "Opened try #{index} of {run} at its fork point, tick {}: {}",
+                r.tick, line.description
+            ))
+        })()),
         _ => None,
     }
+}
+
+/// Loads a fork-point checkpoint into the live world and forks it again with `r`, paused.
+/// Fails if `r` no longer resolves to the same change.
+fn open_fork_point(lab: &mut Lab, origin: PathBuf, r: InterventionRecord, view: ForkView) -> Result<()> {
+    if let Some(live) = lab.experiment.take() {
+        live.exp.end(lab.engine, Keep::Original)?;
+        *lab.config = lab.engine.config().clone();
+    }
+    let meta = load_checkpoint(lab.engine, &origin)?;
+    *lab.config = meta.config.clone();
+    *lab.run_start = RunStart::Checkpoint(origin);
+    *lab.snapshot = None;
+    let state = lab.current_state();
+    let target = Target { tick: r.tick, slot: r.slot, cell_id: r.cell_id };
+    let exp = lab.fork(state, &target, r.action)?;
+    if exp.record != r {
+        let _ = exp.end(lab.engine, Keep::Original);
+        bail!("The saved intervention no longer resolves to the same change");
+    }
+    lab.start(exp, view);
+    *lab.paused = true;
+    *lab.step_once = false;
+    Ok(())
 }
 
 #[cfg(test)]

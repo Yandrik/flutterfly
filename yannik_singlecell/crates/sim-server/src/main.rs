@@ -6,6 +6,7 @@ mod protocol;
 mod sweep;
 mod synthetic;
 mod tries;
+mod tries_runs;
 mod video;
 mod videos;
 mod worker;
@@ -38,6 +39,7 @@ use crate::protocol::{
     ClientMessage, NetworkArgs, ServerMessage, builtin_presets, list_checkpoints, pack_binary_frame,
     resolve_preset,
 };
+use crate::tries_runs::{ContinueRequest, TriesManager, TriesRequest};
 use crate::sweep::{Steer, StopRequest, SweepManager, SweepRequest};
 use crate::synthetic::{generate_synthetic_suite, render_crops_batch};
 use crate::video::{
@@ -428,6 +430,7 @@ struct AppState {
     archive_dir: PathBuf,
     sweeps: Arc<SweepManager>,
     videos: Arc<VideoManager>,
+    tries: Arc<TriesManager>,
 }
 
 fn parse_gpu_indices(spec: &str) -> Result<Vec<usize>> {
@@ -572,6 +575,58 @@ async fn api_archive_media(
 
 fn api_error(status: StatusCode, message: impl ToString) -> Response {
     (status, axum::Json(serde_json::json!({ "error": message.to_string() }))).into_response()
+}
+
+async fn api_tries(State(state): State<Arc<AppState>>) -> Response {
+    let tries = state.tries.clone();
+    match tokio::task::spawn_blocking(move || tries.list()).await {
+        Ok(list) => axum::Json(list).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_tries_detail(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let tries = state.tries.clone();
+    match tokio::task::spawn_blocking(move || tries.detail(&id)).await {
+        Ok(Ok(detail)) => axum::Json(detail).into_response(),
+        Ok(Err(e)) => api_error(StatusCode::NOT_FOUND, format!("{e:#}")),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_tries_start(
+    State(state): State<Arc<AppState>>,
+    axum::Json(request): axum::Json<TriesRequest>,
+) -> Response {
+    match state.tries.start(request).await {
+        Ok(_) => axum::Json(state.tries.list()).into_response(),
+        Err(e) => api_error(StatusCode::CONFLICT, format!("{e:#}")),
+    }
+}
+
+async fn api_tries_continue(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    axum::Json(request): axum::Json<ContinueRequest>,
+) -> Response {
+    match state.tries.continue_run(&id, request) {
+        Ok(()) => axum::Json(state.tries.list()).into_response(),
+        Err(e) => api_error(StatusCode::CONFLICT, format!("{e:#}")),
+    }
+}
+
+async fn api_tries_stop(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match state.tries.stop(&id) {
+        Ok(()) => axum::Json(state.tries.list()).into_response(),
+        Err(e) => api_error(StatusCode::CONFLICT, format!("{e:#}")),
+    }
+}
+
+async fn api_tries_delete(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match state.tries.delete(&id) {
+        Ok(()) => axum::Json(state.tries.list()).into_response(),
+        Err(e) => api_error(StatusCode::CONFLICT, format!("{e:#}")),
+    }
 }
 
 async fn api_sweep(
@@ -1082,6 +1137,7 @@ async fn main() -> Result<()> {
                 adapters,
                 workers.clone(),
             ));
+            let tries = Arc::new(TriesManager::new(checkpoints_dir.clone(), workers.clone()));
             let state = Arc::new(AppState {
                 workers,
                 gpu_order: gpu_indices.clone(),
@@ -1089,6 +1145,7 @@ async fn main() -> Result<()> {
                 archive_dir,
                 sweeps,
                 videos,
+                tries,
             });
 
             let mut app = Router::new()
@@ -1096,6 +1153,10 @@ async fn main() -> Result<()> {
                 .route("/api/presets", get(api_presets))
                 .route("/api/checkpoints", get(api_checkpoints))
                 .route("/api/experiments", get(api_experiments))
+                .route("/api/tries", get(api_tries).post(api_tries_start))
+                .route("/api/tries/{id}", get(api_tries_detail).delete(api_tries_delete))
+                .route("/api/tries/{id}/stop", post(api_tries_stop))
+                .route("/api/tries/{id}/continue", post(api_tries_continue))
                 .route("/api/archive", get(api_archive))
                 .route("/api/archive/media/{*path}", get(api_archive_media))
                 .route("/api/sweep", get(api_sweep))
@@ -1141,6 +1202,7 @@ async fn main() -> Result<()> {
                             warn!("Could not stop the running sweep: {e:#}");
                         }
                     }
+                    state.tries.stop_any();
                     for worker in state.workers.values() {
                         let _ = worker.cmd_tx.send(WorkerCommand::Shutdown);
                     }

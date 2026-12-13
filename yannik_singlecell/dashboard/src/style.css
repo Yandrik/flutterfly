@@ -563,3 +563,24 @@ kbd {
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
 }
+
+/* --- Random tries ---------------------------------------------------------------------------- */
+
+.tries-kinds button { flex: 1 1 30%; }
+.tries-runs { display: grid; }
+.tries-runs:empty { display: none; }
+.tries-run.selected strong { color: var(--lamp); }
+.tries-detail { display: grid; gap: 8px; }
+.tries-detail:empty { display: none; }
+.tries-detail > .row { align-items: center; justify-content: space-between; }
+.tries-title { font-weight: 600; overflow-wrap: anywhere; }
+.tries-kinds-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.tries-kinds-table th, .tries-kinds-table td { padding: 3px 4px; text-align: right; border-bottom: 1px solid var(--line); }
+.tries-kinds-table th:first-child, .tries-kinds-table td:first-child { text-align: left; }
+.tries-kinds-table th { color: var(--ink-2); font-weight: 500; }
+.tries-results { display: grid; margin: 0; padding: 0; list-style: none; max-height: 520px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+.tries-results li { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.tries-results li > div { display: grid; gap: 2px; min-width: 0; }
+.tries-results strong { font-weight: 600; overflow-wrap: anywhere; }
+.tries-results button { flex: none; min-height: 28px; padding: 0 10px; }
+.tries-detail > .row button { flex: none; }

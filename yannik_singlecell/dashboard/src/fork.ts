@@ -457,6 +457,11 @@ export class ForkController {
     if (this.actions.send({ type: "fork_load", id })) this.awaiting = "load";
   }
 
+  /** Opens a finished random try at its fork point. */
+  openTry(run: string, index: number): void {
+    if (this.actions.send({ type: "fork_open_try", run, index })) this.awaiting = "load";
+  }
+
   private create(): void {
     const intervention = this.intervention();
     if (!this.target || !intervention || !this.previewOk) return;

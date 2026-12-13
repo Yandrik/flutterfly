@@ -17,6 +17,7 @@ import type {
 } from "./protocol";
 import { FORMATS, FRAME_RATES, QUALITY_MAX, QUALITY_MIN, RESOLUTIONS, type StreamControl } from "./stream";
 import { clamp, fmtCompact, fmtFixed, fmtInt, h, setText, throttle } from "./util";
+import type { TriesPanel } from "./tries";
 import type { VideoPanel } from "./videos";
 
 export const MAX_STEPS = 512;
@@ -251,6 +252,7 @@ export class Drawer {
     private readonly actions: DrawerActions,
     private readonly stream: StreamControl,
     private readonly videos: VideoPanel,
+    private readonly tries: TriesPanel,
   ) {
     const pushSteps = throttle((v: number) => {
       actions.send({ type: "sim_control", target_steps_per_sec: v });
@@ -381,6 +383,7 @@ export class Drawer {
       this.world(),
       this.checkpointSection(),
       this.experimentSection(),
+      this.section("Random tries", true, ...tries.els),
       cinema,
       shortcuts(),
     );
@@ -459,6 +462,7 @@ export class Drawer {
       ? "No earlier snapshot"
       : `Pause at tick ${t.rewind_tick} (,)`;
     this.videos.setTelemetry(t);
+    this.tries.setTelemetry(t);
     this.steps.sync(t.target_steps_per_sec);
     if (this.stream.settings.autoQuality) this.quality.sync(this.stream.settings.quality);
 

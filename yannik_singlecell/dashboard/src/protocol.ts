@@ -472,6 +472,72 @@ export interface ExperimentTelemetry {
 }
 
 /** `GET /api/experiments`. */
+export type TryKind = "nudge" | "move" | "rotate" | "weight" | "adhesion" | "kill" | "clone";
+
+export interface TriesRequest {
+  gpu_id: number;
+  tries: number;
+  samples: number[];
+  kinds?: TryKind[];
+  workers_per_gpu: number;
+  seed?: number;
+  pause_live: boolean;
+  name?: string;
+}
+
+export interface TriesContinue {
+  gpu_id: number;
+  tries: number;
+  workers_per_gpu: number;
+  pause_live: boolean;
+}
+
+export interface TriesRun {
+  id: string;
+  preset_name: string | null;
+  fork_tick: number | null;
+  fork_live: number | null;
+  tries: number;
+  done: number;
+  samples: number[];
+  kinds: TryKind[];
+  created_unix_ms: number;
+  state: "starting" | "running" | "stopping" | "stopped" | "done" | "failed";
+  message: string | null;
+  tries_per_min: number | null;
+  eta_s: number | null;
+  gpu: number | null;
+}
+
+export interface TryResult {
+  index: number;
+  kind: TryKind;
+  description: string;
+  /** Regional density difference at the last measuring point; null when the change was impossible. */
+  score: number | null;
+  population_delta: number;
+  absorbed_at: number | null;
+  extinct_at: number | null;
+  capacity_limited: boolean;
+  skipped: string | null;
+}
+
+export interface TriesKindStats {
+  kind: TryKind;
+  count: number;
+  mean_score: number;
+  median_score: number;
+  max_score: number;
+  absorbed: number;
+  extinct: number;
+}
+
+export interface TriesDetail {
+  run: TriesRun;
+  results: TryResult[];
+  by_kind: TriesKindStats[];
+}
+
 export interface ExperimentListEntry {
   id: string;
   preset_name: string;
@@ -608,7 +674,8 @@ export type ClientMessage =
   | { type: "fork_view"; view: ForkView }
   | { type: "fork_history" }
   | { type: "fork_save"; name?: string }
-  | { type: "fork_load"; id: string };
+  | { type: "fork_load"; id: string }
+  | { type: "fork_open_try"; run: string; index: number };
 
 // --- Binary frames ----------------------------------------------------------------------------
 
