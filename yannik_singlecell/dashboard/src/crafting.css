@@ -1,0 +1,198 @@
+/* --- Crafting tree panel (materials_plan.md 4.2) ----------------------------------------- */
+
+#modes #crafting-toggle { margin-left: 4px; position: relative; }
+#modes #crafting-toggle::before {
+  content: "";
+  position: absolute;
+  left: -4px;
+  top: 7px;
+  bottom: 7px;
+  width: 1px;
+  background: var(--line-strong);
+}
+.in-atlas #crafting-toggle, .in-atlas #crafting { display: none; }
+.cinema-mode #crafting { display: none; }
+
+#crafting {
+  position: fixed;
+  z-index: 1;
+  left: calc(var(--frame-x, 0px) + 14px);
+  width: calc(var(--frame-w, 100vw) - 28px);
+  bottom: 14px;
+  height: min(46vh, 470px);
+  min-height: 230px;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius);
+  background: rgb(15 19 26 / 0.9);
+  border: 1px solid var(--line-strong);
+  backdrop-filter: blur(16px) saturate(1.2);
+  overflow: hidden;
+}
+#crafting[hidden] { display: none; }
+/* Overlays at the bottom left move above the panel. */
+/* The zoom is also in the HUD; the scale bar would only crowd it. */
+.crafting-open #scale { display: none; }
+.crafting-open #field-legend { bottom: calc(var(--crafting-h, 0px) + 24px); }
+.crafting-open #toasts { bottom: calc(var(--crafting-h, 0px) + 26px); }
+
+.crafting-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 18px;
+  padding: 6px 8px 0 14px;
+  border-bottom: 1px solid var(--line);
+}
+.crafting-title { display: flex; align-items: center; gap: 16px; }
+.crafting-title h2 { font-size: 13px; font-weight: 600; }
+.crafting-head .tabs { padding: 0; border: 0; gap: 14px; }
+.crafting-summary { flex: 1 1 260px; min-width: 0; font: 12px var(--mono); color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.crafting-tools { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.crafting-tools .toggle { gap: 8px; font-size: 12px; }
+.crafting-tools .toggle input { transform: scale(0.85); }
+.crafting-selection { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.crafting-selection button { min-height: 26px; font-size: 12px; }
+.crafting-selected-label { color: var(--ink-3); }
+.crafting-selection > span:nth-child(2) { color: var(--lamp); font-weight: 600; }
+.crafting-head > .icon-button { margin-left: auto; }
+.crafting-empty { padding: 18px 16px; }
+
+.crafting-body { position: relative; flex: 1; min-height: 0; }
+.crafting-scroll {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+.crafting-dag { display: block; margin: 0 auto; font-family: var(--sans); }
+
+.craft-col-label { font: 600 10px var(--sans); fill: var(--ink-3); letter-spacing: 0.06em; text-transform: uppercase; }
+.craft-edge { fill: none; stroke: rgb(190 205 230 / 0.2); stroke-width: 1.2; transition: opacity 0.12s, stroke 0.12s; }
+.craft-edge.is-used { stroke: rgb(190 205 230 / 0.42); }
+.craft-arrowhead { fill: rgb(190 205 230 / 0.45); }
+
+.craft-node { cursor: pointer; outline: none; transition: opacity 0.12s; }
+.craft-bg { fill: #161b24; stroke: var(--line-strong); stroke-width: 1; }
+.craft-node:hover .craft-bg, .craft-node:focus-visible .craft-bg { stroke: rgb(190 205 230 / 0.5); }
+.craft-node:focus-visible .craft-bg { stroke: var(--lamp); stroke-width: 1.5; }
+.craft-node.is-selected .craft-bg { stroke: var(--lamp); stroke-width: 2; }
+.craft-chip { stroke: rgb(7 9 13 / 0.6); stroke-width: 1; }
+.is-material .craft-chip { stroke: rgb(255 255 255 / 0.35); stroke-width: 1.5; }
+.craft-name { font-size: 12px; font-weight: 600; fill: var(--ink); }
+.craft-a { font: 500 12px var(--mono); fill: var(--lamp); }
+.is-mineral .craft-a { fill: var(--ink-3); }
+.craft-arity { fill: none; stroke: var(--line-strong); }
+.craft-arity-text { font: 600 10px var(--mono); fill: var(--ink-2); }
+.craft-stat { font: 11px var(--mono); fill: var(--ink-2); font-variant-numeric: tabular-nums; }
+.craft-muted { fill: var(--ink-3); }
+.craft-genes { font: 10px var(--mono); fill: var(--ink-3); }
+.craft-spark-bg { fill: rgb(255 255 255 / 0.04); }
+.craft-spark { fill: none; stroke: var(--good); stroke-width: 1.2; stroke-linejoin: round; }
+.lock-free { fill: rgb(255 255 255 / 0.09); }
+.lock-req { fill: var(--lamp); }
+.lock-forbid { fill: rgb(242 115 107 / 0.25); }
+.lock-cross { stroke: var(--bad); stroke-width: 0.9; }
+
+/* Undiscovered: grey and dashed until first crafted. */
+.craft-node.is-undiscovered { opacity: 0.55; }
+.craft-node.is-undiscovered .craft-bg { stroke-dasharray: 4 3; fill: #11151c; }
+.craft-node.is-undiscovered .craft-chip { fill: var(--ink-3); }
+.craft-node.is-undiscovered .craft-a, .craft-node.is-undiscovered .lock-req { fill: var(--ink-2); }
+
+/* Hover: the recipe path down to minerals and everything made from it. */
+.has-focus .craft-node:not(.is-lit) { opacity: 0.22; }
+.has-focus .craft-edge:not(.is-lit) { opacity: 0.12; }
+.craft-edge.is-up { stroke: var(--lamp); opacity: 1; }
+.craft-edge.is-down { stroke: #7fb0e6; opacity: 1; }
+
+.crafting-tip {
+  position: absolute;
+  z-index: 2;
+  width: 270px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: rgb(11 14 19 / 0.97);
+  border: 1px solid var(--line-strong);
+  pointer-events: none;
+  display: grid;
+  gap: 7px;
+}
+.crafting-tip header { display: flex; align-items: center; gap: 8px; }
+.crafting-tip header strong { font-weight: 600; }
+.crafting-tip header span:last-child { margin-left: auto; color: var(--ink-3); font-size: 12px; }
+.craft-tip-chip { width: 10px; height: 10px; border-radius: 50%; }
+.crafting-tip dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; font-size: 12px; }
+.crafting-tip dt { color: var(--ink-3); }
+.crafting-tip dd { text-align: right; font: 11px/1.5 var(--mono); overflow-wrap: anywhere; }
+
+/* --- Charts tab -------------------------------------------------------------------------- */
+
+#crafting-charts { overflow-y: auto; }
+.mcharts { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px 18px; padding: 10px 14px 14px; }
+.mchart { margin: 0; min-width: 0; }
+.mchart figcaption { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; margin-bottom: 4px; font-size: 12px; }
+.mchart figcaption strong { font-weight: 600; }
+.mchart-note { font: 11px var(--mono); color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mchart-plot { position: relative; min-height: 150px; }
+.mchart-svg { display: block; }
+.mchart-grid line { stroke: var(--line); }
+.mchart-grid line.is-zero { stroke: var(--line-strong); }
+.mchart-grid text { font: 10px var(--mono); fill: var(--ink-3); }
+.mchart-area { stroke: rgb(15 19 26 / 0.9); stroke-width: 1; stroke-linejoin: round; }
+.mchart-line { fill: none; stroke-width: 2; stroke-linejoin: round; }
+.mchart-cross { stroke: var(--ink-2); stroke-width: 1; stroke-dasharray: 2 2; }
+.mchart-empty { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; }
+.mchart-legend { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 4px; font-size: 11px; color: var(--ink-2); }
+.mchart-legend i, .mchart-tip i { display: inline-block; width: 8px; height: 8px; margin-right: 5px; border-radius: 2px; }
+.mchart-tip {
+  position: absolute;
+  top: 4px;
+  display: grid;
+  gap: 1px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: rgb(11 14 19 / 0.96);
+  border: 1px solid var(--line-strong);
+  font-size: 11px;
+  pointer-events: none;
+  white-space: nowrap;
+}
+.mchart-tip span { display: flex; align-items: center; color: var(--ink-2); }
+.mchart-tip b { margin-left: auto; padding-left: 12px; font: 500 11px var(--mono); color: var(--ink); }
+
+/* --- Inspector: inventory and genes ------------------------------------------------------ */
+
+.inv { display: grid; gap: 6px; }
+.inv h3 { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; }
+.inv h3 span { color: var(--ink-3); font-weight: 400; }
+.inv-slots { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+.inv-slot {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0 6px;
+  align-items: center;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 12px;
+  min-width: 0;
+}
+.inv-slot b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.inv-slot > span { grid-column: 2; font: 10px var(--mono); color: var(--ink-2); }
+.inv-slot.is-empty { display: grid; place-items: center; min-height: 36px; border-style: dashed; color: var(--ink-3); font-size: 11px; }
+.inv-slot.is-selected { border-color: rgb(242 199 127 / 0.6); }
+.inv-chip { width: 9px; height: 9px; border-radius: 50%; grid-row: span 2; }
+.inv-chip.is-mineral { border-radius: 1px; transform: rotate(45deg) scale(0.85); }
+.gene-strip { display: grid; grid-template-columns: repeat(32, 1fr); gap: 1px; height: 10px; }
+.gene-strip span { background: rgb(255 255 255 / 0.1); border-radius: 1px; }
+.gene-strip span.is-on { background: var(--lamp); }
+
+@media (max-width: 859px) {
+  #crafting { left: 8px; width: calc(100vw - 16px); bottom: 8px; height: min(52vh, 470px); }
+  .crafting-tools { order: 3; }
+  .crafting-summary { order: 4; flex-basis: 100%; padding-bottom: 4px; }
+  .mcharts { grid-template-columns: 1fr; }
+}

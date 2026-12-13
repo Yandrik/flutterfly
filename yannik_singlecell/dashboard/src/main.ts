@@ -1,18 +1,22 @@
 import "./style.css";
 import "./atlas.css";
+import "./crafting.css";
 import { fetchCheckpoints, fetchGpus, fetchPresets } from "./api";
 import { Atlas } from "./atlas";
 import { CameraLink } from "./camera";
 import { Connection, type LinkState } from "./connection";
+import { CraftingPanel } from "./crafting";
 import { Drawer } from "./drawer";
 import { FieldLegend } from "./field";
 import { Hud } from "./hud";
 import { Inspector } from "./inspector";
+import { MaterialsState } from "./materials";
 import type {
   ArchiveEntry,
   BreedSpecimen,
   Camera,
   ClientMessage,
+  CraftingItem,
   GpuInfo,
   LoadJob,
   ServerMessage,
@@ -70,7 +74,8 @@ let resumedAt = -Infinity;
 const toasts = new Toasts(byId("toasts"));
 const hud = new Hud(byId("hud"), byId("scale"));
 const fieldLegend = new FieldLegend(byId("field-legend"));
-const inspector = new Inspector(byId("inspector"));
+const materials = new MaterialsState();
+const inspector = new Inspector(byId("inspector"), materials);
 
 const connection = new Connection({
   onState: onLinkState,
@@ -104,10 +109,17 @@ const drawer = new Drawer(
     },
     refreshCheckpoints: () => void refreshCheckpoints(true),
     enterCinema: () => setCinema(true),
+    openTree: () => crafting.setOpen(true),
   },
   stream,
   videos,
+  materials,
 );
+const crafting: CraftingPanel = new CraftingPanel(byId("crafting"), byId<HTMLButtonElement>("crafting-toggle"), materials, {
+  showOnMap: (id) => drawer.showOnMap(id),
+  onLayout: () => undefined,
+});
+materials.listen({ onTree: (graph) => hud.setMaterialCount(graph?.materials ?? 0) });
 const atlas = new Atlas(byId("atlas"), {
   selectGpu,
   launch: (entry) => {
@@ -230,6 +242,7 @@ function onLinkState(state: LinkState): void {
     lostMessage = `Lost the connection to GPU ${selectedGpu}. Reconnecting…`;
     toasts.show("error", lostMessage);
     telemetry = null;
+    materials.setTree(null);
     // Replies to whatever was requested are lost with the socket.
     awaitingSave = awaitingLoad = false;
     awaitingFocus = null;
@@ -245,6 +258,7 @@ function onMessage(msg: ServerMessage): void {
       if (telemetry && msg.tick < telemetry.tick) inspector.close();
       telemetry = msg;
       if (camera.onTelemetry(msg.camera, msg.grid_size)) stage.cameraChanged();
+      for (const item of materials.update(msg.materials, msg.tick, msg.pop)) announceMaterial(item, msg);
       hud.setTelemetry(msg);
       drawer.setTelemetry(msg);
       fieldLegend.update(msg.render_style);
@@ -264,11 +278,20 @@ function onMessage(msg: ServerMessage): void {
         awaitingFocus = null;
       }
       break;
+    case "crafting_tree":
+      if (msg.preview) drawer.setTreePreview(msg.tree);
+      else materials.setTree(msg.tree);
+      break;
     case "cell_inspect":
       inspector.show(msg);
       if (msg.alive) stage.markCell(msg.pos[0], msg.pos[1]);
       break;
   }
+}
+
+function announceMaterial(item: CraftingItem, t: Telemetry): void {
+  const tick = t.materials?.first_tick[item.id] ?? t.tick;
+  toasts.show("ok", `New material: ${item.name} (tier ${item.tier}, a = ${item.a.toFixed(2)}) at tick ${fmtInt(tick)}`);
 }
 
 // --- GPU selection and HTTP lists ---------------------------------------------------------------
@@ -278,6 +301,7 @@ function selectGpu(id: number): void {
   selectedGpu = id;
   savePref("gpu", id);
   telemetry = null;
+  materials.setTree(null);
   stage.clear();
   inspector.close();
   awaitingLoad = false;
@@ -512,6 +536,9 @@ window.addEventListener("keydown", (e) => {
         case "h":
           setHud(document.body.classList.contains("hud-hidden"));
           break;
+        case "t":
+          crafting.setOpen(!crafting.open);
+          break;
         default:
           return;
       }
@@ -542,4 +569,10 @@ window.setInterval(() => {
   }
 }, 2000);
 
-void pollGpus();
+// Dev fixture: a generated tree and a synthetic economy, to work on the panel without an engine.
+// It stays offline, so nothing reaches a running server and no world replaces the fixture.
+if (new URLSearchParams(location.search).has("materialsFixture")) {
+  void import("./materials-fixture").then((f) => f.startFixture(materials, crafting, inspector));
+} else {
+  void pollGpus();
+}

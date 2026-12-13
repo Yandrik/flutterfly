@@ -8,7 +8,7 @@ import { fmtCompact, fmtFixed, fmtInt, fmtSigned, h, loadPref, savePref, setText
 import { openViewer } from "./viewer";
 import { parseVlmVerdict, vlmPills, type VlmVerdict } from "./vlm";
 
-type SortKey = Exclude<MetricKey, "generation"> | "created_unix_ms";
+type SortKey = Exclude<MetricKey, "generation" | "max_tier_crafted"> | "created_unix_ms";
 type Tab = "leaderboard" | "inspector" | "sweep";
 const TABS: readonly Tab[] = ["leaderboard", "inspector", "sweep"];
 

@@ -683,8 +683,9 @@ impl SimConfig {
     }
 
     /// Resolved network shape, or why the configured one is invalid.
+    /// Network shape; worlds with materials carry the enzyme word behind the weights.
     pub fn rnn_shape(&self) -> anyhow::Result<RnnShape> {
-        RnnShape::new(self.rnn_hidden, self.rnn_fan_in)
+        Ok(RnnShape::new(self.rnn_hidden, self.rnn_fan_in)?.with_enzymes(self.materials.enabled))
     }
 }
 
@@ -733,9 +734,30 @@ pub enum FieldView {
     M7,
     Density,
     Corpse,
+    /// Ground minerals (all kinds). Materials worlds only; see `FieldView::MATERIALS`.
+    Minerals,
+    /// Ground crafted materials (all kinds).
+    Crafted,
+    /// Ground value density `Σ (a − 1) · amount`.
+    MaterialValue,
+    /// Ground amount of `RenderConfig::selected_material` only.
+    SingleMaterial,
 }
 
 impl FieldView {
+    /// Heatmaps of the materials system (materials_plan.md 8.9). Not in `ALL` and drawn as `Off`
+    /// (`as_u32` = 0) until the renderer implements them.
+    pub const MATERIALS: [Self; 4] = [
+        Self::Minerals,
+        Self::Crafted,
+        Self::MaterialValue,
+        Self::SingleMaterial,
+    ];
+
+    pub fn is_materials(self) -> bool {
+        Self::MATERIALS.contains(&self)
+    }
+
     pub const ALL: [Self; 12] = [
         Self::Off,
         Self::Energy,
@@ -753,7 +775,8 @@ impl FieldView {
 
     /// 0 = off, otherwise 1 + the channel index in field_contours.wgsl.
     pub fn as_u32(self) -> u32 {
-        self as u32
+        // Renderer TODO (materials_plan.md 8.9): the materials views would be 12..=15.
+        if self.is_materials() { 0 } else { self as u32 }
     }
 
     pub fn label(self) -> &'static str {
@@ -770,6 +793,10 @@ impl FieldView {
             Self::M7 => "M7 (long range)",
             Self::Density => "Cell density",
             Self::Corpse => "Corpses",
+            Self::Minerals => "Minerals",
+            Self::Crafted => "Crafted materials",
+            Self::MaterialValue => "Material value",
+            Self::SingleMaterial => "Selected material",
         }
     }
 }
@@ -854,6 +881,33 @@ pub struct RenderConfig {
     pub field_auto_range: bool,
     /// Field magnitude at the end of the colour scale.
     pub field_range: f32,
+    /// How cells are coloured (materials_plan.md 4.3, 8.9). Renderer TODO: only `State` is drawn.
+    pub cell_color: CellColor,
+    /// Material picked in the dashboard's crafting tree, for `FieldView::SingleMaterial` and
+    /// `CellColor::CanCraftSelected`; `None` = nothing picked.
+    pub selected_material: Option<u32>,
+    /// Draw ground minerals and materials (renderer TODO).
+    pub show_items: bool,
+    /// Short lines between giver and recipient of a hand-over (renderer TODO).
+    pub handover_flashes: bool,
+}
+
+/// Cell colouring of the materials system. `State` is the colouring of every world so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CellColor {
+    #[default]
+    State,
+    /// Colour of the held material with the largest `a`; grey when the inventory is empty.
+    BestMaterial,
+    /// Sequential ramp over the deepest tier held.
+    TierHeld,
+    /// Offering / accepting / neutral, from the exchange output.
+    ExchangeRole,
+    /// Bright when the enzyme genes fit the lock of `selected_material`, dim otherwise.
+    CanCraftSelected,
+    /// Hue from a hash of the enzyme word.
+    EnzymeGenotype,
 }
 
 impl Default for RenderConfig {
@@ -878,6 +932,10 @@ impl Default for RenderConfig {
             field_opacity: 0.55,
             field_auto_range: true,
             field_range: 1.0,
+            cell_color: CellColor::State,
+            selected_material: None,
+            show_items: true,
+            handover_flashes: false,
         }
     }
 }

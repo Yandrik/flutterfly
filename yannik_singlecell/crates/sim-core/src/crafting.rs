@@ -188,9 +188,71 @@ pub struct MaterialStats {
     pub ledger_field_decay: u32,
     pub ledger_pellet_decay: u32,
     pub _pad: [u32; 2],
+    /// Appended after the contract's first 28 words (materials_plan.md 8.5).
+    /// Units of minerals that spawned on the ground (one per spawn).
+    pub items_spawned: u32,
+    /// Item amounts destroyed, at `SLOT_AMOUNT_SCALE`: remainders below 1/16 unit that the ground
+    /// cannot hold, and the inventory of a dead cell that found no free ground.
+    pub units_lost_fixed: u32,
+    /// Nutrient that uptake took out of the field (`ledger_uptake` is what the cells gained).
+    pub ledger_uptake_debit: u32,
+    /// Energy lost to toxic chemistry.
+    pub ledger_cost_toxic: u32,
+    /// Energy the dying cells still had (negative for starved cells; i32).
+    pub ledger_death: i32,
+    /// Energy cut off by `max_cell_energy`.
+    pub ledger_clamp: u32,
+    /// EMA of the supply as it would have been without the offset (`I / f` of each tick), in
+    /// energy units, carried across ticks. `supply_factor` is computed from this one, so that it
+    /// does not feed back on itself.
+    pub full_supply_ema: f32,
+    pub _pad2: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<MaterialStats>() == 112);
+const _: () = assert!(std::mem::size_of::<MaterialStats>() == 144);
+
+impl MaterialStats {
+    /// `bonus_ema / (supply_ema + bonus_ema)`, 0 while both are 0.
+    pub fn material_energy_share(&self) -> f32 {
+        let total = self.supply_ema + self.bonus_ema;
+        if total > 0.0 { self.bonus_ema / total } else { 0.0 }
+    }
+}
+
+/// Material stats and per-item counters read back together (`SimEngine::read_materials`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MaterialSnapshot {
+    pub stats: MaterialStats,
+    /// One per item id of the tree.
+    pub counters: Vec<MaterialCounter>,
+}
+
+impl MaterialSnapshot {
+    /// Materials crafted at least once.
+    pub fn discovered(&self) -> u32 {
+        self.counters.iter().filter(|c| c.first_tick != NEVER).count() as u32
+    }
+
+    /// Deepest tier crafted so far, 0 if none.
+    pub fn deepest_tier(&self, tree: &CraftingTree) -> u32 {
+        tree.items
+            .iter()
+            .zip(&self.counters)
+            .filter(|(_, c)| c.crafted_total > 0)
+            .map(|(item, _)| item.tier)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Units held by live cells and lying on the ground, from the last census.
+    pub fn units_held(&self) -> f32 {
+        self.counters.iter().map(|c| c.held as f32).sum::<f32>() / COUNTER_AMOUNT_SCALE
+    }
+
+    pub fn units_ground(&self) -> f32 {
+        self.counters.iter().map(|c| c.ground as f32).sum::<f32>() / COUNTER_AMOUNT_SCALE
+    }
+}
 
 /// Per-item counters, `array<MaterialCounter, 64>` indexed by item id.
 #[repr(C)]
@@ -212,6 +274,93 @@ pub struct MaterialCounter {
 }
 
 const _: () = assert!(std::mem::size_of::<MaterialCounter>() == 32);
+
+/// Material keys of a `metrics.jsonl` line (materials_plan.md 8.7), flattened into the
+/// `Tier0Metrics` object by the headless runner.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MaterialMetrics {
+    pub materials_discovered: u32,
+    pub max_tier_crafted: u32,
+    pub material_energy_share: f32,
+    pub crafts_per_tick: f32,
+    /// Hand-overs per live cell in the sampled tick.
+    pub share_rate: f32,
+    pub kin_share_fraction: f32,
+    /// Shannon entropy (bits) of the crafts per material since the previous line.
+    pub craft_entropy: f32,
+    /// Distinct enzyme words among the live cells.
+    pub enzyme_diversity: u32,
+    /// Enzyme words that are the only live genotype able to craft some material.
+    pub specialist_count: u32,
+    pub supply_factor: f32,
+    pub items_held: f32,
+    pub items_ground: f32,
+    pub tree_s_max: f64,
+    pub tree_max_a_raw: f64,
+    pub tree_deepest_tier: u32,
+    pub tree_num_materials: u32,
+}
+
+impl MaterialMetrics {
+    /// `enzymes` are the live cells' enzyme words, `crafted_before` the `crafted_total` counters
+    /// of the previous line (empty for the first).
+    pub fn new(
+        tree: &CraftingTree,
+        snapshot: &MaterialSnapshot,
+        enzymes: &[u32],
+        crafted_before: &[u32],
+    ) -> Self {
+        let s = &snapshot.stats;
+        let live = enzymes.len().max(1) as f32;
+        let crafts: Vec<f64> = snapshot
+            .counters
+            .iter()
+            .enumerate()
+            .map(|(i, c)| f64::from(c.crafted_total.wrapping_sub(crafted_before.get(i).copied().unwrap_or(0))))
+            .collect();
+        let total: f64 = crafts.iter().sum();
+        let craft_entropy = if total > 0.0 {
+            -crafts
+                .iter()
+                .filter(|&&n| n > 0.0)
+                .map(|&n| n / total * (n / total).log2())
+                .sum::<f64>()
+        } else {
+            0.0
+        };
+        let genotypes: HashSet<u32> = enzymes.iter().copied().collect();
+        let mut specialists = HashSet::new();
+        for m in tree.materials() {
+            let mut able = genotypes.iter().filter(|&&e| m.can_craft(e));
+            if let (Some(&only), None) = (able.next(), able.next()) {
+                specialists.insert(only);
+            }
+        }
+        Self {
+            materials_discovered: snapshot.discovered(),
+            max_tier_crafted: snapshot.deepest_tier(tree),
+            material_energy_share: s.material_energy_share(),
+            crafts_per_tick: s.crafts_this_tick as f32,
+            share_rate: s.items_given as f32 / live,
+            kin_share_fraction: if s.items_given > 0 {
+                s.items_given_kin as f32 / s.items_given as f32
+            } else {
+                0.0
+            },
+            // `+ 0.0` turns the -0.0 of a single kind into 0.
+            craft_entropy: craft_entropy as f32 + 0.0,
+            enzyme_diversity: genotypes.len() as u32,
+            specialist_count: specialists.len() as u32,
+            supply_factor: s.supply_factor,
+            items_held: snapshot.units_held(),
+            items_ground: snapshot.units_ground(),
+            tree_s_max: tree.summary.s_max,
+            tree_max_a_raw: tree.summary.max_a_raw,
+            tree_deepest_tier: tree.summary.deepest_tier,
+            tree_num_materials: tree.summary.num_materials,
+        }
+    }
+}
 
 /// Static mineral vein: spawn chance falls off from `center` like a food oasis.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

@@ -53,6 +53,7 @@ from .embedder import (
     embed_look_and_motion,
 )
 from .flm import Tier0Config, Tier0Verdict, check_tier0, load_flm, load_flm_sequence
+from .materials import MaterialsSummary, entry_fields, summarize_run
 from .roi import RoiConfig, track_rois
 from .scoring import ScoredROI, score_rois
 from .search_space import Proposal, SearchSpace, network_shape, propose_config
@@ -334,7 +335,8 @@ class Sweep:
         if retired:
             archive.save()
         log.info(
-            "Steering: objective=%s (lifeform=%g butterfly=%g organism=%g oe=%g oe_share=%g) "
+            "Steering: objective=%s (lifeform=%g butterfly=%g organism=%g oe=%g oe_share=%g "
+            "craft=%g) "
             "parents=%s boosted=%d retired=%s explore=%s mutation=%s resources=%s pop=%s..%s "
             "goal=%s",
             archive.objective.name,
@@ -343,6 +345,7 @@ class Sweep:
             archive.objective.organism,
             archive.objective.oe,
             archive.objective.oe_share,
+            archive.objective.craft,
             ",".join(steering.parents) or "-",
             len(steering.boost),
             ",".join(retired) or "-",
@@ -589,6 +592,7 @@ class Sweep:
 
         mid = sorted(run_dir.glob("mid_t*.flf"))
         hires = run_dir / "final_hires.jpg"
+        materials = summarize_run(run_dir)
 
         # Harvest targeted organism-mask DNA directly from the final `.flf` checkpoint.
         last_ckpt = checkpoints[max(checkpoints)]
@@ -620,6 +624,7 @@ class Sweep:
                 start,
                 mid_checkpoint=mid[-1] if mid else None,
                 hires=hires if hires.exists() else None,
+                materials=materials,
             )
 
         log.info(
@@ -647,6 +652,7 @@ class Sweep:
         *,
         mid_checkpoint: Path | None = None,
         hires: Path | None = None,
+        materials: MaterialsSummary | None = None,
     ) -> None:
         archive = self.archive
         # The run is represented by the organism its objective rates highest. By default that
@@ -717,6 +723,7 @@ class Sweep:
             lifeform_breakdown=best.roi.lifeform_breakdown.to_json() if best else None,
             dna_parents=dna_parents,
             dna_merge_op=proposal.dna_merge_op if proposal.dna_merge_op != "none" else None,
+            **entry_fields(materials),
         )
         admission = archive.submit(entry, trajectory[-1])
         if admission.admitted:
@@ -748,9 +755,18 @@ class Sweep:
             roi_count=len(scored),
             live_count=last.metrics.live_count,
             lifeform_breakdown=entry.lifeform_breakdown,
+            **(
+                {
+                    "craft_score": entry.craft_score,
+                    "max_tier_crafted": entry.max_tier_crafted,
+                    "materials_discovered": entry.materials_discovered,
+                }
+                if materials is not None
+                else {}
+            ),
         )
         log.info(
-            "%s gpu%d %s%s op=%s dist=%.3f lifeform=%.2f butterfly=%.2f (cal=%.2f sym=%.2f) oe=%.3f rois=%d [%.0f s]",
+            "%s gpu%d %s%s op=%s dist=%.3f lifeform=%.2f butterfly=%.2f (cal=%.2f sym=%.2f) oe=%.3f rois=%d%s [%.0f s]",
             proposal.exp_id,
             gpu,
             admission.reason,
@@ -763,6 +779,12 @@ class Sweep:
             entry.symmetry_score,
             entry.oe_score,
             len(scored),
+            (
+                f" craft={entry.craft_score:.2f} (tier {entry.max_tier_crafted}, "
+                f"{entry.materials_discovered} found)"
+                if materials is not None
+                else ""
+            ),
             time.monotonic() - start,
         )
 

@@ -292,6 +292,7 @@ fn main() -> Result<()> {
 
     let gpu = GpuContext::new_headless(gpu_idx)?;
 
+    // `--materials` adds the search preset with materials on (see below).
     // `--rnn 8,32,64,64/64`: only compare network sizes (`neurons` or `neurons/fan-in`).
     if let Some(sizes) = args.iter().position(|a| a == "--rnn").and_then(|i| args.get(i + 1)) {
         return bench_network_sizes(&gpu, sizes);
@@ -306,9 +307,27 @@ fn main() -> Result<()> {
     // 3. Hero benchmark: 1M @ 1024^2
     let (sps_1m, _) = run_bench_profile(&gpu, "Hero 1M @ 1024x1024", SimConfig::hero_1m(), 50, 200)?;
 
+    // `--materials`: the search preset again with minerals, materials & crafting (automatic mode).
+    let sps_materials = if args.iter().any(|a| a == "--materials") {
+        let cfg = SimConfig {
+            materials: sim_core::MaterialsConfig {
+                enabled: true,
+                auto: true,
+                ..Default::default()
+            },
+            ..SimConfig::search_default()
+        };
+        Some(run_bench_profile(&gpu, "Search 250k @ 512x512 + materials", cfg, 100, 500)?.0)
+    } else {
+        None
+    };
+
     println!("\n=== SUMMARY ===");
     println!("  Search 250k @ 512^2: {:.1} steps/s (gate > 100 steps/s)", sps_250k);
     println!("  Hero   1M   @ 1024^2: {:.1} steps/s", sps_1m);
+    if let Some(sps) = sps_materials {
+        println!("  Search 250k @ 512^2 + materials: {sps:.1} steps/s ({:+.1}%)", (sps / sps_250k - 1.0) * 100.0);
+    }
 
     // 4. Optional visual snapshots for inspection
     if let Some(dir) = snap_dir {

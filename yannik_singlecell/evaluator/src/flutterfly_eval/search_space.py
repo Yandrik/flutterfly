@@ -108,6 +108,7 @@ _FLOAT_FIELDS = frozenset(
         "init_weight_std",
         "lineage_drift_prob",
         "food_spawn_rate",
+        "food_background_rate",
         "food_energy",
         "food_oasis_radius",
         "food_oasis_speed",
@@ -128,9 +129,105 @@ _ENUM_FIELDS: dict[str, tuple[str, ...]] = {
     "food_spawn": _FOOD_SPAWNS,
 }
 _POSITIVE_FLOAT_FIELDS = frozenset({"cell_diameter_texels", "dt"})
+#: The nested `SimConfig.materials` object (`MaterialsConfig` in crates/sim-core/src/config.rs).
+MATERIALS = "materials"
 SIM_CONFIG_FIELDS = (
-    _INT_FIELDS | _FLOAT_FIELDS | _BOOL_FIELDS | frozenset(_ENUM_FIELDS) | {"decay_morphogens"}
+    _INT_FIELDS
+    | _FLOAT_FIELDS
+    | _BOOL_FIELDS
+    | frozenset(_ENUM_FIELDS)
+    | {"decay_morphogens", MATERIALS}
 )
+
+# `MaterialsConfig` (crates/sim-core/src/config.rs, `MaterialsConfig::validate`), addressed as
+# `materials.<key>` from `--set`, sweep ranges and configs (materials_plan.md section 8.2).
+_MATERIAL_BOOL_FIELDS = frozenset({"enabled", "auto", "lock_forbid", "share_enabled"})
+#: Integer fields with their inclusive bounds.
+_MATERIAL_INT_FIELDS: dict[str, tuple[int, int]] = {
+    "num_minerals": (1, 15),
+    "num_materials": (0, 48),
+    "max_tier": (1, 8),
+    "lock_max_bits": (0, 32),
+    "deposit_count": (1, 8),
+    "max_stack": (1, 16),
+}
+#: Float fields with `(low, high, low_inclusive)`; the high end is always inclusive.
+_MATERIAL_FLOAT_FIELDS: dict[str, tuple[float, float, bool]] = {
+    "a_max": (1.0, 4.0, True),
+    "tier_bias": (-4.0, 8.0, True),
+    "lock_inherit_share": (0.0, 1.0, True),
+    "enzyme_founder_density": (0.0, 1.0, True),
+    "mineral_spawn_rate": (0.0, 1.0, True),
+    "deposit_radius": (0.5, 50.0, True),
+    "craft_cost_base": (0.0, 1.0, True),
+    "energy_per_unit": (0.0, 10.0, False),
+    "material_offset": (0.0, 1.0, True),
+    "offset_floor": (0.0, 1.0, True),
+    "enzyme_mutation_rate": (0.0, 0.5, True),
+    "enzyme_cost": (0.0, 0.01, True),
+}
+#: `[f32; 3]` fields: relative chances (>= 0, sum > 0) and value factors (each in (1, 4]).
+_MATERIAL_TRIPLE_FIELDS = frozenset({"arity_probs", "arity_bonus"})
+MATERIAL_FIELDS = (
+    _MATERIAL_BOOL_FIELDS
+    | frozenset(_MATERIAL_INT_FIELDS)
+    | frozenset(_MATERIAL_FLOAT_FIELDS)
+    | _MATERIAL_TRIPLE_FIELDS
+    | {"recipe_seed"}
+)
+_U64_MAX = 2**64 - 1
+
+
+def _path(name: str) -> tuple[str, ...]:
+    return tuple(name.split(".")) if name.startswith(f"{MATERIALS}.") else (name,)
+
+
+def get_field(config: Mapping[str, object], name: str, default: object = None) -> object:
+    """`config[name]`, where `materials.x` reads the nested `config["materials"]["x"]`."""
+    node: object = config
+    for part in _path(name):
+        if not isinstance(node, Mapping) or part not in node:
+            return default
+        node = node[part]
+    return node
+
+
+def has_field(config: Mapping[str, object], name: str) -> bool:
+    marker = object()
+    return get_field(config, name, marker) is not marker
+
+
+def set_field(config: dict, name: str, value: object) -> None:
+    """`config[name] = value`, creating the nested `materials` object for `materials.x`."""
+    *parents, last = _path(name)
+    node = config
+    for part in parents:
+        child = node.get(part)
+        if not isinstance(child, dict):
+            child = {}
+            node[part] = child
+        node = child
+    node[last] = value
+
+
+def apply_overrides(config: dict, overrides: Mapping[str, object]) -> None:
+    """Applies fixed overrides like `SimConfig::from_json_str`: a whole `materials` object is
+    merged into the nested one, then dotted `materials.x` keys win over it."""
+    for key, value in overrides.items():
+        if key == MATERIALS and isinstance(value, Mapping):
+            nested = config.get(MATERIALS)
+            merged = dict(nested) if isinstance(nested, Mapping) else {}
+            merged.update(copy.deepcopy(dict(value)))
+            config[MATERIALS] = merged
+        elif not key.startswith(f"{MATERIALS}."):
+            config[key] = copy.deepcopy(value)
+    for key, value in overrides.items():
+        if key.startswith(f"{MATERIALS}."):
+            set_field(config, key, copy.deepcopy(value))
+
+
+def materials_enabled(config: Mapping[str, object]) -> bool:
+    return get_field(config, f"{MATERIALS}.enabled", False) is True
 
 
 @dataclass(frozen=True)
@@ -258,10 +355,12 @@ def _target_pop_param(lo: int = MIN_TARGET_POP, hi: int = MAX_TARGET_POP) -> Par
 
 #: Every searched lever with its default range and limits, in Sobol dimension order. Shared with
 #: sim-server (which checks the dashboard's ranges against it) and the dashboard (which draws it).
-RANGE_SPECS: tuple[dict, ...] = tuple(
-    json.loads(Path(__file__).with_name("search_ranges.json").read_text())["params"]
-)
-_SPEC_BY_KEY: dict[str, dict] = {spec["key"]: spec for spec in RANGE_SPECS}
+_RANGES_FILE = json.loads(Path(__file__).with_name("search_ranges.json").read_text())
+RANGE_SPECS: tuple[dict, ...] = tuple(_RANGES_FILE["params"])
+#: The `materials.*` levers, searched only with `SearchSpace(materials=True)`. Their Sobol
+#: dimensions follow `target_pop`, so a sweep without materials draws the same points as before.
+MATERIAL_RANGE_SPECS: tuple[dict, ...] = tuple(_RANGES_FILE.get("materials_params", ()))
+_SPEC_BY_KEY: dict[str, dict] = {spec["key"]: spec for spec in (*RANGE_SPECS, *MATERIAL_RANGE_SPECS)}
 _INT_KINDS = frozenset({"int", "int_log"})
 
 
@@ -355,6 +454,8 @@ PARAMS: tuple[Param, ...] = (
     *(_build_param(spec) for spec in RANGE_SPECS),
     _target_pop_param(),
 )
+#: Appended to `PARAMS` by a sweep with materials on.
+MATERIAL_PARAMS: tuple[Param, ...] = tuple(_build_param(spec) for spec in MATERIAL_RANGE_SPECS)
 
 
 def _active(param: Param, config: Mapping[str, object]) -> bool:
@@ -371,6 +472,8 @@ def _active(param: Param, config: Mapping[str, object]) -> bool:
             return bool(config.get("predation", False))
         case "adhesion":
             return bool(config.get("adhesion", False))
+        case "materials":
+            return materials_enabled(config)
     return True
 
 
@@ -401,6 +504,17 @@ def validate_sim_override(
     if key in _MANAGED_FIELDS:
         hint = "use --seed instead" if key == "seed" else "assigned per trial"
         raise ValueError(f"{key!r} cannot be overridden ({hint})")
+    if key == MATERIALS:
+        if not isinstance(value, Mapping):
+            raise ValueError(f"materials must be an object of MaterialsConfig fields, got {value!r}")
+        return {
+            str(k): validate_material_field(str(k), v, allow_unknown=allow_unknown)
+            for k, v in value.items()
+        }
+    if key.startswith(f"{MATERIALS}."):
+        return validate_material_field(
+            key.removeprefix(f"{MATERIALS}."), value, allow_unknown=allow_unknown
+        )
     if key not in SIM_CONFIG_FIELDS:
         if not allow_unknown:
             raise ValueError(f"unknown SimConfig field {key!r}")
@@ -454,6 +568,53 @@ def validate_sim_override(
     number = float(value)
     if key in _POSITIVE_FLOAT_FIELDS and number <= 0.0:
         raise ValueError(f"{key} must be positive, got {value!r}")
+    return number
+
+
+def _finite(name: str, value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return float(value)
+
+
+def validate_material_field(key: str, value: object, *, allow_unknown: bool = True) -> object:
+    """Validates one `MaterialsConfig` field (`materials.<key>`) against `config.rs`."""
+    name = f"{MATERIALS}.{key}"
+    if key not in MATERIAL_FIELDS:
+        if not allow_unknown:
+            raise ValueError(f"unknown MaterialsConfig field {name!r}")
+        return _validate_extra_json_value(name, value)
+    if key in _MATERIAL_BOOL_FIELDS:
+        if not isinstance(value, bool):
+            raise ValueError(f"{name} must be true or false, got {value!r}")
+        return value
+    if key == "recipe_seed":
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= _U64_MAX:
+            raise ValueError(f"{name} must be null (the world seed) or a u64, got {value!r}")
+        return value
+    if key in _MATERIAL_INT_FIELDS:
+        lo, hi = _MATERIAL_INT_FIELDS[key]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{name} must be an integer, got {value!r}")
+        if not lo <= value <= hi:
+            raise ValueError(f"{name} must be in {lo}..{hi}, got {value}")
+        return value
+    if key in _MATERIAL_TRIPLE_FIELDS:
+        if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or len(value) != 3:
+            raise ValueError(f"{name} must be a list of 3 numbers, got {value!r}")
+        numbers = [_finite(f"{name} entries", item) for item in value]
+        if key == "arity_probs" and (min(numbers) < 0.0 or sum(numbers) <= 0.0):
+            raise ValueError(f"{name} must be >= 0 with a positive sum, got {value!r}")
+        if key == "arity_bonus" and not all(1.0 < b <= 4.0 for b in numbers):
+            raise ValueError(f"{name} entries must be within (1, 4], got {value!r}")
+        return numbers
+    number = _finite(name, value)
+    lo, hi, lo_inclusive = _MATERIAL_FLOAT_FIELDS[key]
+    if not (lo <= number if lo_inclusive else lo < number) or number > hi:
+        bounds = f"{'[' if lo_inclusive else '('}{lo:g}, {hi:g}]"
+        raise ValueError(f"{name} must be within {bounds}, got {value!r}")
     return number
 
 
@@ -528,6 +689,9 @@ class SearchSpace:
     strict_schema: bool = False
     #: Ranges that replace the defaults of `search_ranges.json` (see `validate_range`).
     ranges: Mapping[str, object] = field(default_factory=dict)
+    #: Turns materials on in every trial and also searches the `materials.*` levers
+    #: (`MATERIAL_RANGE_SPECS`). Off keeps the search exactly as without materials.
+    materials: bool = False
 
     def __post_init__(self) -> None:
         validate_sim_override("grid_size", self.grid_size)
@@ -565,6 +729,12 @@ class SearchSpace:
             raise ValueError(f"rnn_fan_in ({fan_in}) cannot exceed rnn_hidden ({hidden})")
         object.__setattr__(self, "overrides", cleaned)
         ranges = {key: validate_range(key, value) for key, value in self.ranges.items()}
+        if not self.materials:
+            searched = [key for key in ranges if key.startswith(f"{MATERIALS}.")]
+            if searched:
+                raise ValueError(
+                    f"ranges of {', '.join(searched)} need a sweep with materials on (--materials)"
+                )
         object.__setattr__(self, "ranges", ranges)
 
     @cached_property
@@ -573,45 +743,64 @@ class SearchSpace:
             MIN_TARGET_POP,
             MAX_TARGET_POP,
         ):
-            return PARAMS
-        return (
+            return (*PARAMS, *MATERIAL_PARAMS) if self.materials else PARAMS
+        base = (
             *(_build_param(spec, self.ranges.get(spec["key"])) for spec in RANGE_SPECS),
             _target_pop_param(self.min_target_pop, self.max_target_pop),
         )
+        if not self.materials:
+            return base
+        return (
+            *base,
+            *(_build_param(spec, self.ranges.get(spec["key"])) for spec in MATERIAL_RANGE_SPECS),
+        )
+
+    def pinned(self, name: str) -> bool:
+        """Whether a fixed override holds lever `name` (`materials.x` also by a whole object)."""
+        if name in self.overrides:
+            return True
+        if name.startswith(f"{MATERIALS}."):
+            nested = self.overrides.get(MATERIALS)
+            return isinstance(nested, Mapping) and name.split(".", 1)[1] in nested
+        return False
 
     def free(self, config: Mapping[str, object]) -> list[Param]:
         """Levers a mutation may change in a world with `config`."""
         return [
             p
             for p in self.params
-            if p.name not in self.overrides and not p.fixed and _active(p, config)
+            if not self.pinned(p.name) and not p.fixed and _active(p, config)
         ]
 
     def project(self, config: dict, rng: random.Random) -> None:
         """Pulls an older config into this space: fills searched levers it lacks and moves the
-        levers that have a chosen range into it. Default ranges keep the values they have."""
+        levers that have a chosen range into it. Default ranges keep the values they have.
+
+        With materials on, it also switches them on, unless an override pins `enabled`."""
+        if self.materials and not self.pinned(f"{MATERIALS}.enabled"):
+            set_field(config, f"{MATERIALS}.enabled", True)
         for param in self.params:
             name = param.name
-            if name not in config:
-                config[name] = param.decode(rng.random())
+            if not has_field(config, name):
+                set_field(config, name, param.decode(rng.random()))
                 continue
             if name not in self.ranges:
                 continue
-            value = config[name]
+            value = get_field(config, name)
             if param.fixed:
-                config[name] = param.decode(0.5)
+                set_field(config, name, param.decode(0.5))
             elif param.discrete:
                 try:
                     param.encode(value)
                 except ValueError:
-                    config[name] = param.decode(rng.random())
+                    set_field(config, name, param.decode(rng.random()))
             else:
                 try:
                     u = param.encode(value)
                 except (TypeError, ValueError, ZeroDivisionError, IndexError):
                     u = rng.random()
                 if not -1e-9 <= u <= 1.0 + 1e-9:
-                    config[name] = param.decode(min(max(u, 0.0), 1.0))
+                    set_field(config, name, param.decode(min(max(u, 0.0), 1.0)))
 
 
 DEFAULT_SPACE = SearchSpace()
@@ -642,7 +831,9 @@ def finalize_config(
     """Fills the fields that follow from the searched ones."""
     cfg = copy.deepcopy(config)
     if space.overrides:
-        cfg.update(copy.deepcopy(dict(space.overrides)))
+        apply_overrides(cfg, space.overrides)
+    if space.materials and not space.pinned(f"{MATERIALS}.enabled"):
+        set_field(cfg, f"{MATERIALS}.enabled", True)
     if (
         cfg["num_oases"] == 0
         and "ambient_energy" not in space.overrides
@@ -681,15 +872,17 @@ def finalize_config(
 
 
 def decode(u: np.ndarray, space: SearchSpace = DEFAULT_SPACE) -> dict:
-    raw = {p.name: p.decode(float(x)) for p, x in zip(space.params, u, strict=True)}
+    raw: dict = {}
+    for p, x in zip(space.params, u, strict=True):
+        set_field(raw, p.name, p.decode(float(x)))
     if space.overrides:
-        raw.update(copy.deepcopy(dict(space.overrides)))
+        apply_overrides(raw, space.overrides)
     return raw
 
 
-def sobol_point(index: int, seed: int) -> np.ndarray:
+def sobol_point(index: int, seed: int, dims: int = len(PARAMS)) -> np.ndarray:
     """Point `index` of a scrambled Sobol sequence, so a resumed sweep continues the sequence."""
-    engine = qmc.Sobol(len(PARAMS), scramble=True, seed=seed)
+    engine = qmc.Sobol(dims, scramble=True, seed=seed)
     if index:
         engine.fast_forward(index)
     return engine.random(1)[0]
@@ -701,7 +894,7 @@ def mutate(
     """Changes 2 to 5 free levers: Gaussian steps in (log-)scaled space, resampling for choices."""
     child = copy.deepcopy(config)
     if space.overrides:
-        child.update(copy.deepcopy(dict(space.overrides)))
+        apply_overrides(child, space.overrides)
     if space.min_target_pop == space.max_target_pop:
         child["target_pop"] = space.min_target_pop
     else:
@@ -712,7 +905,7 @@ def mutate(
     mutable = space.free(child)
     count = min(len(mutable), rng.randint(2, 5))
     for param in rng.sample(mutable, count):
-        old = child[param.name]
+        old = get_field(child, param.name)
         for _ in range(16):
             if param.discrete:
                 u = rng.random()
@@ -727,7 +920,7 @@ def mutate(
                     u = rng.random()
             new = param.decode(u)
             if new != old:
-                child[param.name] = new
+                set_field(child, param.name, new)
                 break
     return child
 
@@ -814,19 +1007,19 @@ def blend_configs(
     continuous = [
         p
         for p in space.free(cfg_a)
-        if not p.discrete and p.name in cfg_a and p.name in cfg_b
+        if not p.discrete and has_field(cfg_a, p.name) and has_field(cfg_b, p.name)
     ]
     if not continuous:
         return out
     k = min(len(continuous), rng.randint(1, 3))
     for param in rng.sample(continuous, k):
         try:
-            ua = min(max(param.encode(cfg_a[param.name]), 0.0), 1.0)
-            ub = min(max(param.encode(cfg_b[param.name]), 0.0), 1.0)
-        except ValueError:
+            ua = min(max(param.encode(get_field(cfg_a, param.name)), 0.0), 1.0)
+            ub = min(max(param.encode(get_field(cfg_b, param.name)), 0.0), 1.0)
+        except (TypeError, ValueError, ZeroDivisionError):
             continue
         t = rng.uniform(0.3, 0.7)
-        out[param.name] = param.decode((1.0 - t) * ua + t * ub)
+        set_field(out, param.name, param.decode((1.0 - t) * ua + t * ub))
     return out
 
 
@@ -861,7 +1054,7 @@ def propose_config(
             index <= explore_trials or len(active) < min_parents or rng.random() < explore_fraction
         )
     if explore:
-        raw = decode(sobol_point(index, base_seed), space=space)
+        raw = decode(sobol_point(index, base_seed, len(space.params)), space=space)
         name = f"g0_{raw['init_mode']}_{raw['sensor_frame']}"
         return Proposal(exp_id, 0, None, finalize_config(raw, name=name, seed=seed, space=space))
 

@@ -53,6 +53,10 @@ const MAX_META_LEN: u32 = 16 * 1024 * 1024;
 pub struct RnnMeta {
     pub rnn_hidden: u32,
     pub rnn_fan_in: u32,
+    /// Genomes of worlds with materials end with the enzyme word. Left out of the JSON otherwise,
+    /// so banks without materials are written exactly as before.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub enzymes: bool,
 }
 
 impl Default for RnnMeta {
@@ -66,13 +70,14 @@ impl From<RnnShape> for RnnMeta {
         Self {
             rnn_hidden: shape.hidden(),
             rnn_fan_in: shape.fan_in(),
+            enzymes: shape.enzymes(),
         }
     }
 }
 
 impl RnnMeta {
     fn shape(self) -> Result<RnnShape> {
-        RnnShape::new(self.rnn_hidden, self.rnn_fan_in)
+        Ok(RnnShape::new(self.rnn_hidden, self.rnn_fan_in)?.with_enzymes(self.enzymes))
     }
 }
 
@@ -378,6 +383,7 @@ pub fn load_checkpoint(engine: &mut SimEngine, path: &Path) -> Result<Checkpoint
     let current = engine.config();
     if (current.grid_size, current.max_cells) != (meta.grid_size, meta.max_cells)
         || engine.rnn_shape() != state.shape
+        || !crate::engine::same_materials_world(&current.materials, &meta.config.materials)
     {
         engine.reset(meta.config.clone())?;
     } else {
@@ -500,6 +506,8 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
         },
         adhesion: read_pods(body, adhesion)?,
         food: if config.food_particles { read_pods(body, fine)? } else { vec![0; fine] },
+        // TODO(materials phase 3): format v6 stores the inventories, ground items and counters.
+        ..EngineState::default()
     })
 }
 

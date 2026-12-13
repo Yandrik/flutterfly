@@ -51,6 +51,7 @@ impl SimEngine {
         ]
         .into_iter()
         .chain(self.hidden_ext())
+        .chain(self.gpu.materials.iter().flat_map(|m| m.state_buffers()))
         {
             if let (Some((frozen, restore)), Some(enc)) = (copy, &mut encoder) {
                 if restore {
@@ -161,6 +162,7 @@ impl SimEngine {
         self.snapshot_layout(Some((&h.frozen, true)));
         self.tick = target;
         self.config = h.entries.back().unwrap().config.clone();
+        self.write_material_uniforms();
         h.until_capture = INTERVAL;
         self.rewind = Rewind::Active(h);
         true

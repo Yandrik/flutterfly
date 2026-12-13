@@ -94,6 +94,132 @@ struct Stats {
 @group(0) @binding(11) var<storage, read> accum_coarse: array<i32>;
 @group(0) @binding(12) var<storage, read_write> stats: Stats;
 
+// BEGIN MATERIALS
+// BEGIN MATBIND (identical in every shader with material code; enforced by a unit test in engine.rs)
+// Group 1 exists only in worlds with materials (materials_plan.md 3, 8.5). Mirrors
+// `MaterialUniforms` in engine/materials.rs and `Recipe`, `MaterialStats`, `MaterialCounter` in
+// crafting.rs.
+struct Recipe {
+    inputs: u32, a: f32, tier_arity: u32, craft_cost: f32,
+    require: u32, forbid: u32, pad0: u32, pad1: u32,
+}
+
+struct MatUniforms {
+    num_items: u32, num_minerals: u32, auto_policy: u32, share_enabled: u32,
+    max_stack: u32, num_deposits: u32, factor_frozen: u32, enzyme_word: u32,
+    mineral_spawn_rate: f32, energy_per_unit: f32, a_max: f32, material_offset: f32,
+    offset_floor: f32, enzyme_mutation_rate: f32, enzyme_cost: f32, ema_alpha: f32,
+    recipes: array<Recipe, 64>,
+    // Mineral veins: centre xy (texels), 1 / radius², mineral id.
+    deposits: array<vec4<f32>, 128>,
+}
+
+struct MatCounter {
+    held: atomic<u32>, ground: atomic<u32>, crafted_total: atomic<u32>, crafted_tick: atomic<u32>,
+    first_tick: atomic<u32>, capable: atomic<u32>, pad0: u32, pad1: u32,
+}
+
+// Energies at FIXED_SCALE per tick; bonus_ema, supply_ema and supply_factor carry over.
+struct MatStats {
+    crafts_this_tick: atomic<u32>, material_energy_fixed: atomic<u32>,
+    units_burned_fixed: atomic<u32>, supply_injected_fixed: atomic<u32>,
+    bonus_ema: f32, supply_ema: f32, supply_factor: f32, items_picked: atomic<u32>,
+    items_dropped: atomic<u32>, items_given: atomic<u32>, items_given_kin: atomic<u32>,
+    ledger_field_injected: atomic<u32>,
+    ledger_pellets_spawned: atomic<u32>, ledger_uptake: atomic<u32>, ledger_meals: atomic<u32>,
+    ledger_predation: atomic<u32>,
+    ledger_cost_basal: atomic<u32>, ledger_cost_enzyme: atomic<u32>, ledger_cost_motor: atomic<u32>,
+    ledger_cost_emit: atomic<u32>,
+    ledger_cost_adhesion: atomic<u32>, ledger_cost_divide: atomic<u32>,
+    ledger_cost_craft: atomic<u32>, ledger_lysis: atomic<u32>,
+    ledger_field_decay: atomic<u32>, ledger_pellet_decay: atomic<u32>, pad0: u32, pad1: u32,
+    items_spawned: atomic<u32>, units_lost_fixed: atomic<u32>, ledger_uptake_debit: atomic<u32>,
+    ledger_cost_toxic: atomic<u32>,
+    ledger_death: atomic<i32>, ledger_clamp: atomic<u32>, full_supply_ema: f32, pad2: u32,
+    counters: array<MatCounter, 64>,
+}
+
+@group(1) @binding(0) var<uniform> mu: MatUniforms;
+// Four inventory slots per cell: id (bits 0..5) | amount << 8 (Q12.12 units); id 63 = empty.
+@group(1) @binding(1) var<storage, read_write> cell_items: array<vec4<u32>>;
+// Items on the ground, one per texel: id (6 b) | amount << 6 (10 b, 1/16 units) | offset << 16.
+@group(1) @binding(2) var<storage, read_write> ground: array<u32>;
+@group(1) @binding(3) var<storage, read_write> mstats: MatStats;
+// Per tick, cleared before it: SCRATCH_WORDS per cell, then two words per texel (claim, offset).
+@group(1) @binding(4) var<storage, read_write> scratch: array<atomic<u32>>;
+
+const EMPTY_ITEM: u32 = 63u;
+// One unit in a slot (Q12.12) and on the ground (1/16).
+const SLOT_UNIT: u32 = 4096u;
+const GROUND_UNIT: u32 = 16u;
+const GROUND_STEP: u32 = 256u;  // SLOT_UNIT / GROUND_UNIT
+const GROUND_MAX: u32 = 1023u;
+// Energies of one cell or texel are rounded to these steps and summed per workgroup, so the
+// ledger loses at most half a FIXED_SCALE step per workgroup and word.
+const LEDGER_STEPS: f32 = 65536.0;
+const LEDGER_PER_FIXED: u32 = 64u;
+
+// Scratch words of a cell.
+const SCRATCH_WORDS: u32 = 8u;
+const S_DECISION: u32 = 0u;  // see `Decision`
+const S_WANTS_LO: u32 = 1u;  // item ids 0..31 the cell takes
+const S_WANTS_HI: u32 = 2u;  // item ids 32..63
+const S_TARGET: u32 = 3u;    // recipient slot + 1, or DROP
+const S_GIFT_KEY: u32 = 4u;  // largest giver key offering to this cell
+const S_GIFT_FROM: u32 = 5u; // giver slot + 1 among those with that key
+const S_PICKUP: u32 = 6u;    // ground texel + 1 this cell takes from
+const S_MEAL: u32 = 7u;      // pellet and prey energy credited this tick (FIXED_SCALE)
+const DROP: u32 = 0xFFFFFFFFu;
+
+fn slot_id(w: u32) -> u32 { return w & 63u; }
+fn slot_amount(w: u32) -> u32 { return w >> 8u; }
+fn pack_slot(id: u32, amount: u32) -> u32 { return select(EMPTY_ITEM, id | (amount << 8u), amount != 0u); }
+
+fn ground_id(w: u32) -> u32 { return w & 63u; }
+fn ground_amount(w: u32) -> u32 { return (w >> 6u) & GROUND_MAX; }
+fn ground_offset(w: u32) -> vec2<f32> { return unpack4x8snorm(w).zw * (127.0 / 256.0); }
+fn pack_ground(id: u32, amount: u32, offset: vec2<f32>) -> u32 {
+    if (amount == 0u) { return 0u; }
+    let o = pack4x8snorm(vec4<f32>(0.0, 0.0, offset * (256.0 / 127.0))) & 0xFFFF0000u;
+    return id | (amount << 6u) | o;
+}
+
+fn cell_word(slot: u32, word: u32) -> u32 { return slot * SCRATCH_WORDS + word; }
+fn claim_word(texel: u32) -> u32 { return u.max_cells * SCRATCH_WORDS + 2u * texel; }
+
+// What a cell does with its items this tick: exchange (> 0.25 accept, < -0.25 offer `slot`),
+// craft and burn (> 0), as 4 x snorm8, then the slot to offer and the slot to burn (2 bits each).
+struct Decision {
+    exchange: f32,
+    craft: f32,
+    burn: f32,
+    slot: u32,
+    burn_slot: u32,
+}
+
+fn pack_decision(d: Decision) -> u32 {
+    return (pack4x8snorm(vec4<f32>(d.exchange, d.craft, d.burn, 0.0)) & 0x00FFFFFFu)
+        | (d.slot << 24u) | (d.burn_slot << 26u);
+}
+
+fn unpack_decision(w: u32) -> Decision {
+    let v = unpack4x8snorm(w);
+    return Decision(v.x, v.y, v.z, (w >> 24u) & 3u, (w >> 26u) & 3u);
+}
+
+fn decision_of(slot: u32) -> Decision {
+    return unpack_decision(atomicLoad(&scratch[cell_word(slot, S_DECISION)]));
+}
+
+fn can_craft(enzymes: u32, r: Recipe) -> bool {
+    return (enzymes & r.require) == r.require && (enzymes & r.forbid) == 0u;
+}
+// END MATBIND
+
+// Nutrient taken out of the field by uptake, summed per workgroup at LEDGER_STEPS.
+var<workgroup> wg_debit: atomic<u32>;
+// END MATERIALS
+
 const MORPHOGEN_MAX: f32 = 50.0;
 // Accumulated amounts are per cell; dividing by texel area keeps every grid in per-fine-texel units.
 const MED_TEXEL_AREA: f32 = 4.0;
@@ -169,6 +295,43 @@ fn prepare_med(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(med_out, c, vec4<f32>(max(d_med, 0.0), morph));
 }
 
+// BEGIN MATERIALS
+// As below, measuring the uptake debit for the energy ledger.
+fn resolve_fine_texel(gid: vec3<u32>) {
+    let c = vec2<i32>(gid.xy);
+    let i = gid.y * u.grid_size + gid.x;
+
+    let a = textureLoad(fine_a_in, c, 0);
+    let debit = min(a.x, fine(0u, i));
+    atomicAdd(&wg_debit, u32(round(max(debit, 0.0) * LEDGER_STEPS)));
+    textureStore(fine_a_out, c, vec4<f32>(
+        select(max(a.x - debit, 0.0) + max(fine(7u, i), 0.0), 0.0, u.replace_energy != 0u),
+        max(a.y, 0.0),
+        a.z + fine(2u, i),
+        a.w + fine(3u, i),
+    ));
+
+    let b = textureLoad(fine_b_in, c, 0);
+    let m = b.xyz + vec3<f32>(fine(4u, i), fine(5u, i), fine(6u, i));
+    textureStore(fine_b_out, c, vec4<f32>(
+        clamp(m, vec3<f32>(-MORPHOGEN_MAX), vec3<f32>(MORPHOGEN_MAX)),
+        max(b.w + fine(8u, i), 0.0),
+    ));
+}
+
+@compute @workgroup_size(8, 8)
+fn resolve_fine(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    if (gid.x < u.grid_size && gid.y < u.grid_size) { resolve_fine_texel(gid); }
+    workgroupBarrier();
+    let debit = atomicLoad(&wg_debit);
+    if (lid == 0u && debit != 0u) {
+        atomicAdd(&mstats.ledger_uptake_debit, (debit + LEDGER_PER_FIXED / 2u) / LEDGER_PER_FIXED);
+    }
+}
+// ELSE MATERIALS
 @compute @workgroup_size(8, 8)
 fn resolve_fine(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= u.grid_size || gid.y >= u.grid_size) { return; }
@@ -191,6 +354,7 @@ fn resolve_fine(@builtin(global_invocation_id) gid: vec3<u32>) {
         max(b.w + fine(8u, i), 0.0),
     ));
 }
+// END MATERIALS
 
 @compute @workgroup_size(8, 8)
 fn resolve_med(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -235,4 +399,23 @@ fn update_thermostat() {
     let scale = clamp(pow(ratio, u.thermostat_gamma), 0.02, 10.0);
     stats.oasis_power_eff = u.oasis_power * scale;
     stats.ambient_energy_eff = u.ambient_energy * scale;
+    // BEGIN MATERIALS
+    // Material offset (materials_plan.md 1.3): the bonus paid out is taken off the next tick's
+    // supply. Injection is proportional to the factor in force, so dividing by it gives the supply
+    // without the offset, which the factor is computed from.
+    let injected = atomicLoad(&mstats.ledger_field_injected) + atomicLoad(&mstats.ledger_pellets_spawned);
+    atomicStore(&mstats.supply_injected_fixed, injected);
+    let alpha = clamp(mu.ema_alpha, 0.0, 1.0);
+    let supply = f32(injected) / FIXED_SCALE;
+    mstats.bonus_ema = mix(mstats.bonus_ema, f32(atomicLoad(&mstats.material_energy_fixed)) / FIXED_SCALE, alpha);
+    mstats.supply_ema = mix(mstats.supply_ema, supply, alpha);
+    mstats.full_supply_ema = mix(mstats.full_supply_ema, supply / max(mstats.supply_factor, 1e-6), alpha);
+    if (mu.factor_frozen == 0u) {
+        var factor = 1.0;
+        if (mstats.full_supply_ema > 0.0) {
+            factor = 1.0 - mu.material_offset * mstats.bonus_ema / mstats.full_supply_ema;
+        }
+        mstats.supply_factor = clamp(factor, mu.offset_floor, 1.0);
+    }
+    // END MATERIALS
 }

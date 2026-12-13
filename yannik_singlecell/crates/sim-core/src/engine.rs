@@ -14,8 +14,10 @@
 //!
 //! Grid side `[0]` is therefore always the authoritative post-tick state, and the complete
 //! simulation state is `{tick, cells, weights, hidden_ext, grids[0], stats, cell_ids, adhesion,
-//! food}`.
+//! food}`, plus `{cell_items, ground items, material stats}` in worlds with materials (whose
+//! passes run after the meals and after `cell_sense_rnn`, see `materials.wgsl`).
 
+mod materials;
 mod rewind;
 
 use std::collections::VecDeque;
@@ -27,6 +29,7 @@ use anyhow::{Context, Result, ensure};
 use bytemuck::Zeroable;
 
 use crate::config::{InitMode, SimConfig};
+use crate::crafting::{CraftingTree, MaterialCounter, MaterialStats};
 use crate::layout::{
     ALIVE_BIT, CELL_HIDDEN, COARSE_ACCUM_PLANES, Cell, DispatchIndirectArgs, FINE_ACCUM_PLANES,
     MED_ACCUM_PLANES, SCAN_BLOCK_SIZE, SCAN_THREADS, SimStats, SimUniforms, fresh_cell_id, hsv_to_rgb,
@@ -89,6 +92,21 @@ pub struct CellInspectInfo {
     pub affinity: [f32; 3],
     pub target_density: f32,
     pub alive: bool,
+    /// Worlds with materials only.
+    pub materials: Option<CellMaterials>,
+}
+
+/// Inventory, genes and item decision of one cell (worlds with materials).
+#[derive(Clone, Debug)]
+pub struct CellMaterials {
+    /// Slot words: id (bits 0..5, 63 = empty) | amount << 8 (Q12.12 units).
+    pub slots: [u32; 4],
+    /// The enzyme word of the genome.
+    pub enzymes: u32,
+    /// Exchange value of the last tick's decision (> 0.25 accept, < -0.25 offer).
+    pub exchange: f32,
+    /// Slot that offering acts on.
+    pub selected_slot: u32,
 }
 
 /// Complete CPU copy of the simulation state, in GPU memory layout.
@@ -117,13 +135,19 @@ pub struct EngineState {
     pub food: Vec<u32>,
     /// Adhesion values and polarity bias every cell showed on the last tick (see contact.wgsl).
     pub adhesion: Vec<u32>,
+    /// Worlds with materials only (empty otherwise): four inventory slots per cell, the item on
+    /// every texel, and the material stats and per-item counters (`MAX_ITEMS` of them).
+    pub cell_items: Vec<[u32; 4]>,
+    pub items: Vec<u32>,
+    pub material_stats: MaterialStats,
+    pub material_counters: Vec<MaterialCounter>,
 }
 
 // ================================================================================================
 // Shaders & pipelines
 // ================================================================================================
 
-const SHADER_COUNT: usize = 8;
+const SHADER_COUNT: usize = 9;
 
 /// File name and embedded default source of every compute shader.
 const SHADERS: [(&str, &str); SHADER_COUNT] = [
@@ -153,6 +177,7 @@ const SHADERS: [(&str, &str); SHADER_COUNT] = [
     ),
     ("feeding.wgsl", include_str!("../shaders/feeding.wgsl")),
     ("contact.wgsl", include_str!("../shaders/contact.wgsl")),
+    ("materials.wgsl", include_str!("../shaders/materials.wgsl")),
 ];
 
 type ShaderSources = [String; SHADER_COUNT];
@@ -166,6 +191,10 @@ struct Layouts {
     resolve: wgpu::BindGroupLayout,
     scan: wgpu::BindGroupLayout,
     apply: wgpu::BindGroupLayout,
+    /// Group 1 of every pipeline in a world with materials.
+    materials: wgpu::BindGroupLayout,
+    /// Group 0 of the material passes.
+    material_passes: wgpu::BindGroupLayout,
 }
 
 #[derive(Clone, Copy)]
@@ -228,6 +257,8 @@ impl Layouts {
                 "lifecycle_apply",
                 &[Uniform, Rw, Rw, Rw, Ro, Ro, Ro, Rw, Rw, Rw],
             ),
+            materials: materials::group_layout(device),
+            material_passes: materials::passes_layout(device),
         }
     }
 }
@@ -278,14 +309,22 @@ struct Pipelines {
     scan_super_sums: wgpu::ComputePipeline,
     scatter_lists: wgpu::ComputePipeline,
     apply: wgpu::ComputePipeline,
+    /// Worlds with materials only.
+    materials: Option<materials::MaterialPipelines>,
 }
 
 impl Pipelines {
     /// Compiles all shaders, as returned by [`specialize`]. Any WGSL or pipeline validation error is
-    /// returned, not panicked.
-    fn build(device: &wgpu::Device, layouts: &Layouts, sources: &ShaderSources) -> Result<Self> {
+    /// returned, not panicked. With `materials`, every pipeline also gets the material group 1 and
+    /// materials.wgsl is compiled; otherwise that shader is not even compiled.
+    fn build(
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        sources: &ShaderSources,
+        materials: bool,
+    ) -> Result<Self> {
         let mut modules = Vec::with_capacity(SHADER_COUNT);
-        for ((name, _), source) in SHADERS.iter().zip(sources) {
+        for ((name, _), source) in SHADERS.iter().zip(sources).take(SHADER_COUNT - 1) {
             modules.push(
                 with_error_scope(device, || compile_shader(device, name, source))
                     .with_context(|| format!("{name} failed to compile"))?,
@@ -294,12 +333,23 @@ impl Pipelines {
         let [field, demand, sense, resolve, scan, apply, feeding, contact] = &modules[..] else {
             unreachable!("one module per shader")
         };
+        let material_pipelines = materials
+            .then(|| {
+                materials::MaterialPipelines::build(
+                    device,
+                    &layouts.material_passes,
+                    &layouts.materials,
+                    &sources[SHADER_COUNT - 1],
+                )
+            })
+            .transpose()?;
 
         with_error_scope(device, || {
             let make = |layout: &wgpu::BindGroupLayout, module, entry: &str| {
+                let groups = [layout, &layouts.materials];
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some(entry),
-                    bind_group_layouts: &[layout],
+                    bind_group_layouts: &groups[..if materials { 2 } else { 1 }],
                     push_constant_ranges: &[],
                 });
                 device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -333,6 +383,7 @@ impl Pipelines {
                 scan_super_sums: make(&layouts.scan, scan, "scan_super_sums"),
                 scatter_lists: make(&layouts.scan, scan, "scatter_lists"),
                 apply: make(&layouts.apply, apply, "main"),
+                materials: material_pipelines,
             }
         })
         .context("compute pipeline creation failed")
@@ -482,6 +533,8 @@ struct GpuState {
     /// `[0]` is the authoritative post-tick side; `[1]` only lives within a tick.
     grids: [GridSet; 2],
     bind_groups: BindGroups,
+    /// Worlds with materials only.
+    materials: Option<materials::MaterialGpu>,
 }
 
 impl GpuState {
@@ -491,7 +544,8 @@ impl GpuState {
         let largest = (u64::from(lo_slots(cfg)) * u64::from(shape.weight_words()) * 4)
             .max(u64::from(cfg.max_cells) * CELL_SIZE)
             .max(u64::from(cfg.max_cells) * u64::from(shape.hidden_ext_words()) * 4)
-            .max(texels(cfg.grid_size) * u64::from(FINE_ACCUM_PLANES) * 4);
+            .max(texels(cfg.grid_size) * u64::from(FINE_ACCUM_PLANES) * 4)
+            .max(u64::from(cfg.max_cells) * 32 + texels(cfg.grid_size) * 8);
         ensure!(
             largest <= binding_limit,
             "max_cells {} / grid_size {} with {shape} need a {largest}-byte storage binding, but \
@@ -740,6 +794,21 @@ impl GpuState {
             ),
         };
 
+        let materials = cfg.materials.enabled.then(|| {
+            materials::MaterialGpu::allocate(
+                device,
+                &layouts.materials,
+                &layouts.material_passes,
+                cfg,
+                &uniforms,
+                &cells,
+                &cell_ids,
+                &heads,
+                &meals,
+                [&weights_lo, &weights_hi],
+            )
+        });
+
         Self {
             uniforms,
             cells,
@@ -756,12 +825,39 @@ impl GpuState {
             accum,
             grids,
             bind_groups,
+            materials,
         }
     }
 }
 
 fn tex(view: &wgpu::TextureView) -> wgpu::BindingResource<'_> {
     wgpu::BindingResource::TextureView(view)
+}
+
+/// Whether `a` and `b` describe the same crafting tree and genome: everything but the live settings.
+pub(crate) fn same_materials_world(a: &crate::config::MaterialsConfig, b: &crate::config::MaterialsConfig) -> bool {
+    let mut a = a.clone();
+    keep_materials_world(&mut a, b);
+    a == *b
+}
+
+/// Copies the restart settings of `from` into `to`, keeping the live ones of `to`.
+fn keep_materials_world(to: &mut crate::config::MaterialsConfig, from: &crate::config::MaterialsConfig) {
+    let live = to.clone();
+    *to = crate::config::MaterialsConfig {
+        mineral_spawn_rate: live.mineral_spawn_rate,
+        deposit_count: live.deposit_count,
+        deposit_radius: live.deposit_radius,
+        craft_cost_base: live.craft_cost_base,
+        energy_per_unit: live.energy_per_unit,
+        max_stack: live.max_stack,
+        share_enabled: live.share_enabled,
+        material_offset: live.material_offset,
+        offset_floor: live.offset_floor,
+        enzyme_mutation_rate: live.enzyme_mutation_rate,
+        enzyme_cost: live.enzyme_cost,
+        ..from.clone()
+    };
 }
 
 /// Slots stored in the first weight shard (`SimUniforms::weights_half_slots`).
@@ -792,6 +888,10 @@ pub struct SimEngine {
     gpu: GpuState,
     in_flight: VecDeque<wgpu::SubmissionIndex>,
     rewind: rewind::Rewind,
+    /// Crafting tree of a world with materials, generated by [`Self::initialize`].
+    tree: Option<CraftingTree>,
+    /// [`Self::freeze_supply`] pins the material supply factor too.
+    supply_frozen: bool,
 }
 
 impl SimEngine {
@@ -806,9 +906,9 @@ impl SimEngine {
             .context("device cannot bind the simulation resources")?;
         let shape = config.rnn_shape()?;
         let specialized = specialize(&sources, shape)?;
-        let pipelines = Pipelines::build(&device, &layouts, &specialized)?;
+        let pipelines = Pipelines::build(&device, &layouts, &specialized, shape.enzymes())?;
         let gpu = GpuState::new(&device, &layouts, &config)?;
-        let engine = Self {
+        let mut engine = Self {
             device,
             queue,
             config,
@@ -821,6 +921,8 @@ impl SimEngine {
             gpu,
             in_flight: VecDeque::new(),
             rewind: Default::default(),
+            tree: None,
+            supply_frozen: false,
         };
         engine.initialize();
         Ok(engine)
@@ -914,6 +1016,13 @@ impl SimEngine {
             config.grid_size = self.config.grid_size;
             config.max_cells = self.config.max_cells;
         }
+        if !same_materials_world(&config.materials, &self.config.materials) {
+            tracing::warn!(
+                "materials restart settings (enabled, tree, founder genes) need SimEngine::reset; \
+                 keeping the old ones"
+            );
+            keep_materials_world(&mut config.materials, &self.config.materials);
+        }
         if config.rnn_shape().ok() != Some(self.shape) {
             tracing::warn!("network size changes need SimEngine::reset; keeping {}", self.shape);
             config.rnn_hidden = self.config.rnn_hidden;
@@ -923,6 +1032,14 @@ impl SimEngine {
             self.clear_food();
         }
         self.config = config;
+        // A new world seed is a new tree unless `recipe_seed` pins it (checkpoint restore loads
+        // another world into this one through here).
+        if let Some(tree) = &self.tree
+            && tree.recipe_seed != self.config.materials.resolved_seed(self.config.seed)
+        {
+            self.tree = Some(CraftingTree::for_world(&self.config));
+        }
+        self.write_material_uniforms();
     }
 
     /// Holds the food supply at its current level from the next tick on, i.e. switches the
@@ -934,6 +1051,10 @@ impl SimEngine {
     /// population slowly drifts, and once it hits `max_cells` births compete world-wide for slots
     /// (`SimStats::births_refused`), which couples distant regions as well.
     pub fn freeze_supply(&mut self) {
+        if self.gpu.materials.is_some() {
+            self.supply_frozen = true;
+            self.write_material_uniforms();
+        }
         if self.config.replace_energy { return; }
         let stats = self.read_stats();
         self.config.oasis_power = stats.oasis_power_eff;
@@ -950,7 +1071,8 @@ impl SimEngine {
         let specialized = (shape != self.shape)
             .then(|| -> Result<_> {
                 let sources = specialize(&self.sources, shape)?;
-                let pipelines = Pipelines::build(&self.device, &self.layouts, &sources)?;
+                let pipelines =
+                    Pipelines::build(&self.device, &self.layouts, &sources, shape.enzymes())?;
                 Ok((pipelines, hash_sources(&sources)))
             })
             .transpose()?;
@@ -968,6 +1090,7 @@ impl SimEngine {
         self.config = config;
         self.rewind = Default::default();
         self.tick = 0;
+        self.supply_frozen = false;
         self.initialize();
         Ok(())
     }
@@ -1057,7 +1180,9 @@ impl SimEngine {
         }
         let feeding = u.food_spawn_rate >= 0.0 || u.predation_ratio > 0.0;
         let adhesion = u.adhesion != 0;
-        if feeding || adhesion {
+        // Hand-over and pickup need the contact grid too.
+        let contacts = feeding || adhesion || self.gpu.materials.is_some();
+        if contacts {
             encoder.clear_buffer(&self.gpu.heads, 0, None);
         }
         if u.food_spawn_rate >= 0.0 {
@@ -1068,12 +1193,20 @@ impl SimEngine {
         let sums = std::mem::offset_of!(SimStats, speed_sum_fixed) as u64;
         encoder.clear_buffer(stats, deaths, Some(4));
         encoder.clear_buffer(stats, sums, Some(8)); // speed_sum_fixed, energy_sum_fixed
+        let materials = self.gpu.materials.as_ref().zip(self.pipelines.materials.as_ref());
+        if let Some((gpu, _)) = materials {
+            gpu.begin_tick(encoder);
+        }
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("sim tick"),
             timestamp_writes: None,
         });
         let grids = [u.grid_size, u.med_size, u.coarse_size].map(|n| n.div_ceil(FIELD_WORKGROUP));
+        if let Some((gpu, _)) = materials {
+            // Group 1 stays bound across all pipelines of the tick.
+            pass.set_bind_group(1, &gpu.group, &[]);
+        }
 
         // 1a: Horizontal 5-tap blur on fine & med ([0] -> [1]), plus single-pass coarse ([0] -> [1]).
         pass.set_bind_group(0, &groups.field_01, &[]);
@@ -1096,7 +1229,7 @@ impl SimEngine {
         }
 
         // Resolve contacts against one snapshot before dead cells can request nutrients.
-        if feeding || adhesion {
+        if contacts {
             let [index, hunt, graze, move_food, settle, apply] = &pipes.feeding;
             let slots = u.max_cells.div_ceil(DEMAND_WORKGROUP);
             pass.set_bind_group(0, &groups.feeding, &[]);
@@ -1120,6 +1253,9 @@ impl SimEngine {
             if feeding {
                 pass.set_pipeline(apply);
                 pass.dispatch_workgroups(slots, 1, 1);
+            }
+            if let Some((gpu, material_pipes)) = materials {
+                gpu.encode_exchange(&mut pass, material_pipes, &self.config);
             }
             // After the meals, so that nobody is pulled by a cell that was just eaten.
             if adhesion {
@@ -1150,6 +1286,9 @@ impl SimEngine {
         for (group, slots) in groups.sense.iter().zip(shard_slots) {
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(slots.div_ceil(SENSE_WORKGROUP), 1, 1);
+        }
+        if let Some((gpu, material_pipes)) = materials {
+            gpu.encode_deaths(&mut pass, material_pipes, &self.config);
         }
 
         // 4: Merge uptake/lysis/emissions into authoritative [0] and update thermostat.
@@ -1228,6 +1367,7 @@ impl SimEngine {
             affinity: [ax, ay, az],
             target_density,
             alive: cell.flags_color & ALIVE_BIT != 0,
+            materials: self.inspect_materials(slot_id),
         })
     }
 
@@ -1262,6 +1402,15 @@ impl SimEngine {
         if self.config.food_particles {
             let food = &self.gpu.food;
             self.read_buffer(food, 0, food.size(), |bytes| { hasher.update(bytes); });
+        }
+        if let Some(gpu) = &self.gpu.materials {
+            let [cell_items, ground, stats] = gpu.state_buffers();
+            for buffer in [cell_items, ground] {
+                self.read_buffer(buffer, 0, buffer.size(), |bytes| {
+                    hasher.update(bytes);
+                });
+            }
+            hasher.update(&materials::hashed_stats(&self.read_vec::<u8>(stats)));
         }
         *hasher.finalize().as_bytes()
     }
@@ -1346,6 +1495,27 @@ impl SimEngine {
             food: self.read_vec(&self.gpu.food),
             cell_ids: self.read_vec(&self.gpu.cell_ids),
             adhesion: self.read_vec(&self.gpu.adhesion),
+            ..self.download_materials()
+        }
+    }
+
+    /// The material part of [`EngineState`]; empty without materials.
+    fn download_materials(&self) -> EngineState {
+        let Some(gpu) = &self.gpu.materials else {
+            return EngineState::default();
+        };
+        let [cell_items, ground, stats] = gpu.state_buffers();
+        let bytes: Vec<u8> = self.read_vec(stats);
+        let size = std::mem::size_of::<MaterialStats>();
+        EngineState {
+            cell_items: self.read_vec(cell_items),
+            items: self.read_vec(ground),
+            material_stats: bytemuck::pod_read_unaligned(&bytes[..size]),
+            material_counters: bytes[size..]
+                .chunks_exact(std::mem::size_of::<MaterialCounter>())
+                .map(bytemuck::pod_read_unaligned)
+                .collect(),
+            ..EngineState::default()
         }
     }
 
@@ -1382,6 +1552,23 @@ impl SimEngine {
                 "state.{name} has {got} elements, engine expects {want}"
             );
         }
+        // A state without the material part (say, from before materials) starts with empty
+        // inventories and an empty ground.
+        let materials = self.gpu.materials.is_some() && !state.cell_items.is_empty();
+        for (name, got, want) in [
+            ("cell_items", state.cell_items.len(), if materials { slots } else { 0 }),
+            ("items", state.items.len(), if materials { fine_a.texel_count() } else { 0 }),
+            (
+                "material_counters",
+                state.material_counters.len(),
+                if materials { crate::crafting::MAX_ITEMS as usize } else { 0 },
+            ),
+        ] {
+            ensure!(
+                got == want,
+                "state.{name} has {got} elements, engine expects {want}"
+            );
+        }
         self.queue
             .write_buffer(&self.gpu.stats, 0, bytemuck::bytes_of(&state.stats));
         self.write_buffer(&self.gpu.cells, 0, bytemuck::cast_slice(&state.cells));
@@ -1407,6 +1594,18 @@ impl SimEngine {
         self.write_buffer(&self.gpu.food, 0, bytemuck::cast_slice(&state.food));
         self.write_buffer(&self.gpu.cell_ids, 0, bytemuck::cast_slice(&state.cell_ids));
         self.write_buffer(&self.gpu.adhesion, 0, bytemuck::cast_slice(&state.adhesion));
+        if let Some(gpu) = &self.gpu.materials {
+            let [cell_items, ground, stats] = gpu.state_buffers();
+            if materials {
+                self.write_buffer(cell_items, 0, bytemuck::cast_slice(&state.cell_items));
+                self.write_buffer(ground, 0, bytemuck::cast_slice(&state.items));
+                let mut bytes = bytemuck::bytes_of(&state.material_stats).to_vec();
+                bytes.extend_from_slice(bytemuck::cast_slice(&state.material_counters));
+                self.write_buffer(stats, 0, &bytes);
+            } else {
+                self.initialize_materials();
+            }
+        }
         self.flush();
         self.rewind = Default::default();
         self.tick = state.tick;
@@ -1525,7 +1724,30 @@ impl SimEngine {
     }
 
     /// Writes the deterministic tick-0 state for the current config.
-    fn initialize(&self) {
+    fn initialize(&mut self) {
+        self.tree = self.config.materials.enabled.then(|| CraftingTree::for_world(&self.config));
+        self.initialize_population();
+        self.initialize_materials();
+        self.flush();
+    }
+
+    /// Empty inventories and ground, fresh counters and material uniforms.
+    fn initialize_materials(&self) {
+        let Some(gpu) = &self.gpu.materials else {
+            return;
+        };
+        let [cell_items, ground, stats] = gpu.state_buffers();
+        let slots = vec![materials::EMPTY_SLOTS; self.config.max_cells as usize];
+        self.write_buffer(cell_items, 0, bytemuck::cast_slice(&slots));
+        self.clear(ground);
+        let (initial, counters) = materials::initial_stats();
+        let mut bytes = bytemuck::bytes_of(&initial).to_vec();
+        bytes.extend_from_slice(bytemuck::cast_slice(&counters));
+        self.write_buffer(stats, 0, &bytes);
+        self.write_material_uniforms();
+    }
+
+    fn initialize_population(&self) {
         let cfg = &self.config;
         if cfg.init_mode == InitMode::GenomeBank {
             tracing::warn!(
@@ -1560,8 +1782,7 @@ impl SimEngine {
             let mut word = 0;
             while word < weight_words {
                 let words = word..(word + batch).min(weight_words);
-                let core = self.shape.core_weight_words();
-                let rows = initial_weight_rows(cfg, core, words.clone(), slots.clone());
+                let rows = initial_weight_rows(cfg, self.shape, words.clone(), slots.clone());
                 self.write_buffer(
                     buffer,
                     u64::from(word) * row_bytes,
@@ -1588,7 +1809,6 @@ impl SimEngine {
         };
         self.queue
             .write_buffer(&self.gpu.stats, 0, bytemuck::bytes_of(&stats));
-        self.flush();
     }
 
     // --------------------------------------------------------------------------------------------
@@ -1614,7 +1834,8 @@ impl SimEngine {
         if hash == self.shader_hash {
             return Ok(());
         }
-        self.pipelines = Pipelines::build(&self.device, &self.layouts, &specialized)?;
+        self.pipelines =
+            Pipelines::build(&self.device, &self.layouts, &specialized, self.shape.enzymes())?;
         self.sources = sources;
         self.rewind = Default::default();
         self.shader_hash = hash;
@@ -1737,8 +1958,17 @@ fn initial_hidden_ext(cfg: &SimConfig, shape: RnnShape) -> Vec<u32> {
 }
 
 /// One packed weight word of founder genome `founder`, whose core network has `core_words`; the
-/// division readout is the last of those.
-fn initial_weight_word(cfg: &SimConfig, core_words: u32, founder: u32, word: u32) -> u32 {
+/// division readout is the last of those. The enzyme word of worlds with materials holds genes.
+fn initial_weight_word(
+    cfg: &SimConfig,
+    core_words: u32,
+    enzyme_word: Option<u32>,
+    founder: u32,
+    word: u32,
+) -> u32 {
+    if enzyme_word == Some(word) {
+        return materials::founder_enzymes(cfg, founder);
+    }
     let mut w = init_rand(cfg, founder, rnn::weight_stream(word)).map(|r| triangular(r) * cfg.init_weight_std);
     if word == core_words - 1 {
         w[3] += INIT_DIVIDE_BIAS;
@@ -1749,7 +1979,7 @@ fn initial_weight_word(cfg: &SimConfig, core_words: u32, founder: u32, word: u32
 /// SoA rows `words` for `slots`; slots without an initial cell are zero.
 fn initial_weight_rows(
     cfg: &SimConfig,
-    core_words: u32,
+    shape: RnnShape,
     words: std::ops::Range<u32>,
     slots: std::ops::Range<u32>,
 ) -> Vec<u32> {
@@ -1760,6 +1990,7 @@ fn initial_weight_rows(
         .min(words.len());
     let rows_per_thread = words.len().div_ceil(threads.max(1));
     let live = slots.start..slots.end.min(cfg.initial_pop);
+    let (core, enzymes) = (shape.core_weight_words(), shape.enzyme_word());
     std::thread::scope(|scope| {
         for (chunk, first) in rows
             .chunks_mut(rows_per_thread * row_len)
@@ -1769,7 +2000,7 @@ fn initial_weight_rows(
             scope.spawn(move || {
                 for (row, word) in chunk.chunks_mut(row_len).zip(first..) {
                     for (out, slot) in row.iter_mut().zip(live.clone()) {
-                        *out = initial_weight_word(cfg, core_words, founder_of(cfg, slot), word);
+                        *out = initial_weight_word(cfg, core, enzymes, founder_of(cfg, slot), word);
                     }
                 }
             });
@@ -1825,12 +2056,28 @@ mod tests {
         let contact = block(SHADERS[7].1, "CONTACT");
         assert!(contact.is_some());
         assert_eq!(contact, block(SHADERS[2].1, "CONTACT"));
+        let materials = block(SHADERS[8].1, "MATBIND");
+        assert!(materials.is_some());
+        for (name, source) in SHADERS {
+            if let Some(found) = block(source, "MATBIND") {
+                assert_eq!(Some(found), materials, "{name}");
+            }
+        }
     }
 
     #[test]
     fn wgsl_struct_layouts_match_rust() {
-        for (name, source) in SHADERS {
-            let module = naga::front::wgsl::parse_str(source).unwrap();
+        let variants = [RnnShape::default(), RnnShape::default().with_enzymes(true)];
+        for ((name, source), shape) in SHADERS.iter().flat_map(|s| variants.map(|v| (s, v))) {
+            let source = rnn::specialize(name, source, shape).unwrap();
+            let module = naga::front::wgsl::parse_str(&source)
+                .unwrap_or_else(|e| panic!("{name} {shape}: {}", e.emit_to_string(&source)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name} {shape}: {e:?}"));
             for (_, ty) in module.types.iter() {
                 let naga::TypeInner::Struct { span, .. } = ty.inner else {
                     continue;
@@ -1841,9 +2088,15 @@ mod tests {
                     Some("Contact") => CONTACT_SIZE,
                     Some("Meal" | "Link") => 20,
                     Some("Stats" | "StatsRO" | "StatsAtomic") => STATS_SIZE,
+                    Some("MatUniforms") => std::mem::size_of::<materials::MaterialUniforms>() as u64,
+                    Some("Recipe") => std::mem::size_of::<crate::crafting::Recipe>() as u64,
+                    Some("MatCounter") => std::mem::size_of::<MaterialCounter>() as u64,
+                    Some("MatStats") => {
+                        (std::mem::size_of::<MaterialStats>() + 64 * std::mem::size_of::<MaterialCounter>()) as u64
+                    }
                     _ => continue,
                 };
-                assert_eq!(u64::from(span), expected, "{name}: {:?}", ty.name);
+                assert_eq!(u64::from(span), expected, "{name} {shape}: {:?}", ty.name);
             }
         }
     }

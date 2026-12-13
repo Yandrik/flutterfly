@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sim_core::config::{
-    CameraState, FieldView, FoodSpawn, MaterialsConfig, RenderConfig, RenderMode, SensorFrame,
+    CameraState, CellColor, FieldView, FoodSpawn, MaterialsConfig, RenderConfig, RenderMode, SensorFrame,
     SimConfig,
 };
 use sim_core::{CellInspectInfo, CheckpointMeta, CraftingTree, read_checkpoint_meta};
@@ -196,6 +196,19 @@ pub struct RenderStyleSnapshot {
     pub field_auto_range: bool,
     /// Field magnitude at the end of the heatmap's colour scale.
     pub field_range: f32,
+    /// Materials view settings (materials_plan.md 8.9).
+    #[serde(default)]
+    pub cell_color: CellColor,
+    #[serde(default)]
+    pub selected_material: Option<u32>,
+    #[serde(default = "default_true")]
+    pub show_items: bool,
+    #[serde(default)]
+    pub handover_flashes: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl From<&RenderConfig> for RenderStyleSnapshot {
@@ -215,6 +228,10 @@ impl From<&RenderConfig> for RenderStyleSnapshot {
             field_opacity: r.field_opacity,
             field_auto_range: r.field_auto_range,
             field_range: r.field_range,
+            cell_color: r.cell_color,
+            selected_material: r.selected_material,
+            show_items: r.show_items,
+            handover_flashes: r.handover_flashes,
         }
     }
 }
@@ -346,6 +363,96 @@ pub struct MaterialsTelemetry {
     pub deepest_tier: u32,
     /// Materials crafted at least once.
     pub discovered: u32,
+    /// Energy ledger of the last tick (materials_plan.md 8.10); engine TODO, absent until filled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<EnergyLedger>,
+}
+
+/// One tick of the `MaterialStats` ledger words, in energy units (`ledger_* / 1024`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EnergyLedger {
+    // Inflows.
+    pub field_injected: f32,
+    pub pellets_spawned: f32,
+    /// Material bonus paid out (`material_energy_fixed`).
+    pub material_bonus: f32,
+    // Transfers inside the world (shown, not summed as in- or outflow).
+    pub uptake: f32,
+    pub meals: f32,
+    pub predation: f32,
+    pub lysis: f32,
+    // Outflows.
+    pub cost_basal: f32,
+    pub cost_enzyme: f32,
+    pub cost_motor: f32,
+    pub cost_emit: f32,
+    pub cost_adhesion: f32,
+    pub cost_divide: f32,
+    pub cost_craft: f32,
+    pub field_decay: f32,
+    pub pellet_decay: f32,
+}
+
+/// Materials part of a cell inspection (materials_plan.md 8.10); absent in worlds without materials
+/// and in worlds without materials.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CellMaterialsInspect {
+    /// The 4 inventory slots in order; `None` = empty (id 63).
+    pub slots: Vec<Option<InventorySlot>>,
+    /// The 32 enzyme bits of the genome (bit i = gene i).
+    pub enzymes: u32,
+    /// Exchange output of the last tick: > 0.25 accepting, < −0.25 offering (auto mode: the
+    /// policy's choice as +1 / −1 / 0).
+    pub exchange: f32,
+    /// Slot that offering and burning act on (0..4).
+    pub selected_slot: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct InventorySlot {
+    pub id: u32,
+    /// Units (`amount / 4096`).
+    pub amount: f32,
+}
+
+/// Materials view settings of `ClientMessage::RenderStyle` (flattened into it).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MaterialsViewUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_color: Option<CellColor>,
+    /// Absent = unchanged, `null` = clear the selection.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub selected_material: Option<Option<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_items: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover_flashes: Option<bool>,
+}
+
+impl MaterialsViewUpdate {
+    pub fn apply_to(&self, r: &mut RenderConfig) {
+        if let Some(v) = self.cell_color {
+            r.cell_color = v;
+        }
+        if let Some(v) = self.selected_material {
+            r.selected_material = v.filter(|&id| id < 64);
+        }
+        if let Some(v) = self.show_items {
+            r.show_items = v;
+        }
+        if let Some(v) = self.handover_flashes {
+            r.handover_flashes = v;
+        }
+    }
+}
+
+/// A present field, even `null`, becomes `Some`.
+fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
 }
 
 /// Live materials settings (`MaterialsConfig` fields marked live).
@@ -466,6 +573,9 @@ pub enum ServerMessage {
         affinity: [f32; 3],
         target_density: f32,
         hidden: Vec<f32>,
+        /// Inventory and enzyme genes; absent without materials (engine TODO, materials_plan.md 8.10).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        materials: Option<CellMaterialsInspect>,
     },
 }
 
@@ -483,6 +593,21 @@ impl ServerMessage {
             affinity: info.affinity,
             target_density: info.target_density,
             hidden: info.hidden.clone(),
+            materials: info.materials.as_ref().map(|m| CellMaterialsInspect {
+                slots: m
+                    .slots
+                    .iter()
+                    .map(|&w| {
+                        (w & 63 != sim_core::crafting::EMPTY_ITEM).then(|| InventorySlot {
+                            id: w & 63,
+                            amount: (w >> 8) as f32 / sim_core::crafting::SLOT_AMOUNT_SCALE,
+                        })
+                    })
+                    .collect(),
+                enzymes: m.enzymes,
+                exchange: m.exchange,
+                selected_slot: m.selected_slot,
+            }),
         }
     }
 }
@@ -526,6 +651,9 @@ pub enum ClientMessage {
         field_opacity: Option<f32>,
         field_auto_range: Option<bool>,
         field_range: Option<f32>,
+        /// Cell colouring, selected material, items and flashes (materials_plan.md 8.9).
+        #[serde(flatten)]
+        materials_view: MaterialsViewUpdate,
     },
     UpdatePhysics {
         sensor_frame: Option<SensorFrame>,
@@ -601,6 +729,39 @@ pub enum ClientMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn materials_view_parses() {
+        let msg: ClientMessage = serde_json::from_str(
+            r#"{"type":"render_style","field_view":"single_material","cell_color":"tier_held","selected_material":9}"#,
+        )
+        .unwrap();
+        let ClientMessage::RenderStyle { field_view, materials_view, .. } = msg else { panic!() };
+        assert_eq!(field_view, Some(FieldView::SingleMaterial));
+        let mut r = RenderConfig::default();
+        materials_view.apply_to(&mut r);
+        assert_eq!((r.cell_color, r.selected_material, r.show_items), (CellColor::TierHeld, Some(9), true));
+
+        let msg: ClientMessage =
+            serde_json::from_str(r#"{"type":"render_style","selected_material":null}"#).unwrap();
+        let ClientMessage::RenderStyle { materials_view, .. } = msg else { panic!() };
+        materials_view.apply_to(&mut r);
+        assert_eq!(r.selected_material, None);
+
+        let msg: ClientMessage = serde_json::from_str(r#"{"type":"render_style","exposure":1.0}"#).unwrap();
+        let ClientMessage::RenderStyle { materials_view, .. } = msg else { panic!() };
+        materials_view.apply_to(&mut r);
+        assert_eq!(r.cell_color, CellColor::TierHeld);
+
+        // Snapshots from before the materials view still parse.
+        let old = serde_json::to_value(RenderStyleSnapshot::from(&RenderConfig::default())).unwrap();
+        let mut old = old.as_object().unwrap().clone();
+        for key in ["cell_color", "selected_material", "show_items", "handover_flashes"] {
+            old.remove(key);
+        }
+        let snap: RenderStyleSnapshot = serde_json::from_value(old.into()).unwrap();
+        assert!(snap.show_items && snap.cell_color == CellColor::State);
+    }
 
     #[test]
     fn materials_messages_parse() {

@@ -46,6 +46,8 @@ pub(crate) struct Offsets {
     pub(crate) x_out: u32,
     /// Biases of the adhesion outputs.
     pub(crate) x_b: u32,
+    /// The enzyme genes (one word of 32 bits), in worlds with materials only; otherwise `total`.
+    pub(crate) enzymes: u32,
     pub(crate) total: u32,
 }
 
@@ -54,6 +56,8 @@ pub(crate) struct Offsets {
 pub struct RnnShape {
     hidden: u32,
     fan_in: u32,
+    /// Worlds with materials append one word of enzyme genes to every genome.
+    enzymes: bool,
 }
 
 impl Default for RnnShape {
@@ -62,13 +66,18 @@ impl Default for RnnShape {
         Self {
             hidden: CELL_HIDDEN,
             fan_in: CELL_HIDDEN,
+            enzymes: false,
         }
     }
 }
 
 impl std::fmt::Display for RnnShape {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} neurons with fan-in {}", self.hidden, self.fan_in)
+        write!(f, "{} neurons with fan-in {}", self.hidden, self.fan_in)?;
+        if self.enzymes {
+            write!(f, " and enzyme genes")?;
+        }
+        Ok(())
     }
 }
 
@@ -87,7 +96,22 @@ impl RnnShape {
             (4..=hidden).contains(&fan_in) && fan_in % 4 == 0,
             "rnn_fan_in ({fan_in}) must be 0 (automatic) or a multiple of 4 in [4, rnn_hidden = {hidden}]"
         );
-        Ok(Self { hidden, fan_in })
+        Ok(Self { hidden, fan_in, enzymes: false })
+    }
+
+    /// The same network with (or without) the enzyme word of worlds with materials.
+    pub fn with_enzymes(self, enzymes: bool) -> Self {
+        Self { enzymes, ..self }
+    }
+
+    /// Whether genomes end with the enzyme word; also selects the material code of the shaders.
+    pub fn enzymes(self) -> bool {
+        self.enzymes
+    }
+
+    /// Genome word that holds the enzyme genes, if there is one.
+    pub fn enzyme_word(self) -> Option<u32> {
+        self.enzymes.then(|| self.offsets().enzymes)
     }
 
     pub fn hidden(self) -> u32 {
@@ -130,6 +154,7 @@ impl RnnShape {
         let core = b_out + RNN_OUTPUTS / 4;
         let x_out = core + self.hidden * (RNN_CONTACT_INPUTS / 4);
         let x_b = x_out + RNN_ADHESION_OUTPUTS * self.groups();
+        let enzymes = x_b + RNN_ADHESION_OUTPUTS / 4;
         Offsets {
             w_rec,
             b_h,
@@ -140,7 +165,8 @@ impl RnnShape {
             x_in: core,
             x_out,
             x_b,
-            total: x_b + RNN_ADHESION_OUTPUTS / 4,
+            enzymes,
+            total: enzymes + u32::from(self.enzymes),
         }
     }
 
@@ -162,8 +188,15 @@ impl RnnShape {
     }
 }
 
-/// Specializes a compute shader: replaces its `RNN` block, if it has one, by code for `shape`.
+/// Specializes a compute shader: replaces its `RNN` block, if it has one, by code for `shape`, and
+/// keeps the material code only in worlds with materials (see [`select_materials`]).
 pub(crate) fn specialize(name: &str, source: &str, shape: RnnShape) -> Result<String> {
+    let source = replace_rnn_block(name, source, shape)?;
+    select_materials(name, &source, shape.enzymes)
+}
+
+/// Replaces the `RNN` block of `source`, if the shader has one, by code for `shape`.
+fn replace_rnn_block(name: &str, source: &str, shape: RnnShape) -> Result<String> {
     let generated = match name {
         "cell_sense_rnn.wgsl" => sense_block(shape),
         "lifecycle_apply.wgsl" => apply_block(shape),
@@ -176,6 +209,47 @@ pub(crate) fn specialize(name: &str, source: &str, shape: RnnShape) -> Result<St
         .find(END)
         .with_context(|| format!("{name} has no `{END}` marker"))?;
     Ok([&source[..start], &generated, &source[start + length..]].concat())
+}
+
+const MATERIALS_BEGIN: &str = "// BEGIN MATERIALS";
+const MATERIALS_ELSE: &str = "// ELSE MATERIALS";
+const MATERIALS_END: &str = "// END MATERIALS";
+
+/// Keeps the lines between `// BEGIN MATERIALS` and `// ELSE MATERIALS` (or `// END MATERIALS`)
+/// only with materials on, and those between `// ELSE MATERIALS` and `// END MATERIALS` only with
+/// them off. The marker lines themselves are dropped. Without materials a shader therefore is,
+/// line for line, the code it was before materials existed, and binds nothing of them.
+pub(crate) fn select_materials(name: &str, source: &str, materials: bool) -> Result<String> {
+    #[derive(PartialEq)]
+    enum Region {
+        Outside,
+        On,
+        Off,
+    }
+    let mut region = Region::Outside;
+    let mut out = String::with_capacity(source.len());
+    for (number, line) in (1..).zip(source.split_inclusive('\n')) {
+        let marker = line.trim();
+        let unexpected = |what: &str| anyhow::anyhow!("{name}:{number}: unexpected `{what}`");
+        match marker {
+            MATERIALS_BEGIN if region == Region::Outside => region = Region::On,
+            MATERIALS_ELSE if region == Region::On => region = Region::Off,
+            MATERIALS_END if region != Region::Outside => region = Region::Outside,
+            MATERIALS_BEGIN | MATERIALS_ELSE | MATERIALS_END => return Err(unexpected(marker)),
+            _ => {
+                let keep = match region {
+                    Region::Outside => true,
+                    Region::On => materials,
+                    Region::Off => !materials,
+                };
+                if keep {
+                    out.push_str(line);
+                }
+            }
+        }
+    }
+    ensure!(region == Region::Outside, "{name}: `{MATERIALS_BEGIN}` without `{MATERIALS_END}`");
+    Ok(out)
 }
 
 const BEGIN: &str = "// BEGIN RNN\n";
@@ -197,11 +271,19 @@ fn apply_block(shape: RnnShape) -> String {
          // before the contact and adhesion weights followed them.\n\
          const CORE_WORDS: u32 = {}u;\n\
          // Groups of four neurons kept in `hidden_ext` (the first two live in `Cell`).\n\
-         const EXT_GROUPS: u32 = {}u;\n",
+         const EXT_GROUPS: u32 = {}u;\n{}",
         shape.weight_words(),
         shape.core_weight_words(),
         shape.hidden_ext_words() / 2,
+        enzyme_const(shape),
     )
+}
+
+/// `ENZYME_WORD`, which only the material code of the shaders uses, in worlds with materials.
+fn enzyme_const(shape: RnnShape) -> String {
+    shape.enzyme_word().map_or_else(String::new, |word| {
+        format!("// Genome word of the enzyme genes; no weight mutation touches it.\nconst ENZYME_WORD: u32 = {word}u;\n")
+    })
 }
 
 fn sense_block(shape: RnnShape) -> String {
@@ -232,6 +314,10 @@ fn sense_block(shape: RnnShape) -> String {
         ("X_B", at.x_b),
     ] {
         line(format!("const {name}: u32 = {value}u;"));
+    }
+    let enzymes = enzyme_const(shape);
+    if !enzymes.is_empty() {
+        line(enzymes.trim_end().to_owned());
     }
     line(format!("const GAIN_REC: f32 = {:?};", gain(shape.fan_in)));
     line(format!("const GAIN_OUT: f32 = {:?};\n", gain(hidden)));
@@ -466,7 +552,7 @@ mod tests {
     #[test]
     fn shader_files_contain_the_default_network() {
         for (name, source) in [("cell_sense_rnn.wgsl", SENSE), ("lifecycle_apply.wgsl", APPLY)] {
-            let generated = specialize(name, source, RnnShape::default()).unwrap();
+            let generated = replace_rnn_block(name, source, RnnShape::default()).unwrap();
             if std::env::var_os("UPDATE_SHADERS").is_some() {
                 let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders");
                 std::fs::write(format!("{dir}/{name}"), &generated).unwrap();
@@ -481,10 +567,25 @@ mod tests {
     }
 
     #[test]
+    fn material_regions_select_one_branch() {
+        let source = "a\n  // BEGIN MATERIALS\nb\n  // ELSE MATERIALS\nc\n// END MATERIALS\nd\n// BEGIN MATERIALS\ne\n// END MATERIALS\n";
+        assert_eq!(select_materials("x", source, true).unwrap(), "a\nb\nd\ne\n");
+        assert_eq!(select_materials("x", source, false).unwrap(), "a\nc\nd\n");
+        for bad in ["// BEGIN MATERIALS\n", "// ELSE MATERIALS\n", "// END MATERIALS\n",
+                    "// BEGIN MATERIALS\n// BEGIN MATERIALS\n// END MATERIALS\n"] {
+            assert!(select_materials("x", bad, true).is_err(), "{bad}");
+        }
+        let shape = RnnShape::default().with_enzymes(true);
+        assert_eq!(shape.weight_words(), RnnShape::default().weight_words() + 1);
+        assert_eq!(shape.enzyme_word(), Some(RnnShape::default().weight_words()));
+        assert_eq!(RnnShape::default().enzyme_word(), None);
+    }
+
+    #[test]
     fn every_size_generates_valid_wgsl() {
         for hidden in (8..=MAX_RNN_HIDDEN).step_by(8) {
-            for fan_in in [4, 8, hidden / 2, hidden] {
-                let shape = RnnShape::new(hidden, fan_in).unwrap();
+            for (fan_in, enzymes) in [(4, false), (8, true), (hidden / 2, false), (hidden, hidden % 64 == 0)] {
+                let shape = RnnShape::new(hidden, fan_in).unwrap().with_enzymes(enzymes);
                 for (name, source) in
                     [("cell_sense_rnn.wgsl", SENSE), ("lifecycle_apply.wgsl", APPLY)]
                 {

@@ -79,19 +79,41 @@ hash. A missing required bank stops replay. Older entries retain their previous 
 ## Objective and steering
 
 `steering.py` holds what a sweep optimizes and how it is steered while it runs. `--objective` picks
-the weights of `selection = lifeform * L + butterfly * B + organism * O`, which chooses parents,
+the weights of `selection = lifeform * L + butterfly * B + organism * O + craft * C`, which chooses parents,
 and of `merit = max(selection + 0.3 * L * oe, oe * OE)`, which decides who holds a niche.
 
-| Objective | L | B | O | OE | Parents chosen by open-endedness |
-|---|---|---|---|---|---|
-| `lifeform` (default) | 1 | 0 | 0 | 1.8 | 25% |
-| `butterfly` | 0.6 | 1 | 0 | 1.8 | 40% |
-| `organism` | 0 | 0 | 1 | 1.8 | 40% |
-| `open_ended` | 0.3 | 0 | 0 | 3 | 80% |
+| Objective | L | B | O | C | OE | Parents chosen by open-endedness |
+|---|---|---|---|---|---|---|
+| `lifeform` (default) | 1 | 0 | 0 | 0 | 1.8 | 25% |
+| `butterfly` | 0.6 | 1 | 0 | 0 | 1.8 | 40% |
+| `organism` | 0 | 0 | 1 | 0 | 1.8 | 40% |
+| `open_ended` | 0.3 | 0 | 0 | 0 | 3 | 80% |
+| `crafter` | 0.5 | 0 | 0 | 1 | 1.8 | 25% |
 
 `organism` is the older score of clean isolated bodies in void. The butterfly tag is 0 for
 anything that fails as a lifeform, so `butterfly` chooses among lifeforms. An entry from before the
 lifeform score counts with `butterfly + 0.6 * organism` in place of a lifeform score.
+
+### Materials and the `crafter` objective
+
+With materials on (`../materials_plan.md`), every trial reads `crafting_tree.json` and the materials
+keys of `metrics.jsonl` (`materials.py`) into `ArchiveEntry.materials`: `materials_discovered`,
+`max_tier_crafted`, `enzyme_diversity`, `specialist_count`, `material_energy_share`,
+`craft_entropy`, `share_rate`, `kin_share_fraction`, `tree_s_max` and more. Counters take the
+run's largest value, states its last line, rates the mean over the second half of the run. The
+entry also carries flat `max_tier_crafted`, `materials_discovered` (both null without materials)
+and `craft_score = max_tier_crafted / 8 + materials_discovered / num_materials` (0..2, 0 without
+materials), which the craft weight `C` multiplies.
+
+`--materials` turns materials on in every trial and also searches the `materials_params` of
+`search_ranges.json` (minerals, deepest tier, spawn rate, craft cost, energy per unit, enzyme cost,
+lock size, founder gene density; `a_max` stays 2.0). It is on by default for `--objective crafter`
+(or any objective with a craft weight), for `materials.*` ranges in `--ranges`, and for a settings
+file with `"materials": true`; `--no-materials` turns it off. Without it, a sweep proposes exactly
+what it did before materials existed. `--set materials.<key>=<value>` (or `--set
+materials={...}`) pins single settings and is checked against `MaterialsConfig` in
+`crates/sim-core/src/config.rs`. A `crafter` objective chosen later through `steer.json` keeps the
+sweep's search space, so without materials its craft term is 0.
 
 Before every proposal the sweep reads `steer.json` in the archive directory, which the dashboard's
 Sweep tab writes (`sim-server` checks it first). All keys are optional:
@@ -111,7 +133,8 @@ Sweep tab writes (`sim-server` checks it first). All keys are optional:
 }
 ```
 
-- A custom objective counts a weight it leaves out as 0 (`oe` 1.8, `oe_share` 0.25).
+- A custom objective counts a weight it leaves out as 0 (`oe` 1.8, `oe_share` 0.25). It may
+  also weigh `craft`; `{"name": "crafter"}` picks the preset.
 - `parents`: while any is listed, every mutation descends from one of them. DNA merges still take
   their partners from the parent's neighbors in the archive.
 - `boost` is added to an entry's merit and selection score; `ban` retires entries.

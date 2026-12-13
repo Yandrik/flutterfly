@@ -11,11 +11,11 @@ from flutterfly_eval.embedder import MockEmbedder
 from flutterfly_eval.sweep import STATUS_FILE, TRIAL_LOG, Sweep
 
 
-def scored(i, lifeform=0.0, butterfly=0.0, organism=0.0, oe=0.0, live=1000):
+def scored(i, lifeform=0.0, butterfly=0.0, organism=0.0, oe=0.0, live=1000, craft=0.0):
     config = P.propose_config(i, []).config
     return ArchiveEntry(
         f"exp-{i:05}", lifeform_score=lifeform, lifeform_breakdown={}, butterfly_score=butterfly,
-        organism_score=organism, oe_score=oe, live_count=live, config=config,
+        organism_score=organism, oe_score=oe, live_count=live, config=config, craft_score=craft,
     )  # fmt: skip
 
 
@@ -42,8 +42,9 @@ def test_objectives_rank_differently():
     wings = scored(2, lifeform=0.3, butterfly=0.5)
     blob = scored(3, organism=0.9)
     restless = scored(4, oe=0.3)
+    crafty = scored(5, lifeform=0.2, craft=1.0)
     best = {
-        name: max((body, wings, blob, restless), key=objective.merit).exp_id
+        name: max((body, wings, blob, restless, crafty), key=objective.merit).exp_id
         for name, objective in S.OBJECTIVES.items()
     }
     assert best == {
@@ -51,6 +52,7 @@ def test_objectives_rank_differently():
         "butterfly": wings.exp_id,
         "organism": blob.exp_id,
         "open_ended": restless.exp_id,
+        "crafter": crafty.exp_id,
     }
 
 

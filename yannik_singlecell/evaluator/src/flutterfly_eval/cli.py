@@ -160,6 +160,14 @@ def build_parser() -> argparse.ArgumentParser:
         "exported from the dashboard (its ranges and energy source; --set wins)",
     )
     sweep.add_argument(
+        "--materials",
+        action=switch,
+        default=None,
+        help="turn minerals, materials & crafting on in every trial and also search the "
+        "materials.* ranges of search_ranges.json (default: on for --objective crafter, for "
+        "materials.* ranges, or a settings file with \"materials\": true; otherwise off)",
+    )
+    sweep.add_argument(
         "--dense",
         action="store_true",
         help="connect every neuron to all others instead of at most 32",
@@ -451,7 +459,7 @@ def _build_search_space(args: argparse.Namespace) -> SearchSpace:
     if preset_json is not None:
         structural_from_preset, overrides = load_preset_overrides(preset_json, allow_unknown=True)
 
-    ranges, energy = _load_ranges(getattr(args, "ranges", None))
+    ranges, energy, settings_materials = _load_ranges(getattr(args, "ranges", None))
     for key, value in energy.items():
         overrides[key] = value
     for item in getattr(args, "sim_overrides", ()):
@@ -502,6 +510,7 @@ def _build_search_space(args: argparse.Namespace) -> SearchSpace:
         overrides["rnn_fan_in"] = overrides.get("rnn_hidden", 8)
 
     return SearchSpace(
+        materials=_materials_on(args, ranges, settings_materials),
         grid_size=GRID_SIZE if grid_size is None else int(grid_size),
         min_target_pop=min_pop,
         max_target_pop=max_pop,
@@ -521,19 +530,43 @@ _ENERGY_SOURCES = {
 }
 
 
-def _load_ranges(path: Path | None) -> tuple[dict[str, object], dict[str, object]]:
-    """`(ranges, energy overrides)` of a ranges file or a dashboard settings export."""
+def _load_ranges(
+    path: Path | None,
+) -> tuple[dict[str, object], dict[str, object], bool | None]:
+    """`(ranges, energy overrides, materials)` of a ranges file or a dashboard settings export.
+
+    `materials` is the optional `"materials": true|false` of a settings export, else None.
+    """
     if path is None:
-        return {}, {}
+        return {}, {}, None
     data = json.loads(Path(path).read_text())
     if not isinstance(data, dict):
         raise ValueError(f"{path}: search ranges must be a JSON object")
     if not isinstance(data.get("ranges"), dict):
-        return data, {}
+        return data, {}, None
     energy = data.get("energy")
     if energy is not None and energy not in _ENERGY_SOURCES:
         raise ValueError(f"{path}: unknown energy source {energy!r}")
-    return data["ranges"], dict(_ENERGY_SOURCES.get(energy, {}))
+    materials = data.get("materials")
+    if materials is not None and not isinstance(materials, bool):
+        raise ValueError(f"{path}: materials must be true or false, got {materials!r}")
+    return data["ranges"], dict(_ENERGY_SOURCES.get(energy, {})), materials
+
+
+def _materials_on(
+    args: argparse.Namespace, ranges: dict[str, object], from_settings: bool | None
+) -> bool:
+    """`--materials`/`--no-materials`, else the settings file, else whether anything asks for
+    materials: ranges of `materials.*` levers or an objective with a craft weight."""
+    flag = getattr(args, "materials", None)
+    if flag is not None:
+        return bool(flag)
+    if from_settings is not None:
+        return from_settings
+    if any(key.startswith("materials.") for key in ranges):
+        return True
+    objective = OBJECTIVES.get(getattr(args, "objective", None) or "")
+    return objective is not None and objective.craft > 0.0
 
 
 def _sweep(args: argparse.Namespace) -> int:

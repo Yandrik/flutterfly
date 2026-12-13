@@ -131,6 +131,260 @@ struct StatsAtomic {
 // Adhesion values 0..2 and polarity bias of every cell (4 x snorm8), read by next tick's contacts.
 @group(0) @binding(16) var<storage, read_write> adhesion: array<u32>;
 
+// BEGIN MATERIALS
+// BEGIN MATBIND (identical in every shader with material code; enforced by a unit test in engine.rs)
+// Group 1 exists only in worlds with materials (materials_plan.md 3, 8.5). Mirrors
+// `MaterialUniforms` in engine/materials.rs and `Recipe`, `MaterialStats`, `MaterialCounter` in
+// crafting.rs.
+struct Recipe {
+    inputs: u32, a: f32, tier_arity: u32, craft_cost: f32,
+    require: u32, forbid: u32, pad0: u32, pad1: u32,
+}
+
+struct MatUniforms {
+    num_items: u32, num_minerals: u32, auto_policy: u32, share_enabled: u32,
+    max_stack: u32, num_deposits: u32, factor_frozen: u32, enzyme_word: u32,
+    mineral_spawn_rate: f32, energy_per_unit: f32, a_max: f32, material_offset: f32,
+    offset_floor: f32, enzyme_mutation_rate: f32, enzyme_cost: f32, ema_alpha: f32,
+    recipes: array<Recipe, 64>,
+    // Mineral veins: centre xy (texels), 1 / radius², mineral id.
+    deposits: array<vec4<f32>, 128>,
+}
+
+struct MatCounter {
+    held: atomic<u32>, ground: atomic<u32>, crafted_total: atomic<u32>, crafted_tick: atomic<u32>,
+    first_tick: atomic<u32>, capable: atomic<u32>, pad0: u32, pad1: u32,
+}
+
+// Energies at FIXED_SCALE per tick; bonus_ema, supply_ema and supply_factor carry over.
+struct MatStats {
+    crafts_this_tick: atomic<u32>, material_energy_fixed: atomic<u32>,
+    units_burned_fixed: atomic<u32>, supply_injected_fixed: atomic<u32>,
+    bonus_ema: f32, supply_ema: f32, supply_factor: f32, items_picked: atomic<u32>,
+    items_dropped: atomic<u32>, items_given: atomic<u32>, items_given_kin: atomic<u32>,
+    ledger_field_injected: atomic<u32>,
+    ledger_pellets_spawned: atomic<u32>, ledger_uptake: atomic<u32>, ledger_meals: atomic<u32>,
+    ledger_predation: atomic<u32>,
+    ledger_cost_basal: atomic<u32>, ledger_cost_enzyme: atomic<u32>, ledger_cost_motor: atomic<u32>,
+    ledger_cost_emit: atomic<u32>,
+    ledger_cost_adhesion: atomic<u32>, ledger_cost_divide: atomic<u32>,
+    ledger_cost_craft: atomic<u32>, ledger_lysis: atomic<u32>,
+    ledger_field_decay: atomic<u32>, ledger_pellet_decay: atomic<u32>, pad0: u32, pad1: u32,
+    items_spawned: atomic<u32>, units_lost_fixed: atomic<u32>, ledger_uptake_debit: atomic<u32>,
+    ledger_cost_toxic: atomic<u32>,
+    ledger_death: atomic<i32>, ledger_clamp: atomic<u32>, full_supply_ema: f32, pad2: u32,
+    counters: array<MatCounter, 64>,
+}
+
+@group(1) @binding(0) var<uniform> mu: MatUniforms;
+// Four inventory slots per cell: id (bits 0..5) | amount << 8 (Q12.12 units); id 63 = empty.
+@group(1) @binding(1) var<storage, read_write> cell_items: array<vec4<u32>>;
+// Items on the ground, one per texel: id (6 b) | amount << 6 (10 b, 1/16 units) | offset << 16.
+@group(1) @binding(2) var<storage, read_write> ground: array<u32>;
+@group(1) @binding(3) var<storage, read_write> mstats: MatStats;
+// Per tick, cleared before it: SCRATCH_WORDS per cell, then two words per texel (claim, offset).
+@group(1) @binding(4) var<storage, read_write> scratch: array<atomic<u32>>;
+
+const EMPTY_ITEM: u32 = 63u;
+// One unit in a slot (Q12.12) and on the ground (1/16).
+const SLOT_UNIT: u32 = 4096u;
+const GROUND_UNIT: u32 = 16u;
+const GROUND_STEP: u32 = 256u;  // SLOT_UNIT / GROUND_UNIT
+const GROUND_MAX: u32 = 1023u;
+// Energies of one cell or texel are rounded to these steps and summed per workgroup, so the
+// ledger loses at most half a FIXED_SCALE step per workgroup and word.
+const LEDGER_STEPS: f32 = 65536.0;
+const LEDGER_PER_FIXED: u32 = 64u;
+
+// Scratch words of a cell.
+const SCRATCH_WORDS: u32 = 8u;
+const S_DECISION: u32 = 0u;  // see `Decision`
+const S_WANTS_LO: u32 = 1u;  // item ids 0..31 the cell takes
+const S_WANTS_HI: u32 = 2u;  // item ids 32..63
+const S_TARGET: u32 = 3u;    // recipient slot + 1, or DROP
+const S_GIFT_KEY: u32 = 4u;  // largest giver key offering to this cell
+const S_GIFT_FROM: u32 = 5u; // giver slot + 1 among those with that key
+const S_PICKUP: u32 = 6u;    // ground texel + 1 this cell takes from
+const S_MEAL: u32 = 7u;      // pellet and prey energy credited this tick (FIXED_SCALE)
+const DROP: u32 = 0xFFFFFFFFu;
+
+fn slot_id(w: u32) -> u32 { return w & 63u; }
+fn slot_amount(w: u32) -> u32 { return w >> 8u; }
+fn pack_slot(id: u32, amount: u32) -> u32 { return select(EMPTY_ITEM, id | (amount << 8u), amount != 0u); }
+
+fn ground_id(w: u32) -> u32 { return w & 63u; }
+fn ground_amount(w: u32) -> u32 { return (w >> 6u) & GROUND_MAX; }
+fn ground_offset(w: u32) -> vec2<f32> { return unpack4x8snorm(w).zw * (127.0 / 256.0); }
+fn pack_ground(id: u32, amount: u32, offset: vec2<f32>) -> u32 {
+    if (amount == 0u) { return 0u; }
+    let o = pack4x8snorm(vec4<f32>(0.0, 0.0, offset * (256.0 / 127.0))) & 0xFFFF0000u;
+    return id | (amount << 6u) | o;
+}
+
+fn cell_word(slot: u32, word: u32) -> u32 { return slot * SCRATCH_WORDS + word; }
+fn claim_word(texel: u32) -> u32 { return u.max_cells * SCRATCH_WORDS + 2u * texel; }
+
+// What a cell does with its items this tick: exchange (> 0.25 accept, < -0.25 offer `slot`),
+// craft and burn (> 0), as 4 x snorm8, then the slot to offer and the slot to burn (2 bits each).
+struct Decision {
+    exchange: f32,
+    craft: f32,
+    burn: f32,
+    slot: u32,
+    burn_slot: u32,
+}
+
+fn pack_decision(d: Decision) -> u32 {
+    return (pack4x8snorm(vec4<f32>(d.exchange, d.craft, d.burn, 0.0)) & 0x00FFFFFFu)
+        | (d.slot << 24u) | (d.burn_slot << 26u);
+}
+
+fn unpack_decision(w: u32) -> Decision {
+    let v = unpack4x8snorm(w);
+    return Decision(v.x, v.y, v.z, (w >> 24u) & 3u, (w >> 26u) & 3u);
+}
+
+fn decision_of(slot: u32) -> Decision {
+    return unpack_decision(atomicLoad(&scratch[cell_word(slot, S_DECISION)]));
+}
+
+fn can_craft(enzymes: u32, r: Recipe) -> bool {
+    return (enzymes & r.require) == r.require && (enzymes & r.forbid) == 0u;
+}
+// END MATBIND
+
+// Ledger words this pass sums per workgroup (see `flush_ledger`).
+const L_UPTAKE: u32 = 0u;
+const L_BASAL: u32 = 1u;
+const L_ENZYME: u32 = 2u;
+const L_MOTOR: u32 = 3u;
+const L_EMIT: u32 = 4u;
+const L_ADHESION: u32 = 5u;
+const L_CRAFT: u32 = 6u;
+const L_BONUS: u32 = 7u;
+const L_TOXIC: u32 = 8u;
+const L_CLAMP: u32 = 9u;
+const L_BURNED: u32 = 10u;  // units, at SLOT_UNIT
+const LEDGER_WORDS: u32 = 11u;
+var<workgroup> wg_ledger: array<atomic<u32>, 11>;
+var<workgroup> wg_death: atomic<i32>;
+
+fn ledger(k: u32, energy: f32) {
+    let q = u32(round(max(energy, 0.0) * LEDGER_STEPS));
+    if (q != 0u) { atomicAdd(&wg_ledger[k], q); }
+}
+
+fn flush_ledger(k: u32) {
+    let raw = atomicLoad(&wg_ledger[k]);
+    if (raw == 0u) { return; }
+    let v = (raw + LEDGER_PER_FIXED / 2u) / LEDGER_PER_FIXED;
+    switch k {
+        case 0u: { atomicAdd(&mstats.ledger_uptake, v); }
+        case 1u: { atomicAdd(&mstats.ledger_cost_basal, v); }
+        case 2u: { atomicAdd(&mstats.ledger_cost_enzyme, v); }
+        case 3u: { atomicAdd(&mstats.ledger_cost_motor, v); }
+        case 4u: { atomicAdd(&mstats.ledger_cost_emit, v); }
+        case 5u: { atomicAdd(&mstats.ledger_cost_adhesion, v); }
+        case 6u: { atomicAdd(&mstats.ledger_cost_craft, v); }
+        case 7u: { atomicAdd(&mstats.material_energy_fixed, v); }
+        case 8u: { atomicAdd(&mstats.ledger_cost_toxic, v); }
+        case 9u: { atomicAdd(&mstats.ledger_clamp, v); }
+        default: { atomicAdd(&mstats.units_burned_fixed, raw); }
+    }
+}
+
+struct Work {
+    bonus: f32,
+    cost: f32,
+}
+
+// Crafting and burning (materials_plan.md 3.5) on the cell's own inventory, as its decision of
+// this tick says. `intake` is the food it took in this tick (uptake gain and meals).
+fn craft_and_burn(slot: u32, enzymes: u32, intake: f32, energy: f32) -> Work {
+    var work = Work(0.0, 0.0);
+    let d = decision_of(slot);
+    var held = cell_items[slot];
+    var filled = 0u;
+    for (var k = 0u; k < 4u; k++) { filled += u32(slot_id(held[k]) != EMPTY_ITEM); }
+    if (d.craft > 0.0 && filled >= 2u) {
+        // Deepest first; inputs always have smaller ids than what is made from them.
+        for (var m = mu.num_items; m > mu.num_minerals; m--) {
+            let out = m - 1u;
+            let r = mu.recipes[out];
+            if (!can_craft(enzymes, r) || energy <= r.craft_cost) { continue; }
+            var after = held;
+            var complete = true;
+            for (var k = 0u; k < 4u; k++) {
+                let input = extractBits(r.inputs, 8u * k, 8u);
+                if (input == 0xFFu) { break; }
+                var found = false;
+                for (var s = 0u; s < 4u; s++) {
+                    if (slot_id(after[s]) == input && slot_amount(after[s]) >= SLOT_UNIT) {
+                        after[s] = pack_slot(input, slot_amount(after[s]) - SLOT_UNIT);
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    complete = false;
+                    break;
+                }
+            }
+            if (!complete) { continue; }
+            // The product goes onto a stack of its own kind with room, else into a free slot.
+            var place = 4u;
+            for (var s = 0u; s < 4u; s++) {
+                if (slot_id(after[s]) == out && slot_amount(after[s]) + SLOT_UNIT <= mu.max_stack) {
+                    place = s;
+                    break;
+                }
+            }
+            for (var s = 0u; s < 4u && place == 4u; s++) {
+                if (slot_id(after[s]) == EMPTY_ITEM) { place = s; }
+            }
+            if (place == 4u) { continue; }
+            after[place] = pack_slot(out, slot_amount(after[place]) + SLOT_UNIT);
+            held = after;
+            work.cost = r.craft_cost;
+            atomicAdd(&mstats.crafts_this_tick, 1u);
+            atomicAdd(&mstats.counters[out].crafted_total, 1u);
+            atomicAdd(&mstats.counters[out].crafted_tick, 1u);
+            atomicMin(&mstats.counters[out].first_tick, u.tick);
+            break;
+        }
+    }
+    if (d.burn > 0.0) {
+        var s = d.burn_slot;
+        if (mu.auto_policy != 0u) {
+            // The most valuable material held after crafting.
+            var best = 1.0;
+            for (var k = 0u; k < 4u; k++) {
+                let id = slot_id(held[k]);
+                if (id != EMPTY_ITEM && mu.recipes[id].a > best) {
+                    best = mu.recipes[id].a;
+                    s = k;
+                }
+            }
+        }
+        let w = held[s];
+        let id = slot_id(w);
+        if (id != EMPTY_ITEM) {
+            // Minerals have a = 1 and give nothing.
+            let a = min(mu.recipes[id].a, mu.a_max);
+            let limit = u32(floor(clamp(intake / mu.energy_per_unit, 0.0, 1024.0) * f32(SLOT_UNIT)));
+            let used = min(slot_amount(w), limit);
+            if (a > 1.0 && used > 0u) {
+                work.bonus = f32(used) / f32(SLOT_UNIT) * mu.energy_per_unit * (a - 1.0);
+                held[s] = pack_slot(id, slot_amount(w) - used);
+                atomicAdd(&wg_ledger[L_BURNED], used);
+            }
+        }
+    }
+    cell_items[slot] = held;
+    return work;
+}
+// END MATERIALS
+
 const PLANE_FINE_DEMAND: u32 = 0u;
 const PLANE_FINE_M0: u32 = 4u;
 const PLANE_FINE_E_LYSIS: u32 = 7u;
@@ -569,7 +823,14 @@ fn update_cell(slot: u32, local: u32) {
     let gain = credit * eta_pos;
     let toxic = credit * eta_neg;
     let basal = u.cost_basal * (1.0 + u.cost_age_factor * cell.age) * dt;
+    // BEGIN MATERIALS
+    // Every enzyme gene that is on adds `enzyme_cost` to the basal cost.
+    let enzymes = weights[ENZYME_WORD * shard.count + local];
+    let enzyme_cost = mu.enzyme_cost * f32(countOneBits(enzymes)) * dt;
+    let net_rate = (gain - toxic - basal - enzyme_cost) / max(0.25 * u.uptake_max * dt, EPS);
+    // ELSE MATERIALS
     let net_rate = (gain - toxic - basal) / max(0.25 * u.uptake_max * dt, EPS);
+    // END MATERIALS
 
     // --- Polarity ----------------------------------------------------------------------------
     var p = cell.polarity;
@@ -685,12 +946,33 @@ fn update_cell(slot: u32, local: u32) {
     let emit_lo = u.emit_strength * dt * act(vec4<f32>(y1.w, y2.xyz));  // M0..M3
     let emit_hi = u.emit_strength * dt * act(vec4<f32>(y2.w, y3.xyz));  // M4..M7
     let emit_total = dot(abs(emit_lo), vec4<f32>(1.0)) + dot(abs(emit_hi), vec4<f32>(1.0));
+    // BEGIN MATERIALS
+    let meal = f32(atomicLoad(&scratch[cell_word(slot, S_MEAL)])) / FIXED_SCALE;
+    let work = craft_and_burn(slot, enzymes, gain + meal, cell.energy);
+    var energy = cell.energy + gain - toxic - basal - enzyme_cost
+        - u.cost_move * dot(motor, motor) * dt
+        - u.cost_emit * emit_total
+        + work.bonus - work.cost;
+    // ELSE MATERIALS
     var energy = cell.energy + gain - toxic - basal
         - u.cost_move * dot(motor, motor) * dt
         - u.cost_emit * emit_total;
+    // END MATERIALS
     if (u.adhesion != 0u) {
         energy -= u.cost_adhesion * dot(abs(stick.xyz), vec3<f32>(1.0)) * dt;
     }
+    // BEGIN MATERIALS
+    ledger(L_UPTAKE, gain);
+    ledger(L_BASAL, basal);
+    ledger(L_ENZYME, enzyme_cost);
+    ledger(L_MOTOR, u.cost_move * dot(motor, motor) * dt);
+    ledger(L_EMIT, u.cost_emit * emit_total);
+    if (u.adhesion != 0u) { ledger(L_ADHESION, u.cost_adhesion * dot(abs(stick.xyz), vec3<f32>(1.0)) * dt); }
+    ledger(L_CRAFT, work.cost);
+    ledger(L_BONUS, work.bonus);
+    ledger(L_TOXIC, toxic);
+    ledger(L_CLAMP, energy - u.max_cell_energy);
+    // END MATERIALS
     energy = min(energy, u.max_cell_energy);
 
     // --- Non-finite guard --------------------------------------------------------------------
@@ -733,6 +1015,13 @@ fn update_cell(slot: u32, local: u32) {
         let fl = footprint(pos, i32(u.grid_size));
         let lysis = clamp(u.lysis_energy_fraction, 0.0, 1.0) * max(u.divide_cost, 0.0);
         if (lysis >= DEPOSIT_EPS) { add_fine(PLANE_FINE_E_LYSIS, fl.idx, to_fixed(fl.w * lysis)); }
+        // BEGIN MATERIALS
+        if (lysis >= DEPOSIT_EPS) {
+            let q = to_fixed(fl.w * lysis);
+            atomicAdd(&mstats.ledger_lysis, u32(q.x + q.y + q.z + q.w));
+        }
+        atomicAdd(&wg_death, i32(round(energy * LEDGER_STEPS)));
+        // END MATERIALS
         if (u.lysis_corpse_amount >= DEPOSIT_EPS) {
             add_fine(PLANE_FINE_D_CORPSE, fl.idx, to_fixed(fl.w * u.lysis_corpse_amount));
         }
@@ -797,4 +1086,11 @@ fn main(
         atomicAdd(&stats.speed_sum_fixed, atomicLoad(&wg_speed));
         atomicAdd(&stats.energy_sum_fixed, atomicLoad(&wg_energy));
     }
+    // BEGIN MATERIALS
+    if (lid < LEDGER_WORDS) { flush_ledger(lid); }
+    if (lid == LEDGER_WORDS) {
+        let death = atomicLoad(&wg_death);
+        if (death != 0) { atomicAdd(&mstats.ledger_death, i32(round(f32(death) / f32(LEDGER_PER_FIXED)))); }
+    }
+    // END MATERIALS
 }

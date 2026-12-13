@@ -2,7 +2,7 @@ import { fetchArchive } from "./api";
 import { AtlasPanel, fmtTime, picture, statusTag, type PanelActions } from "./atlas-panel";
 import type { LinkState } from "./connection";
 import { Segmented, Toggle } from "./controls";
-import { ColorScale, METRICS, isActive, leadMetric, usableMetric, type MetricKey } from "./metrics";
+import { ColorScale, METRICS, hasMaterials, isActive, leadMetric, usableMetric, type MetricKey } from "./metrics";
 import type { ArchiveEntry, ArchiveResponse, CheckpointInfo, GpuInfo } from "./protocol";
 import { Scatter } from "./scatter";
 import { SweepPanel } from "./sweep-panel";
@@ -80,6 +80,7 @@ export class Atlas {
         ["oe_score", "OE"],
         ["symmetry_score", "Symmetry"],
         ["generation", "Generation"],
+        ["max_tier_crafted", "Tier"],
       ],
       savedColor in METRICS ? savedColor : "lifeform_score",
       (key) => {
@@ -307,6 +308,12 @@ export class Atlas {
   private repaint(): void {
     const entries = this.archive?.entries ?? [];
     this.scale = new ColorScale(METRICS[usableMetric(this.colorBy.current, entries)], entries);
+    // "Tier" only means something once the archive holds worlds with materials.
+    const tierButton = this.colorBy.el.querySelector<HTMLElement>(".segmented button:last-child");
+    if (tierButton) {
+      tierButton.hidden = !hasMaterials(entries);
+      tierButton.title = "Deepest crafting tier reached";
+    }
     const { metric, empty, lo, hi, gradient } = this.scale;
     const lead = leadMetric(entries).label;
     setText(this.legend.note, `Larger: more organisms, better ${lead} score. Glow: best ${lead} scores.`);

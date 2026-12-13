@@ -14,7 +14,14 @@ const FIELDS: readonly { id: FieldView; label: string; signed: boolean }[] = [
   { id: "m7", label: "M7 (long range)", signed: true },
   { id: "density", label: "Cell density", signed: false },
   { id: "corpse", label: "Corpses", signed: false },
+  // Materials worlds only (materials_plan.md 8.9).
+  { id: "minerals", label: "Minerals", signed: false },
+  { id: "crafted", label: "Crafted materials", signed: false },
+  { id: "material_value", label: "Material value", signed: false },
+  { id: "single_material", label: "Selected material", signed: false },
 ];
+
+export const MATERIAL_FIELDS: ReadonlySet<FieldView> = new Set(["minerals", "crafted", "material_value", "single_material"]);
 
 export const FIELD_OPTIONS: readonly (readonly [FieldView, string])[] = [
   ["off", "Off"],

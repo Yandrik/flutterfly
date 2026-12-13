@@ -89,6 +89,142 @@ struct StatsRO {
 @group(0) @binding(8) var<storage, read_write> cell_ids: array<u32>;
 @group(0) @binding(9) var<storage, read_write> adhesion: array<u32>;
 
+// BEGIN MATERIALS
+// BEGIN MATBIND (identical in every shader with material code; enforced by a unit test in engine.rs)
+// Group 1 exists only in worlds with materials (materials_plan.md 3, 8.5). Mirrors
+// `MaterialUniforms` in engine/materials.rs and `Recipe`, `MaterialStats`, `MaterialCounter` in
+// crafting.rs.
+struct Recipe {
+    inputs: u32, a: f32, tier_arity: u32, craft_cost: f32,
+    require: u32, forbid: u32, pad0: u32, pad1: u32,
+}
+
+struct MatUniforms {
+    num_items: u32, num_minerals: u32, auto_policy: u32, share_enabled: u32,
+    max_stack: u32, num_deposits: u32, factor_frozen: u32, enzyme_word: u32,
+    mineral_spawn_rate: f32, energy_per_unit: f32, a_max: f32, material_offset: f32,
+    offset_floor: f32, enzyme_mutation_rate: f32, enzyme_cost: f32, ema_alpha: f32,
+    recipes: array<Recipe, 64>,
+    // Mineral veins: centre xy (texels), 1 / radius², mineral id.
+    deposits: array<vec4<f32>, 128>,
+}
+
+struct MatCounter {
+    held: atomic<u32>, ground: atomic<u32>, crafted_total: atomic<u32>, crafted_tick: atomic<u32>,
+    first_tick: atomic<u32>, capable: atomic<u32>, pad0: u32, pad1: u32,
+}
+
+// Energies at FIXED_SCALE per tick; bonus_ema, supply_ema and supply_factor carry over.
+struct MatStats {
+    crafts_this_tick: atomic<u32>, material_energy_fixed: atomic<u32>,
+    units_burned_fixed: atomic<u32>, supply_injected_fixed: atomic<u32>,
+    bonus_ema: f32, supply_ema: f32, supply_factor: f32, items_picked: atomic<u32>,
+    items_dropped: atomic<u32>, items_given: atomic<u32>, items_given_kin: atomic<u32>,
+    ledger_field_injected: atomic<u32>,
+    ledger_pellets_spawned: atomic<u32>, ledger_uptake: atomic<u32>, ledger_meals: atomic<u32>,
+    ledger_predation: atomic<u32>,
+    ledger_cost_basal: atomic<u32>, ledger_cost_enzyme: atomic<u32>, ledger_cost_motor: atomic<u32>,
+    ledger_cost_emit: atomic<u32>,
+    ledger_cost_adhesion: atomic<u32>, ledger_cost_divide: atomic<u32>,
+    ledger_cost_craft: atomic<u32>, ledger_lysis: atomic<u32>,
+    ledger_field_decay: atomic<u32>, ledger_pellet_decay: atomic<u32>, pad0: u32, pad1: u32,
+    items_spawned: atomic<u32>, units_lost_fixed: atomic<u32>, ledger_uptake_debit: atomic<u32>,
+    ledger_cost_toxic: atomic<u32>,
+    ledger_death: atomic<i32>, ledger_clamp: atomic<u32>, full_supply_ema: f32, pad2: u32,
+    counters: array<MatCounter, 64>,
+}
+
+@group(1) @binding(0) var<uniform> mu: MatUniforms;
+// Four inventory slots per cell: id (bits 0..5) | amount << 8 (Q12.12 units); id 63 = empty.
+@group(1) @binding(1) var<storage, read_write> cell_items: array<vec4<u32>>;
+// Items on the ground, one per texel: id (6 b) | amount << 6 (10 b, 1/16 units) | offset << 16.
+@group(1) @binding(2) var<storage, read_write> ground: array<u32>;
+@group(1) @binding(3) var<storage, read_write> mstats: MatStats;
+// Per tick, cleared before it: SCRATCH_WORDS per cell, then two words per texel (claim, offset).
+@group(1) @binding(4) var<storage, read_write> scratch: array<atomic<u32>>;
+
+const EMPTY_ITEM: u32 = 63u;
+// One unit in a slot (Q12.12) and on the ground (1/16).
+const SLOT_UNIT: u32 = 4096u;
+const GROUND_UNIT: u32 = 16u;
+const GROUND_STEP: u32 = 256u;  // SLOT_UNIT / GROUND_UNIT
+const GROUND_MAX: u32 = 1023u;
+// Energies of one cell or texel are rounded to these steps and summed per workgroup, so the
+// ledger loses at most half a FIXED_SCALE step per workgroup and word.
+const LEDGER_STEPS: f32 = 65536.0;
+const LEDGER_PER_FIXED: u32 = 64u;
+
+// Scratch words of a cell.
+const SCRATCH_WORDS: u32 = 8u;
+const S_DECISION: u32 = 0u;  // see `Decision`
+const S_WANTS_LO: u32 = 1u;  // item ids 0..31 the cell takes
+const S_WANTS_HI: u32 = 2u;  // item ids 32..63
+const S_TARGET: u32 = 3u;    // recipient slot + 1, or DROP
+const S_GIFT_KEY: u32 = 4u;  // largest giver key offering to this cell
+const S_GIFT_FROM: u32 = 5u; // giver slot + 1 among those with that key
+const S_PICKUP: u32 = 6u;    // ground texel + 1 this cell takes from
+const S_MEAL: u32 = 7u;      // pellet and prey energy credited this tick (FIXED_SCALE)
+const DROP: u32 = 0xFFFFFFFFu;
+
+fn slot_id(w: u32) -> u32 { return w & 63u; }
+fn slot_amount(w: u32) -> u32 { return w >> 8u; }
+fn pack_slot(id: u32, amount: u32) -> u32 { return select(EMPTY_ITEM, id | (amount << 8u), amount != 0u); }
+
+fn ground_id(w: u32) -> u32 { return w & 63u; }
+fn ground_amount(w: u32) -> u32 { return (w >> 6u) & GROUND_MAX; }
+fn ground_offset(w: u32) -> vec2<f32> { return unpack4x8snorm(w).zw * (127.0 / 256.0); }
+fn pack_ground(id: u32, amount: u32, offset: vec2<f32>) -> u32 {
+    if (amount == 0u) { return 0u; }
+    let o = pack4x8snorm(vec4<f32>(0.0, 0.0, offset * (256.0 / 127.0))) & 0xFFFF0000u;
+    return id | (amount << 6u) | o;
+}
+
+fn cell_word(slot: u32, word: u32) -> u32 { return slot * SCRATCH_WORDS + word; }
+fn claim_word(texel: u32) -> u32 { return u.max_cells * SCRATCH_WORDS + 2u * texel; }
+
+// What a cell does with its items this tick: exchange (> 0.25 accept, < -0.25 offer `slot`),
+// craft and burn (> 0), as 4 x snorm8, then the slot to offer and the slot to burn (2 bits each).
+struct Decision {
+    exchange: f32,
+    craft: f32,
+    burn: f32,
+    slot: u32,
+    burn_slot: u32,
+}
+
+fn pack_decision(d: Decision) -> u32 {
+    return (pack4x8snorm(vec4<f32>(d.exchange, d.craft, d.burn, 0.0)) & 0x00FFFFFFu)
+        | (d.slot << 24u) | (d.burn_slot << 26u);
+}
+
+fn unpack_decision(w: u32) -> Decision {
+    let v = unpack4x8snorm(w);
+    return Decision(v.x, v.y, v.z, (w >> 24u) & 3u, (w >> 26u) & 3u);
+}
+
+fn decision_of(slot: u32) -> Decision {
+    return unpack_decision(atomicLoad(&scratch[cell_word(slot, S_DECISION)]));
+}
+
+fn can_craft(enzymes: u32, r: Recipe) -> bool {
+    return (enzymes & r.require) == r.require && (enzymes & r.forbid) == 0u;
+}
+// END MATBIND
+
+// First of eight streams, four enzyme bits each.
+const STREAM_ENZYMES: u32 = 0x1006u;
+
+// Bits of a daughter's enzyme word that flip, each with `enzyme_mutation_rate`.
+fn enzyme_flips(id: u32) -> u32 {
+    var flips = 0u;
+    for (var k = 0u; k < 8u; k++) {
+        let hit = vec4<u32>(unorm4(rand(id, STREAM_ENZYMES + k)) < vec4<f32>(mu.enzyme_mutation_rate));
+        flips |= (hit.x | (hit.y << 1u) | (hit.z << 2u) | (hit.w << 3u)) << (4u * k);
+    }
+    return flips;
+}
+// END MATERIALS
+
 // BEGIN RNN
 // Generated by rnn.rs for the configured network and replaced when the shader is compiled; the
 // copy in this file is the default network. Edit the generator, not this block.
@@ -149,6 +285,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var cell = cells[parent];
     let share = max(cell.energy - u.divide_cost, 0.0) * 0.5;
     cells[parent].energy = share;
+    // BEGIN MATERIALS
+    atomicAdd(&mstats.ledger_cost_divide, u32(round(max(cell.energy - 2.0 * share, 0.0) * FIXED_SCALE)));
+    // Every stack is split in half; an odd last step stays with the mother.
+    let held = cell_items[parent];
+    var mine = vec4<u32>(EMPTY_ITEM);
+    var hers = vec4<u32>(EMPTY_ITEM);
+    for (var k = 0u; k < 4u; k++) {
+        let amount = slot_amount(held[k]);
+        mine[k] = pack_slot(slot_id(held[k]), amount - amount / 2u);
+        hers[k] = pack_slot(slot_id(held[k]), amount / 2u);
+    }
+    cell_items[parent] = mine;
+    cell_items[dst] = hers;
+    // END MATERIALS
 
     // Daughter: jittered beside the parent, heading perturbed, otherwise the same phenotype.
     let g = f32(u.grid_size);
@@ -214,7 +364,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             w = weights_hi[word * hi_slots + (parent - half)];
         }
         let r = rand(id, weight_stream(word));
+        // BEGIN MATERIALS
+        // The enzyme word mutates bit by bit; int8 steps would scramble it.
+        if (word == ENZYME_WORD) {
+            w ^= enzyme_flips(id);
+        } else if (f32(r.x >> 8u) / 16777216.0 < p_word) {
+            w = mutate_word(w, r);
+        }
+        // ELSE MATERIALS
         if (f32(r.x >> 8u) / 16777216.0 < p_word) { w = mutate_word(w, r); }
+        // END MATERIALS
         if (dst < half) {
             weights_lo[word * half + dst] = w;
         } else {

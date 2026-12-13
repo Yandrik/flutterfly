@@ -171,6 +171,11 @@ export class Select<T extends string> extends Control<T> {
     this.paint();
   }
 
+  /** Hides the options `show` rejects; a hidden current value stays selected. */
+  showOptions(show: (v: T) => boolean): void {
+    for (const option of this.select.options) option.hidden = !show(option.value as T);
+  }
+
   protected paint(): void {
     this.select.value = this.value;
   }

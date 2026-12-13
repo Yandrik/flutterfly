@@ -1,5 +1,5 @@
 {
-  "_comment": "Every SimConfig lever a sweep searches, in Sobol dimension order (target_pop follows last). Read by search_space.py, validated by sim-server (sweep.rs) and drawn by the dashboard's Sweep tab. default: the range a sweep uses unless told otherwise. limits: the widest range anyone may choose. kind: linear | log | int | int_log | choice | chirality | scale. requires: food (pellets on), food_oases (pellets from oases), predation, adhesion.",
+  "_comment": "Every SimConfig lever a sweep searches, in Sobol dimension order (target_pop follows last). Read by search_space.py, validated by sim-server (sweep.rs) and drawn by the dashboard's Sweep tab. default: the range a sweep uses unless told otherwise. limits: the widest range anyone may choose. kind: linear | log | int | int_log | choice | chirality | scale. requires: food (pellets on), food_oases (pellets from oases), predation, adhesion, materials. materials_params: the materials.* levers (materials_plan.md), searched only by sweeps with materials on (--materials, --objective crafter, or materials ranges); their Sobol dimensions follow target_pop, so sweeps without materials are unchanged. materials.a_max stays at its default 2.0.",
   "params": [
     {"key": "init_mode", "label": "Initial population", "group": "World", "kind": "choice",
      "options": [{"value": "clonal", "label": "Clonal", "weight": 2}, {"value": "uniform", "label": "Uniform", "weight": 1}],
@@ -58,5 +58,15 @@
     {"key": "adhesion_range", "label": "Reach (cell diameters)", "group": "Adhesion", "kind": "linear", "requires": "adhesion", "default": [1.3, 1.7], "limits": [1.1, 2], "digits": 2},
     {"key": "adhesion_polarity", "label": "Poles vs sides", "group": "Adhesion", "kind": "linear", "requires": "adhesion", "default": [0.5, 1], "limits": [0, 1], "digits": 2},
     {"key": "contact_inhibition", "label": "Contact inhibition", "group": "Adhesion", "kind": "linear", "requires": "adhesion", "default": [0.5, 4], "limits": [0, 16], "digits": 1}
+  ],
+  "materials_params": [
+    {"key": "materials.num_minerals", "label": "Minerals", "group": "Materials", "kind": "int", "requires": "materials", "default": [3, 12], "limits": [1, 15], "digits": 0},
+    {"key": "materials.max_tier", "label": "Deepest tier", "group": "Materials", "kind": "int", "requires": "materials", "default": [2, 8], "limits": [1, 8], "digits": 0},
+    {"key": "materials.mineral_spawn_rate", "label": "Mineral spawn rate", "group": "Materials", "kind": "log", "requires": "materials", "default": [0.0005, 0.008], "limits": [0, 1], "digits": 4},
+    {"key": "materials.craft_cost_base", "label": "Craft cost per input", "group": "Materials", "kind": "log", "requires": "materials", "default": [0.01, 0.15], "limits": [0, 1], "digits": 3},
+    {"key": "materials.energy_per_unit", "label": "Food boosted per unit", "group": "Materials", "kind": "log", "requires": "materials", "default": [0.3, 3], "limits": [0.01, 10], "digits": 2},
+    {"key": "materials.enzyme_cost", "label": "Enzyme cost per gene", "group": "Materials", "kind": "log", "requires": "materials", "default": [0.00005, 0.002], "limits": [0, 0.01], "digits": 5},
+    {"key": "materials.lock_max_bits", "label": "Largest lock (genes)", "group": "Materials", "kind": "int", "requires": "materials", "default": [2, 8], "limits": [0, 32], "digits": 0},
+    {"key": "materials.enzyme_founder_density", "label": "Founder gene density", "group": "Materials", "kind": "linear", "requires": "materials", "default": [0.1, 0.4], "limits": [0, 1], "digits": 2}
   ]
 }

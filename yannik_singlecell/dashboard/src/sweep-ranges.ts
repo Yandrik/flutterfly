@@ -14,6 +14,7 @@ const GROUP_ORDER = [
   "Motion",
   "Cells and signalling",
   "World",
+  "Materials",
 ];
 /** Fields that the Steering tab's resource level sets (`resource_overrides` in `steering.py`). */
 const RESOURCE_KEYS = new Set(["ambient_energy", "oasis_power"]);
@@ -221,6 +222,9 @@ export class SearchRanges {
       return (this.current(spec) as ChoiceValue[]).length > 1
         ? "Each trial is drawn with or without predation."
         : "Select both to search with and without predation.";
+    }
+    if (spec.requires === "materials" && spec.key in this.ranges) {
+      return "Changed materials ranges turn materials on for the sweep.";
     }
     if (spec.key === "adhesion") {
       return (this.current(spec) as ChoiceValue[]).length > 1

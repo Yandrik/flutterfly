@@ -1,7 +1,14 @@
 import type { ArchiveEntry } from "./protocol";
 import { clamp, fmtFixed, fmtInt, fmtSigned } from "./util";
 
-export type MetricKey = "lifeform_score" | "butterfly_score" | "oe_score" | "symmetry_score" | "generation";
+export type MetricKey =
+  | "lifeform_score"
+  | "butterfly_score"
+  | "oe_score"
+  | "symmetry_score"
+  | "generation"
+  /** Deepest crafted tier of worlds with materials; absent in other archives. */
+  | "max_tier_crafted";
 
 export interface Metric {
   key: MetricKey;
@@ -42,7 +49,17 @@ export const METRICS: Record<MetricKey, Metric> = {
     ramp: ["#77604a", "#a37d4c", "#d1a05c", "#f2c77f", "#fff1d6"],
     format: fmtInt,
   },
+  max_tier_crafted: {
+    key: "max_tier_crafted",
+    label: "Max tier crafted",
+    ramp: ["#56657a", "#4f9fb8", "#4dbca6", "#7fd08a", "#c3dc72", "#f2c77f", "#f59d62"],
+    format: fmtInt,
+  },
 };
+
+/** Whether any entry has a crafted-tier value, i.e. the archive has materials worlds. */
+export const hasMaterials = (entries: readonly ArchiveEntry[]): boolean =>
+  entries.some((e) => typeof e.max_tier_crafted === "number");
 
 const MISSING_COLOR = "#5b6475";
 const STEPS = 64;
@@ -57,7 +74,9 @@ export const leadMetric = (entries: readonly ArchiveEntry[]): Metric =>
 
 /** `key`, except that an archive without lifeform scores is shown by Butterfly instead. */
 export const usableMetric = <K extends string>(key: K, entries: readonly ArchiveEntry[]): K | "butterfly_score" =>
-  key === "lifeform_score" ? (leadMetric(entries).key as K | "butterfly_score") : key;
+  key === "lifeform_score" || (key === "max_tier_crafted" && !hasMaterials(entries))
+    ? (leadMetric(entries).key as K | "butterfly_score")
+    : key;
 
 export const isActive = (e: ArchiveEntry): boolean => e.status !== "retired";
 

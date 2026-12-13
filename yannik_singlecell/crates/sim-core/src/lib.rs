@@ -18,9 +18,10 @@ pub use config::{
     SimConfig,
 };
 pub use crafting::{
-    CraftingTree, Item, ItemKind, MaterialCounter, MaterialStats, Recipe, TreeSummary,
+    CraftingTree, Item, ItemKind, MaterialCounter, MaterialMetrics, MaterialSnapshot, MaterialStats, Recipe,
+    TreeSummary,
 };
-pub use engine::{CellInspectInfo, EngineState, SimEngine, SimResources};
+pub use engine::{CellInspectInfo, CellMaterials, EngineState, SimEngine, SimResources};
 pub use eval_map::{EVAL_MAP_SIZE, EvalMap, EvalMapExtractor, Tier0Metrics};
 pub use gpu::{GpuAdapterInfo, GpuContext};
 pub use layout::{Cell, RenderUniforms, SimStats, SimUniforms};

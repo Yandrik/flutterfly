@@ -20,7 +20,7 @@ export function h<K extends keyof HTMLElementTagNameMap>(
 }
 
 /** Writes text only when it changed, so 10 Hz telemetry does not thrash layout. */
-export function setText(el: HTMLElement, text: string): void {
+export function setText(el: Element, text: string): void {
   if (el.textContent !== text) el.textContent = text;
 }
 

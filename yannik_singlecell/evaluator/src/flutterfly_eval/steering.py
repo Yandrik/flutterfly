@@ -23,37 +23,38 @@ ORGANISM_MERIT_WEIGHT = 0.60
 OE_LIFEFORM_WEIGHT = 0.30
 MAX_WEIGHT = 10.0
 MAX_BOOST = 5.0
-WEIGHTS = ("lifeform", "butterfly", "organism", "oe")
+WEIGHTS = ("lifeform", "butterfly", "organism", "oe", "craft")
 
 
-def _scores(entry: object) -> tuple[float, float, float, float]:
-    """`(lifeform, butterfly, organism, oe)` of an `ArchiveEntry` or of its JSON row.
+def _scores(entry: object) -> tuple[float, float, float, float, float]:
+    """`(lifeform, butterfly, organism, oe, craft)` of an `ArchiveEntry` or of its JSON row.
 
     An entry from before the lifeform score (no `lifeform_breakdown`) stands in with its old
-    fitness `butterfly + 0.6 * organism`, so that an old archive keeps its order.
+    fitness `butterfly + 0.6 * organism`, so that an old archive keeps its order. Entries of
+    worlds without materials (and from before them) have a craft score of 0.
     """
+    keys = ("lifeform_score", "butterfly_score", "organism_score", "oe_score", "craft_score")
     if isinstance(entry, Mapping):
-        lifeform, butterfly, organism, oe = (
-            float(entry.get(key, 0.0) or 0.0)
-            for key in ("lifeform_score", "butterfly_score", "organism_score", "oe_score")
+        lifeform, butterfly, organism, oe, craft = (
+            float(entry.get(key, 0.0) or 0.0) for key in keys
         )
         scored = entry.get("lifeform_breakdown") is not None
     else:
-        lifeform, butterfly, organism, oe = (
-            entry.lifeform_score,  # type: ignore[attr-defined]
-            entry.butterfly_score,  # type: ignore[attr-defined]
-            entry.organism_score,  # type: ignore[attr-defined]
-            entry.oe_score,  # type: ignore[attr-defined]
+        lifeform, butterfly, organism, oe, craft = (
+            float(getattr(entry, key, 0.0) or 0.0) for key in keys
         )
         scored = entry.lifeform_breakdown is not None  # type: ignore[attr-defined]
     if not scored and lifeform <= 0.0:
         lifeform = butterfly + ORGANISM_MERIT_WEIGHT * organism
-    return lifeform, butterfly, organism, oe
+    return lifeform, butterfly, organism, oe, craft
 
 
 @dataclass(frozen=True)
 class Objective:
-    """`selection = lifeform * L + butterfly * B + organism * O`.
+    """`selection = lifeform * L + butterfly * B + organism * O + craft * C`.
+
+    The craft score (`MaterialsSummary.craft_score`, 0..2) is
+    `max_tier_crafted / 8 + materials_discovered / num_materials`, and 0 without materials.
 
     `merit = max(selection + 0.3 * L * oe, oe * OE)`: what decides who holds a niche.
 
@@ -70,6 +71,8 @@ class Objective:
     oe: float = OE_MERIT_SCALE
     #: Share of parent tournaments decided by open-endedness instead of the selection score.
     oe_share: float = 0.25
+    #: Weight of the craft score (materials_plan.md section 5).
+    craft: float = 0.0
 
     def __post_init__(self) -> None:
         for key in WEIGHTS:
@@ -79,21 +82,29 @@ class Objective:
         if not (math.isfinite(self.oe_share) and 0.0 <= self.oe_share <= 1.0):
             raise ValueError(f"objective oe_share must be within 0..1, got {self.oe_share!r}")
 
-    def selection(self, lifeform: float, butterfly: float, organism: float) -> float:
-        return self.lifeform * lifeform + self.butterfly * butterfly + self.organism * organism
+    def selection(
+        self, lifeform: float, butterfly: float, organism: float, craft: float = 0.0
+    ) -> float:
+        return (
+            self.lifeform * lifeform
+            + self.butterfly * butterfly
+            + self.organism * organism
+            + self.craft * craft
+        )
 
     def selection_score(self, entry: object) -> float:
-        lifeform, butterfly, organism, _ = _scores(entry)
-        return self.selection(lifeform, butterfly, organism)
+        lifeform, butterfly, organism, _, craft = _scores(entry)
+        return self.selection(lifeform, butterfly, organism, craft)
 
     def merit(self, entry: object) -> float:
-        lifeform, butterfly, organism, oe = _scores(entry)
-        selection = self.selection(lifeform, butterfly, organism)
+        lifeform, butterfly, organism, oe, craft = _scores(entry)
+        selection = self.selection(lifeform, butterfly, organism, craft)
         return max(selection + OE_LIFEFORM_WEIGHT * self.lifeform * oe, self.oe * oe)
 
-    def rank_key(self, entry: object) -> tuple[float, float, float, float, float]:
-        lifeform, butterfly, organism, oe = _scores(entry)
-        return (self.selection(lifeform, butterfly, organism), lifeform, butterfly, organism, oe)
+    def rank_key(self, entry: object) -> tuple[float, ...]:
+        lifeform, butterfly, organism, oe, craft = _scores(entry)
+        selection = self.selection(lifeform, butterfly, organism, craft)
+        return (selection, lifeform, butterfly, organism, oe, craft)
 
 
 DEFAULT_OBJECTIVE = Objective()
@@ -106,6 +117,9 @@ OBJECTIVES: dict[str, Objective] = {
     "organism": Objective("organism", lifeform=0.0, organism=1.0, oe_share=0.4),
     # Worlds that keep changing; lifeform quality only breaks ties between quiet ones.
     "open_ended": Objective("open_ended", lifeform=0.3, oe=3.0, oe_share=0.8),
+    # Worlds that craft deep into their tree; living bodies still count half. Needs materials,
+    # so `flutterfly-eval sweep --objective crafter` also searches the materials levers.
+    "crafter": Objective("crafter", lifeform=0.5, craft=1.0, oe_share=0.25),
 }
 
 

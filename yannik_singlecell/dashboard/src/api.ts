@@ -61,7 +61,11 @@ async function request<T>(method: string, path: string, body?: unknown, timeoutM
 }
 
 export const fetchSweepSpace = () =>
-  request<{ params: RangeSpec[] }>("GET", "/api/sweep/space").then((s) => s.params);
+  request<{ params: RangeSpec[]; materials_params?: RangeSpec[] }>("GET", "/api/sweep/space").then((s) => [
+    ...s.params,
+    // The materials.* levers, searched only by sweeps with materials on.
+    ...(s.materials_params ?? []),
+  ]);
 export const fetchSweep = () => request<SweepStatus>("GET", "/api/sweep");
 export const startSweep = (sweep: SweepRequest) => request<SweepStatus>("POST", "/api/sweep/start", sweep);
 export const stopSweep = (force: boolean) => request<SweepStatus>("POST", "/api/sweep/stop", { force });

@@ -1,4 +1,5 @@
-import type { CellInspect } from "./protocol";
+import { ENZYME_BITS, canCraft, geneDistance, type MaterialsState, type TreeGraph } from "./materials";
+import type { CellInspect, CellMaterialsInspect, CraftingItem } from "./protocol";
 import { clamp, fmtFixed, fmtInt, h } from "./util";
 
 const REPLY_TIMEOUT_MS = 4000;
@@ -11,7 +12,10 @@ export class Inspector {
   private anchor = { x: 0, y: 0 };
   private timer: number | undefined;
 
-  constructor(private readonly root: HTMLElement) {
+  constructor(
+    private readonly root: HTMLElement,
+    private readonly materials: MaterialsState,
+  ) {
     const close = h("button", { type: "button", class: "icon-button", "aria-label": "Close inspector" }, "×");
     close.addEventListener("click", () => this.close());
     root.append(h("header", {}, this.title, close), this.body);
@@ -58,6 +62,7 @@ export class Inspector {
         ["Heading", `${fmtFixed(heading, 0)}°`],
         ["Target density", fmtFixed(cell.target_density, 3)],
       ]),
+      ...(cell.materials && this.materials.graph ? materialsBlock(cell.materials, this.materials.graph) : []),
       bars(`Hidden state (${cell.hidden.length} neurons)`, cell.hidden.map((v, i) => [`h${i}`, v])),
       bars("Affinity", cell.affinity.map((v, i) => [`M${i}`, v])),
     );
@@ -110,4 +115,83 @@ function bars(title: string, rows: [string, number][]): HTMLElement {
       );
     }),
   );
+}
+
+/** Exchange output thresholds (materials_plan.md 8.6). */
+const EXCHANGE = 0.25;
+const MAX_LISTED = 6;
+
+/** Inventory, exchange state, crafting hints and enzyme genes of a cell in a materials world. */
+function materialsBlock(m: CellMaterialsInspect, graph: TreeGraph): HTMLElement[] {
+  const held = new Map<number, number>();
+  for (const slot of m.slots) if (slot) held.set(slot.id, (held.get(slot.id) ?? 0) + slot.amount);
+  const chips = h(
+    "div",
+    { class: "inv-slots" },
+    ...Array.from({ length: 4 }, (_, i) => {
+      const slot = m.slots[i] ?? null;
+      const item = slot ? graph.item(slot.id) : undefined;
+      const selected = i === m.selected_slot;
+      if (!slot || !item) return h("span", { class: `inv-slot is-empty${selected ? " is-selected" : ""}` }, "empty");
+      return h(
+        "span",
+        { class: `inv-slot${selected ? " is-selected" : ""}`, title: `${item.name}: ${fmtFixed(slot.amount, 3)} units, a = ${fmtFixed(item.a, 3)}` },
+        h("i", { class: item.kind === "mineral" ? "inv-chip is-mineral" : "inv-chip", style: `background:${item.color}` }),
+        h("b", {}, item.name),
+        h("span", {}, `${fmtFixed(slot.amount, 2)} · a ${fmtFixed(item.a, 2)}`),
+      );
+    }),
+  );
+  const role = m.exchange > EXCHANGE ? "Accepting" : m.exchange < -EXCHANGE ? "Offering" : "Neutral";
+
+  // Recipes the inventory completes, else the closest one.
+  const ready = (item: CraftingItem) => item.inputs.every((i) => (held.get(i) ?? 0) >= 1);
+  const materials = graph.items.filter((i) => i.kind === "material");
+  const craftable = materials.filter((i) => ready(i) && canCraft(m.enzymes, i));
+  let hint: string;
+  if (craftable.length) hint = `Can craft → ${craftable.map((i) => i.name).join(", ")}`;
+  else {
+    const touched = materials.filter((i) => i.inputs.some((x) => held.has(x)));
+    const missing = (i: CraftingItem) => i.inputs.filter((x) => (held.get(x) ?? 0) < 1);
+    const byGap = (list: CraftingItem[]) =>
+      list.slice().sort((a, b) => missing(a).length - missing(b).length || a.tier - b.tier)[0];
+    const best = byGap(touched.filter((i) => canCraft(m.enzymes, i))) ?? byGap(touched);
+    if (!best) hint = held.size ? "Holds nothing that goes into a recipe." : "Inventory empty.";
+    else if (!missing(best).length) hint = `Has the inputs for ${best.name}, but its genes do not fit the lock.`;
+    else {
+      const genes = canCraft(m.enzymes, best) ? "" : " (genes do not fit)";
+      hint = `Missing: ${missing(best).map((x) => graph.name(x)).join(", ")} for ${best.name}${genes}`;
+    }
+  }
+
+  const allowed = materials.filter((i) => canCraft(m.enzymes, i));
+  const near = materials.filter((i) => geneDistance(m.enzymes, i) === 1);
+  const list = (items: CraftingItem[]) =>
+    items.length
+      ? `${items.slice(0, MAX_LISTED).map((i) => i.name).join(", ")}${items.length > MAX_LISTED ? ` +${items.length - MAX_LISTED}` : ""}`
+      : "none";
+  const genes = h(
+    "div",
+    { class: "gene-strip", "aria-label": `Enzyme genes ${(m.enzymes >>> 0).toString(2).padStart(ENZYME_BITS, "0")}` },
+    ...Array.from({ length: ENZYME_BITS }, (_, b) => h("span", { class: (m.enzymes >>> b) & 1 ? "is-on" : "", title: `Gene ${b}` })),
+  );
+  return [
+    h(
+      "section",
+      { class: "inv" },
+      h("h3", {}, "Inventory", h("span", {}, role)),
+      chips,
+      h("p", { class: "note" }, hint),
+    ),
+    h(
+      "section",
+      { class: "inv" },
+      h("h3", {}, "Enzyme genes", h("span", {}, `${allowed.length} of ${materials.length} craftable`)),
+      genes,
+      facts([
+        ["Genes allow", list(allowed)],
+        ["1 gene away", list(near)],
+      ]),
+    ),
+  ];
 }

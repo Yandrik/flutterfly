@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use sim_core::MaterialMetrics;
 use sim_core::config::{CameraState, RenderConfig, RenderMode, SimConfig};
 use sim_core::{
     EVAL_MAP_SIZE, EvalMapExtractor, GpuContext, SimEngine, SimRenderer, export_genome_bank,
@@ -624,6 +625,16 @@ fn finish_snapshot(writer: &mut Option<std::thread::JoinHandle<Result<()>>>) -> 
     Ok(())
 }
 
+/// One `metrics.jsonl` line: the Tier-0 metrics, plus the material keys in worlds with materials
+/// (materials_plan.md 8.7).
+#[derive(serde::Serialize)]
+struct MetricsLine<'a> {
+    #[serde(flatten)]
+    tier0: &'a sim_core::Tier0Metrics,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    materials: Option<MaterialMetrics>,
+}
+
 /// Run a deterministic headless trial, dumping 256x256 `.flm` eval maps + `metrics.jsonl`
 /// + periodic macro PNGs + rolling checkpoints + optional genome bank I/O (for Milestone 3).
 pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
@@ -671,12 +682,14 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
         args.out_dir.join("config.json"),
         serde_json::to_string_pretty(&cfg)?,
     )?;
-    if cfg.materials.enabled {
+    if let Some(tree) = engine.crafting_tree() {
         std::fs::write(
             args.out_dir.join("crafting_tree.json"),
-            serde_json::to_string_pretty(&sim_core::CraftingTree::for_world(&cfg))?,
+            serde_json::to_string_pretty(tree)?,
         )?;
     }
+    // `crafted_total` per item at the previous metrics line, for `craft_entropy`.
+    let mut crafted_before: Vec<u32> = Vec::new();
 
     let t0 = Instant::now();
     let eval_iv = args.eval_interval.max(1);
@@ -718,7 +731,16 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
             let eval_map = eval_extractor.extract(&engine)?;
             let flm_path = args.out_dir.join(format!("eval_t{tick:06}.flm"));
             eval_map.save_binary(&flm_path)?;
-            serde_json::to_writer(&mut metrics_file, &eval_map.metrics)?;
+            let materials = engine.crafting_tree().zip(engine.read_materials()).map(|(tree, snapshot)| {
+                let metrics =
+                    MaterialMetrics::new(tree, &snapshot, &engine.live_enzymes(), &crafted_before);
+                crafted_before = snapshot.counters.iter().map(|c| c.crafted_total).collect();
+                metrics
+            });
+            serde_json::to_writer(
+                &mut metrics_file,
+                &MetricsLine { tier0: &eval_map.metrics, materials },
+            )?;
             writeln!(metrics_file)?;
             metrics_file.flush()?;
 

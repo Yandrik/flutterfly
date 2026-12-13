@@ -196,6 +196,13 @@ class ArchiveEntry:
     #: A second checkpoint from part-way through the run, kept with `checkpoint_id`.
     mid_checkpoint_id: str | None = None
     mid_tick: int | None = None
+    #: Crafting summary of a world with materials (`MaterialsSummary.to_json`), else None.
+    materials: dict | None = None
+    #: Flat copies of `materials` for the atlas colours; None for worlds without materials.
+    max_tier_crafted: int | None = None
+    materials_discovered: int | None = None
+    #: `max_tier_crafted / 8 + materials_discovered / num_materials` (0..2); 0 without materials.
+    craft_score: float = 0.0
 
     @property
     def selection_score(self) -> float:

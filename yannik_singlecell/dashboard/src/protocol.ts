@@ -16,7 +16,22 @@ export type FieldView =
   | "m6"
   | "m7"
   | "density"
-  | "corpse";
+  | "corpse"
+  // Materials worlds (materials_plan.md 8.9): ground minerals, crafted materials, value density,
+  // and the material selected in the crafting tree (`RenderStyle.selected_material`).
+  | "minerals"
+  | "crafted"
+  | "material_value"
+  | "single_material";
+
+/** Cell colouring (materials_plan.md 4.3, 8.9). `state` is the colouring of every world so far. */
+export type CellColor =
+  | "state"
+  | "best_material"
+  | "tier_held"
+  | "exchange_role"
+  | "can_craft_selected"
+  | "enzyme_genotype";
 
 export interface Camera {
   cx: number;
@@ -40,6 +55,12 @@ export interface RenderStyle {
   field_auto_range: boolean;
   /** Field magnitude at the end of the heatmap's colour scale. */
   field_range: number;
+  /** Absent from servers older than the materials view. */
+  cell_color?: CellColor;
+  /** Item id picked in the crafting tree; `null` clears it. */
+  selected_material?: number | null;
+  show_items?: boolean;
+  handover_flashes?: boolean;
 }
 
 export interface Physics {
@@ -179,6 +200,39 @@ export interface MaterialsTelemetry {
   supply_factor: number;
   deepest_tier: number;
   discovered: number;
+  /** Energy ledger of the last tick (materials_plan.md 8.10); absent until the engine fills it. */
+  ledger?: EnergyLedger;
+}
+
+/** One tick of the `MaterialStats` ledger, in energy units. */
+export interface EnergyLedger {
+  field_injected: number;
+  pellets_spawned: number;
+  material_bonus: number;
+  uptake: number;
+  meals: number;
+  predation: number;
+  lysis: number;
+  cost_basal: number;
+  cost_enzyme: number;
+  cost_motor: number;
+  cost_emit: number;
+  cost_adhesion: number;
+  cost_divide: number;
+  cost_craft: number;
+  field_decay: number;
+  pellet_decay: number;
+}
+
+/** Materials part of `cell_inspect` (materials_plan.md 8.10). */
+export interface CellMaterialsInspect {
+  /** The 4 slots in order; `null` = empty. */
+  slots: ({ id: number; amount: number } | null)[];
+  /** Bit i = enzyme gene i. */
+  enzymes: number;
+  /** > 0.25 accepting, < −0.25 offering. */
+  exchange: number;
+  selected_slot: number;
 }
 
 // --- HTTP -------------------------------------------------------------------------------------
@@ -288,6 +342,9 @@ export interface ArchiveEntry {
   /** The whole world at the end of the run in high resolution. */
   hires_url?: string | null;
   config: Record<string, unknown>;
+  /** Deepest tier crafted; null or absent for worlds without materials. */
+  max_tier_crafted?: number | null;
+  materials_discovered?: number | null;
   vlm_caption: string | null;
   created_unix_ms: number;
 }
@@ -395,7 +452,7 @@ export interface RangeSpec {
   label: string;
   group: string;
   kind: "linear" | "log" | "int" | "int_log" | "choice" | "chirality" | "scale";
-  requires?: "food" | "food_oases" | "predation" | "adhesion";
+  requires?: "food" | "food_oases" | "predation" | "adhesion" | "materials";
   options?: { value: ChoiceValue; label: string; weight: number }[];
   default: SearchRange;
   limits?: [number, number];
@@ -554,6 +611,8 @@ export interface CellInspect {
   affinity: [number, number, number];
   target_density: number;
   hidden: number[];
+  /** Absent without materials. */
+  materials?: CellMaterialsInspect;
 }
 
 export type ServerMessage = Telemetry | CraftingTreeMessage | StatusMessage | CellInspect;

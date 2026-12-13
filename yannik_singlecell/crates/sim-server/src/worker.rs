@@ -17,7 +17,7 @@ use tracing::{error, info, warn};
 
 use crate::protocol::{
     NetworkArgs,
-    ClientMessage, GpuWorkerSummary, PhysicsSnapshot, RenderStyleSnapshot, ServerMessage,
+    ClientMessage, EnergyLedger, GpuWorkerSummary, MaterialsTelemetry, PhysicsSnapshot, RenderStyleSnapshot, ServerMessage,
     resolve_preset,
 };
 use crate::jpeg::encode_rgba;
@@ -245,7 +245,7 @@ fn run_worker_thread(
         config: Box::new(config.clone()),
         genome_bank: None,
     };
-    publish_crafting_tree(&config, &latest_tree_lock, &telemetry_tx);
+    publish_crafting_tree(&engine, &latest_tree_lock, &telemetry_tx);
     let mut camera = CameraState::centered(config.grid_size);
     let mut render_cfg = RenderConfig::default();
     let mut field_auto_range = FieldAutoRange::default();
@@ -346,7 +346,7 @@ fn run_worker_thread(
                         let _ = tx.send(resp);
                     }
                     if new_world {
-                        publish_crafting_tree(&config, &latest_tree_lock, &telemetry_tx);
+                        publish_crafting_tree(&engine, &latest_tree_lock, &telemetry_tx);
                     }
                 }
             }
@@ -510,8 +510,7 @@ fn run_worker_thread(
                 render_style: RenderStyleSnapshot::from(&render_cfg),
                 physics: PhysicsSnapshot::from(&config),
                 materials_config: config.materials.clone(),
-                // TODO(materials engine): fill from SimStats and material_counters (contract 8.4).
-                materials: None,
+                materials: materials_telemetry(&engine),
             };
             *latest_telemetry_lock.write().unwrap() = Some(msg.clone());
             if viewers > 0 {
@@ -540,16 +539,61 @@ fn run_worker_thread(
 
 /// Sends the running world's crafting tree to every viewer and keeps it for those that connect later.
 fn publish_crafting_tree(
-    config: &SimConfig,
+    engine: &SimEngine,
     latest: &RwLock<Option<ServerMessage>>,
     telemetry_tx: &broadcast::Sender<ServerMessage>,
 ) {
-    // TODO(materials engine): take the engine's tree once checkpoints store it (format v6), so a
-    // loaded world shows the tree it was saved with even if the generator has changed since.
-    let tree = config.materials.enabled.then(|| CraftingTree::for_world(config));
-    let msg = ServerMessage::CraftingTree { preview: false, tree };
-    *latest.write().unwrap() = config.materials.enabled.then(|| msg.clone());
+    // The engine generates the tree from the config. TODO(materials phase 3): once checkpoints
+    // store the tree (format v6), the engine keeps the loaded one, and this shows it unchanged.
+    let tree = engine.crafting_tree().cloned();
+    let msg = ServerMessage::CraftingTree { preview: false, tree: tree.clone() };
+    *latest.write().unwrap() = tree.is_some().then(|| msg.clone());
     let _ = telemetry_tx.send(msg);
+}
+
+/// Materials part of the telemetry (materials_plan.md 8.4, 8.10); `None` without materials.
+/// Recounts the stock and the capability counts, so it is only called on sampling ticks.
+fn materials_telemetry(engine: &SimEngine) -> Option<MaterialsTelemetry> {
+    let tree = engine.crafting_tree()?;
+    let snapshot = engine.read_materials()?;
+    let (s, counters) = (&snapshot.stats, &snapshot.counters);
+    let units = |v: u32| v as f32 / sim_core::crafting::COUNTER_AMOUNT_SCALE;
+    let energy = |v: u32| v as f32 / sim_core::crafting::MATERIAL_ENERGY_SCALE;
+    Some(MaterialsTelemetry {
+        held: counters.iter().map(|c| units(c.held)).collect(),
+        ground: counters.iter().map(|c| units(c.ground)).collect(),
+        crafted: counters.iter().map(|c| c.crafted_total).collect(),
+        capable: counters.iter().map(|c| c.capable).collect(),
+        first_tick: counters
+            .iter()
+            .map(|c| (c.first_tick != sim_core::crafting::NEVER).then_some(c.first_tick))
+            .collect(),
+        crafts_per_tick: s.crafts_this_tick as f32,
+        handovers_per_tick: s.items_given as f32,
+        handovers_kin_per_tick: s.items_given_kin as f32,
+        material_energy_share: s.material_energy_share(),
+        supply_factor: s.supply_factor,
+        deepest_tier: snapshot.deepest_tier(tree),
+        discovered: snapshot.discovered(),
+        ledger: Some(EnergyLedger {
+            field_injected: energy(s.ledger_field_injected),
+            pellets_spawned: energy(s.ledger_pellets_spawned),
+            material_bonus: energy(s.material_energy_fixed),
+            uptake: energy(s.ledger_uptake),
+            meals: energy(s.ledger_meals),
+            predation: energy(s.ledger_predation),
+            lysis: energy(s.ledger_lysis),
+            cost_basal: energy(s.ledger_cost_basal),
+            cost_enzyme: energy(s.ledger_cost_enzyme),
+            cost_motor: energy(s.ledger_cost_motor),
+            cost_emit: energy(s.ledger_cost_emit),
+            cost_adhesion: energy(s.ledger_cost_adhesion),
+            cost_divide: energy(s.ledger_cost_divide),
+            cost_craft: energy(s.ledger_cost_craft),
+            field_decay: energy(s.ledger_field_decay),
+            pellet_decay: energy(s.ledger_pellet_decay),
+        }),
+    })
 }
 
 fn engine_initial_stats(engine: &SimEngine) -> SimStats {
@@ -675,6 +719,7 @@ fn handle_client_command(
             field_opacity,
             field_auto_range,
             field_range,
+            materials_view,
         } => {
             if let Some(v) = mode {
                 render_cfg.mode = v;
@@ -718,6 +763,7 @@ fn handle_client_command(
             if let Some(v) = field_range {
                 render_cfg.field_range = v.clamp(0.001, 500.0);
             }
+            materials_view.apply_to(render_cfg);
             *force_render = true;
             None
         }
@@ -840,8 +886,7 @@ fn handle_client_command(
         }
         ClientMessage::UpdateMaterials(update) => {
             update.apply_to(&mut config.materials);
-            // TODO(materials engine): SimEngine::update_config must pick up the live materials
-            // fields (uniforms, recipe craft costs, deposit sites).
+            // Rewrites the material uniforms (craft costs, deposit sites, rates).
             engine.update_config(config.clone());
             None
         }

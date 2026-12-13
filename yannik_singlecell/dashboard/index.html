@@ -18,6 +18,10 @@
         <span><span class="mode-long">Discovery </span>Atlas</span>
         <span id="atlas-count" class="badge" hidden></span>
       </button>
+      <button id="crafting-toggle" type="button" title="Crafting tree (T)" aria-pressed="false" hidden>
+        <span>Crafting</span>
+        <span class="badge"></span>
+      </button>
     </nav>
     <canvas id="view" aria-label="Live simulation view. Drag to pan, scroll to zoom, right-click to inspect a cell."></canvas>
     <p id="notice" role="status"></p>
@@ -25,6 +29,7 @@
     <div id="scale"></div>
     <section id="field-legend" aria-label="Field heatmap legend" hidden></section>
     <aside id="inspector" aria-label="Cell inspector" hidden></aside>
+    <section id="crafting" aria-label="Crafting tree" hidden></section>
     <button id="drawer-toggle" type="button" aria-controls="drawer" aria-label="Controls">
       <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
         <path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />

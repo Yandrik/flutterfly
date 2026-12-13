@@ -14,8 +14,21 @@ export class Hud {
   private readonly zoom = h("span", { class: "scale-zoom" });
   private readonly bar = h("span", { class: "scale-bar", "aria-hidden": "true" });
   private readonly barLabel = h("span", { class: "scale-label" });
+  /** Shown only in worlds whose telemetry carries `materials`. */
+  private readonly materials: HTMLElement;
+  private materialCount = 0;
 
   constructor(root: HTMLElement, scaleRoot: HTMLElement) {
+    this.materials = h(
+      "dl",
+      { class: "hud-secondary hud-materials", hidden: true },
+      ...this.row("crafts", "Crafts / tick"),
+      ...this.row("handovers", "Hand-overs / tick"),
+      ...this.row("tier", "Deepest tier"),
+      ...this.row("discovered", "Discovered"),
+      ...this.row("mshare", "Energy from materials"),
+      ...this.row("supply", "Supply factor"),
+    );
     root.append(
       h("header", {}, this.dot, h("div", {}, this.name, this.job)),
       h(
@@ -37,6 +50,7 @@ export class Hud {
         ...this.row("speed", "Mean speed"),
         ...this.row("gini", "Field Gini"),
       ),
+      this.materials,
       h(
         "dl",
         { class: "hud-secondary" },
@@ -66,8 +80,25 @@ export class Hud {
     this.set("energy", fmtFixed(t.mean_energy, 3));
     this.set("speed", fmtFixed(t.mean_speed, 3));
     this.set("gini", fmtFixed(t.field_gini, 3));
+    const m = t.materials;
+    this.materials.hidden = !m;
+    if (m) {
+      this.set("crafts", fmtFixed(m.crafts_per_tick, m.crafts_per_tick < 10 ? 2 : 0));
+      const kin = m.handovers_per_tick > 0 ? `${Math.round((m.handovers_kin_per_tick / m.handovers_per_tick) * 100)}% kin` : "";
+      this.set("handovers", fmtFixed(m.handovers_per_tick, m.handovers_per_tick < 10 ? 2 : 0), kin);
+      this.set("tier", String(m.deepest_tier));
+      this.set("discovered", `${m.discovered} / ${this.materialCount || "–"}`);
+      this.set("mshare", `${fmtFixed(m.material_energy_share * 100, 1)}%`);
+      const cut = Math.round((1 - m.supply_factor) * 100);
+      this.set("supply", fmtFixed(m.supply_factor, 2), cut > 0 ? `−${cut}% supply` : "");
+    }
     this.alarm.hidden = !(t.non_finite_count > 0);
     if (!this.alarm.hidden) setText(this.alarm, `${fmtInt(t.non_finite_count)} non-finite values`);
+  }
+
+  /** Materials in the running world's tree, for "Discovered x / N". */
+  setMaterialCount(n: number): void {
+    this.materialCount = n;
   }
 
   setStream(s: StreamStats, renderFps: number | undefined, quality: number | undefined): void {

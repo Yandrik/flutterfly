@@ -1,12 +1,17 @@
 import { Segmented, Select, Slider, Toggle, fillSelect } from "./controls";
-import { FIELD_OPTIONS } from "./field";
+import { MaterialsSection } from "./drawer-materials";
+import { FIELD_OPTIONS, MATERIAL_FIELDS } from "./field";
+import type { MaterialsState } from "./materials";
 import type { LinkState } from "./connection";
 import type {
+  CellColor,
   CheckpointInfo,
   ClientMessage,
+  CraftingTree,
   FieldView,
   GpuInfo,
   LoadJob,
+  MaterialsConfig,
   Physics,
   PresetInfo,
   RenderMode,
@@ -27,9 +32,20 @@ export interface DrawerActions {
   saveCheckpoint(name: string | undefined): void;
   refreshCheckpoints(): void;
   enterCinema(): void;
+  /** Opens the crafting tree panel. */
+  openTree(): void;
 }
 
-type NumericKey<T> = { [K in keyof T]: T[K] extends number ? K : never }[keyof T];
+const CELL_COLORS = [
+  ["state", "State"],
+  ["best_material", "Best held material"],
+  ["tier_held", "Tier held"],
+  ["exchange_role", "Exchange role"],
+  ["can_craft_selected", "Can craft selected material"],
+  ["enzyme_genotype", "Enzyme genotype"],
+] as const satisfies readonly (readonly [CellColor, string])[];
+
+type NumericKey<T> = { [K in keyof T]-?: T[K] extends number ? K : never }[keyof T];
 
 // Ranges match the native sim-viewer sliders. [key, label, min, max, step, decimals]
 type Spec<K> = readonly [key: K, label: string, min: number, max: number, step: number, digits: number];
@@ -81,7 +97,13 @@ const DEFAULT_STYLE: RenderStyle = {
   field_opacity: 0.55,
   field_auto_range: true,
   field_range: 1,
+  cell_color: "state",
+  selected_material: null,
+  show_items: true,
+  handover_flashes: false,
 };
+/** How long a local pick in the tree wins over the server's echo. */
+const SELECT_HOLD_MS = 900;
 const DEFAULT_PHYSICS: Physics = {
   sensor_frame: "polarity",
   motor_strength: 0.28,
@@ -140,6 +162,15 @@ export class Drawer {
   /** Field that `toggleField` brings back. */
   private lastField: FieldView = "m0";
   readonly steps: Slider;
+  private readonly materialsSection: MaterialsSection;
+  private readonly cellColor: Select<CellColor>;
+  private readonly showItems: Toggle;
+  private readonly flashes: Toggle;
+  /** View settings that only exist in worlds with materials. */
+  private readonly materialsView = h("div", { class: "subgroup" });
+  private readonly selectedNote = h("p", { class: "note" });
+  private materialsWorld = false;
+  private selectHeldUntil = 0;
   private paused = false;
   private pausedHeldUntil = 0;
 
@@ -230,7 +261,31 @@ export class Drawer {
     private readonly actions: DrawerActions,
     private readonly stream: StreamControl,
     private readonly videos: VideoPanel,
+    private readonly materials: MaterialsState,
   ) {
+    this.materialsSection = new MaterialsSection({
+      send: (msg) => actions.send(msg),
+      restart: (m) => this.launch(m),
+      openTree: () => actions.openTree(),
+    });
+    this.cellColor = new Select<CellColor>("Cell colouring", CELL_COLORS, "state", (cell_color) => {
+      this.paintMaterialsView();
+      this.setStyle({ cell_color });
+    });
+    this.showItems = new Toggle("Draw minerals and materials", true, (show_items) => this.setStyle({ show_items }));
+    this.flashes = new Toggle("Hand-over flashes", false, (handover_flashes) => this.setStyle({ handover_flashes }));
+    this.materialsView.append(this.cellColor.el, this.selectedNote, this.showItems.el, this.flashes.el);
+    materials.listen({
+      onSelect: (id) => {
+        this.selectHeldUntil = performance.now() + SELECT_HOLD_MS;
+        this.setStyle({ selected_material: id });
+        this.paintMaterialsView();
+      },
+      onTree: (graph) => {
+        this.materialsSection.setTree(graph?.tree ?? null);
+        this.paintMaterialsView();
+      },
+    });
     const pushSteps = throttle((v: number) => {
       actions.send({ type: "sim_control", target_steps_per_sec: v });
     }, 60);
@@ -345,6 +400,7 @@ export class Drawer {
         h("p", { class: "note" }, "Energy applies to new pellets. Cells can eat other lineages on contact."),
         this.resetButton(),
       ),
+      this.section("Materials", true, ...this.materialsSection.children),
       this.section(
         "Adhesion",
         true,
@@ -366,6 +422,7 @@ export class Drawer {
     );
     this.paintFeeding();
     this.paintAdhesion();
+    this.paintMaterialsView();
     this.setLink("idle");
   }
 
@@ -421,6 +478,19 @@ export class Drawer {
     this.jobTouched = false;
     this.runningPreset = "";
     this.neurons.release();
+    this.materialsSection.adoptJob();
+  }
+
+  /** Answer to `preview_crafting_tree`. */
+  setTreePreview(tree: CraftingTree | null): void {
+    this.materialsSection.setPreview(tree);
+  }
+
+  /** Heatmap and cell colouring follow material `id`. */
+  showOnMap(id: number): void {
+    this.materials.select(id);
+    this.field.commit("single_material");
+    this.cellColor.commit("can_craft_selected");
   }
 
   setTelemetry(t: Telemetry): void {
@@ -444,6 +514,21 @@ export class Drawer {
     this.fieldAuto.sync(t.render_style.field_auto_range);
     this.fieldRange.sync(t.render_style.field_range);
     this.paintField();
+    const rs = t.render_style;
+    if (rs.cell_color !== undefined) this.cellColor.sync(rs.cell_color);
+    if (rs.show_items !== undefined) this.showItems.sync(rs.show_items);
+    if (rs.handover_flashes !== undefined) this.flashes.sync(rs.handover_flashes);
+    // Another viewer may pick a material; a local pick wins for a moment.
+    if (rs.selected_material !== undefined && performance.now() > this.selectHeldUntil && rs.selected_material !== this.materials.selected) {
+      if (rs.selected_material === null || this.materials.graph?.item(rs.selected_material)) {
+        this.materials.select(rs.selected_material);
+      }
+    }
+    this.materialsSection.setTelemetry(t);
+    if (this.materialsWorld !== t.materials_config.enabled) {
+      this.materialsWorld = t.materials_config.enabled;
+      this.paintMaterialsView();
+    }
     this.livePhysics = t.physics;
     this.particles.sync(t.physics.food_particles);
     this.replaceEnergy.sync(t.physics.replace_energy);
@@ -578,6 +663,7 @@ export class Drawer {
       this.mode.el,
       this.field.el,
       this.fieldOptions,
+      this.materialsView,
       this.contours.el,
       ...CONTOUR_SPECS.map(slider),
       ...STYLE_SPECS.map(slider),
@@ -591,21 +677,7 @@ export class Drawer {
       this.jobTouched = true;
       this.seed.value = String(Math.floor(Math.random() * 2 ** 31));
     });
-    launch.addEventListener("click", () => {
-      const seed = this.seed.valueAsNumber;
-      if (!Number.isSafeInteger(seed) || seed < 0) {
-        this.seed.setCustomValidity("Enter a whole number, 0 or larger.");
-        this.seed.reportValidity();
-        return;
-      }
-      this.actions.loadJob({
-        preset: this.preset.value || undefined,
-        seed,
-        rnn_hidden: this.neurons.current,
-        // Keep the current physics, including tweaks not yet echoed back by telemetry.
-        physics: this.livePhysics ? { ...this.livePhysics, ...this.physicsPatch } : undefined,
-      });
-    });
+    launch.addEventListener("click", () => this.launch(this.materialsSection.runningConfig));
     this.preset.addEventListener("change", () => {
       this.jobTouched = true;
       this.paintPreset();
@@ -629,6 +701,24 @@ export class Drawer {
       ),
       launch,
     );
+  }
+
+  /** Launches the selected preset and seed with the current physics and these materials settings. */
+  private launch(materials: MaterialsConfig | undefined): void {
+    const seed = this.seed.valueAsNumber;
+    if (!Number.isSafeInteger(seed) || seed < 0) {
+      this.seed.setCustomValidity("Enter a whole number, 0 or larger.");
+      this.seed.reportValidity();
+      return;
+    }
+    this.actions.loadJob({
+      preset: this.preset.value || undefined,
+      seed,
+      rnn_hidden: this.neurons.current,
+      // Keep the current physics, including tweaks not yet echoed back by telemetry.
+      physics: this.livePhysics ? { ...this.livePhysics, ...this.physicsPatch } : undefined,
+      materials,
+    });
   }
 
   /** Puts Physics and Feeding back to the selected preset's values. Launching a seed keeps them. */
@@ -704,11 +794,28 @@ export class Drawer {
     this.physicsSliders.get("lenia_strength")!.disabled = on;
   }
 
+  private paintMaterialsView(): void {
+    const on = this.materialsWorld || this.materials.active;
+    this.materialsView.hidden = !on;
+    this.field.showOptions((v) => on || !MATERIAL_FIELDS.has(v));
+    const sel = this.materials.selected;
+    const needsSelection = this.field.current === "single_material" || this.cellColor.current === "can_craft_selected";
+    setText(
+      this.selectedNote,
+      sel !== null
+        ? `Selected material: ${this.materials.graph?.name(sel) ?? `#${sel}`}`
+        : needsSelection
+          ? "Click a material in the crafting tree to choose which one is shown."
+          : "",
+    );
+  }
+
   private paintField(): void {
     const field = this.field.current;
     if (field !== "off") this.lastField = field;
     this.fieldOptions.hidden = field === "off";
     this.fieldRange.disabled = this.fieldAuto.current;
+    if (this.materialsView) this.paintMaterialsView();
   }
 
   private setStyle(patch: Partial<RenderStyle>): void {
@@ -792,6 +899,7 @@ function shortcuts(): HTMLElement {
     [["A"], "Discovery Atlas or Live Microscope"],
     [["Tab"], "Toggle this drawer"],
     [["H"], "Toggle telemetry"],
+    [["T"], "Crafting tree (materials worlds)"],
     [["K"], "Cinema mode: picture only"],
   ];
   return h(
