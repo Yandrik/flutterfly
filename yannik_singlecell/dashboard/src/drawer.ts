@@ -80,6 +80,7 @@ const DEFAULT_PHYSICS: Physics = {
   oasis_power: 0.08,
   food_particles: false,
   food_spawn_rate: 0.002,
+  food_background_rate: 0.00002,
   food_energy: 1.5,
   replace_energy: false,
   food_spawn: "uniform",
@@ -307,6 +308,7 @@ export class Drawer {
         this.replaceEnergy.el,
         this.energyNote,
         this.foodSpawn.el,
+        this.physicsSlider(["food_background_rate", "Background / tick", 0, 0.002, 0.00001, 5]),
         this.physicsSlider(["food_oasis_count", "Oases", 1, 8, 1, 0]),
         this.physicsSlider(["food_oasis_radius", "Radius (% of width)", 2, 50, 1, 0]),
         this.physicsSlider(["food_oasis_speed", "Speed (texels/tick)", 0, 2, 0.01, 2]),
@@ -621,6 +623,7 @@ export class Drawer {
 
   private paintFeeding(): void {
     const mode = this.foodSpawn.current;
+    this.physicsSliders.get("food_background_rate")!.el.hidden = mode === "uniform";
     this.physicsSliders.get("food_oasis_count")!.el.hidden = mode === "uniform";
     this.physicsSliders.get("food_oasis_radius")!.el.hidden = mode === "uniform";
     this.physicsSliders.get("food_oasis_speed")!.el.hidden = mode !== "moving";

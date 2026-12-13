@@ -1234,6 +1234,10 @@ impl ViewerState {
                                 });
                             if self.config.food_spawn != FoodSpawn::Uniform {
                                 config_dirty |= ui.add(
+                                    egui::Slider::new(&mut self.config.food_background_rate, 0.0..=0.002)
+                                        .step_by(0.00001).fixed_decimals(5).text("Background / tick")
+                                ).changed();
+                                config_dirty |= ui.add(
                                     egui::Slider::new(&mut self.config.food_oasis_count, 1..=8).text("Oases")
                                 ).changed();
                                 config_dirty |= ui.add(

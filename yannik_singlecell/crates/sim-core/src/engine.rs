@@ -2343,6 +2343,34 @@ mod tests {
     }
 
     #[test]
+    fn feeding_background_is_independent_of_oasis_strength_and_ignored_in_uniform_mode() {
+        use crate::config::FoodSpawn;
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                initial_pop: 0,
+                food_particles: true,
+                food_spawn_rate: 0.002,
+                food_background_rate: 0.0,
+                ..small()
+            };
+            let mut sim = engine(&gpu, &cfg);
+            sim.step(1);
+            let reference = sim.download_state().food;
+            assert!(reference.iter().any(|&word| word != 0));
+            for mode in [FoodSpawn::Uniform, FoodSpawn::Fixed, FoodSpawn::Moving, FoodSpawn::Relocating] {
+                sim.reset(SimConfig {
+                    food_spawn: mode,
+                    food_spawn_rate: if mode == FoodSpawn::Uniform { cfg.food_spawn_rate } else { 0.0 },
+                    food_background_rate: cfg.food_spawn_rate,
+                    ..cfg.clone()
+                }).unwrap();
+                sim.step(1);
+                assert_eq!(sim.download_state().food, reference, "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
     fn feeding_oases_spawn_only_inside_wrapped_discs() {
         use crate::config::FoodSpawn;
         for gpu in gpus() {
@@ -2352,6 +2380,7 @@ mod tests {
                 food_spawn: FoodSpawn::Fixed,
                 food_oasis_count: 1,
                 food_oasis_radius: 15.0,
+                food_background_rate: 0.0,
                 food_spawn_rate: 0.01,
                 ..small()
             };

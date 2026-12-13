@@ -250,7 +250,7 @@ pub struct SimUniforms {
     pub food_energy_tenths: u32,
     pub replace_energy: u32,
     pub food_oasis_count: u32,
-    pub _feeding_pad: u32,
+    pub food_background_rate: f32,
     /// Centre xy, inverse radius squared, and peak probability per empty texel.
     pub food_oases: [[f32; 4]; 8],
 }
@@ -399,7 +399,7 @@ impl SimUniforms {
             food_energy_tenths: (cfg.food_energy * 10.0).round() as u32,
             replace_energy: u32::from(cfg.replace_energy),
             food_oasis_count,
-            _feeding_pad: 0,
+            food_background_rate: cfg.food_background_rate,
             food_oases,
         }
     }

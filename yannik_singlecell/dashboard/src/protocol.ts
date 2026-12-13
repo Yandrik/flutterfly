@@ -50,6 +50,7 @@ export interface Physics {
   oasis_power: number;
   food_particles: boolean;
   food_spawn_rate: number;
+  food_background_rate: number;
   food_energy: number;
   replace_energy: boolean;
   food_spawn: FoodSpawn;

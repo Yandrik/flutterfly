@@ -26,7 +26,7 @@ struct SimUniforms {
     emit_strength: f32, mutations_per_genome: f32, mutation_step_i8: f32, trait_mutation_sigma: f32,
     epigenetic_asym_sigma: f32, lineage_drift_prob: f32, num_scan_blocks: u32, num_super_blocks: u32,
     quorum_km: f32, food_spawn_rate: f32, predation_ratio: f32, predation_efficiency: f32,
-    food_energy_tenths: u32, replace_energy: u32, food_oasis_count: u32, pad_food: u32,
+    food_energy_tenths: u32, replace_energy: u32, food_oasis_count: u32, food_background_rate: f32,
     food_oases: array<vec4<f32>, 8>,
 }
 
