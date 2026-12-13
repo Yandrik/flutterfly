@@ -2,20 +2,24 @@
 
 GPU neural-particle artificial life, deterministic counterfactual experiments and evolutionary discovery. One Rust/wgpu simulator, Python manager and browser observatory. This is not the Flutter UI toolkit.
 
-**Native test harness correction.** On the user’s v0.39 checkout the release build, 29 ordinary Rust tests and two targeted native feeding tests passed. Two native observation tests failed with an invalid queue. v0.39.1 isolates device requests by test case; the correction still requires a native rerun. Production code is unchanged. Existing Development remains the default; optional feeding is off. See `docs/NATIVE_TEST_HOTFIX_v0391.md`.
+The authoritative application version is `application-version` in `Cargo.toml` under `[package.metadata.flutter]`. The manager reads that value for `/api/meta`; the browser renders it from the manager response. The Rust package version (`0.22.0`) is an independent internal package identity and is not the application release.
 
 **v0.40:** consistent global environment randomization with genome protection, aligned help controls, and independent FLUTTER intensity with brighter defaults. Global draws may switch between regulated turnover and energy-dependent survival, with compatible feedback settings. New named setups preserve the intensity; older named setups use legacy intensity 1. See `docs/OBSERVATION_v040.md`.
 
 ## Start
 
-On Windows, run `Start-FLUTTER.cmd` from the FLUTTER directory. The launcher checks prerequisites, builds the locked Rust project and runs setup tests. `-SetupOnly` checks setup without opening the observatory. Keep its terminal open. Rust, a supported hardware adapter and Python are required. No compiled binaries are included. FFmpeg with libx264 is optional for video export.
+On Windows, run `Start-FLUTTER.cmd` from the FLUTTER directory. Normal startup checks installed prerequisites, asks Cargo to build the locked release target (Cargo reuses fresh outputs), then starts the local manager. It does not run regression tests or install/update tools. Keep its terminal open. Rust, a supported hardware adapter and Python are required. No compiled binaries are included. FFmpeg with libx264 is optional for video export.
 
 ```powershell
 .\Start-FLUTTER.cmd -SetupOnly
 .\Start-FLUTTER.cmd
+.\Start-FLUTTER.cmd -Validate
+.\Start-FLUTTER.cmd -Rebuild
 ```
 
-The local agent reported that `python` works on the current Windows checkout, while `py -3` fails because the Python launcher registry has no entries. Use `python` for the commands below, or the interpreter selected by the bootstrap.
+`-SetupOnly` installs only missing prerequisites and builds the release engine. `-Validate` runs the portable reference suite, ordinary Rust tests and serialized native GPU tests. `-Rebuild` explicitly rebuilds the FLUTTER package while preserving dependency artifacts. No mode updates Rust or Cargo dependencies automatically. The configured Rust target is `x86_64-pc-windows-msvc`; `.cargo/config.toml` also gives direct Cargo commands the same target and `target` cache directory. Use an explicit `cargo clean` only when intentionally clearing build caches.
+
+The launcher selects an installed Python 3.9+ interpreter. The examples below use `python` from your active environment.
 
 ## Explore
 
@@ -33,17 +37,11 @@ Category Randomize samples ordinary settings within the selected category, inclu
 ## Validate and measure
 
 ```powershell
-cargo test --locked --release
-cargo test --locked --release native_feeding -- --ignored --nocapture
-cargo test --locked --release native_telemetry_matches_snapshot -- --ignored --nocapture
-cargo test --locked --release native_food_projection_matches_state -- --ignored --nocapture
-python tests/run_reference.py
+.\Start-FLUTTER.cmd -Validate
 python tests/repo_cleanup_checks.py
-python tests/native_feeding.py --engine target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe --adapter 0
-python tools/study.py --feeding038 --seeds 42,43,101 --ticks 5000 --every 200
 ```
 
-Native acceptance tests use the chosen GPU. Add `--baseline <previous-executable>` to the native feeding test to compare the disabled state against v0.37.1 using canonical checkpoint payloads. Old checkpoint headers are not interchangeable. Preserve their creating builds. See `docs/CONSOLIDATION_HANDOFF.md` for rule details and test scope.
+The validation command uses the configured MSVC target and runs native tests one at a time on the selected GPU. Older research commands and benchmark results are historical; see the linked evidence and methodology in `docs/PERFORMANCE.md` and `docs/BASELINE_BENCHMARKS.md`.
 
 Export a benchmark configuration in Performance. Stop other runs before native benchmarking. Example:
 
@@ -67,25 +65,17 @@ Kernel candidates are isolated, not automatically selected. Feeding is rejected 
 | `web/` | Canvas, field overlays, settings, diagnostics and video renderer |
 | `reference/`, `tools/peer_probe/` | Offline reference validation, not alternate user-facing runtimes |
 
-## Git cleanup
+## Repository maintenance
 
-The supplied peer ZIP does not contain the local FLUTTER checkout or Git index. The v0.38 consolidation used v0.37.1 as its baseline. This corrective release builds on v0.38. Preserve and merge any unique local edits before replacing files. Forty historical files have been archived separately, with hashes in `docs/cleanup_manifest.json`. Quantitative evidence, tests and reproducibility inputs remain. New ignore rules cover video, campaigns and build outputs. Do not ignore source or curated fixtures.
+`.gitignore` scopes generated Rust output, simulation runs, benchmark campaigns, profiles, videos, exports, Python caches, browser dependencies and machine-specific settings. It does not ignore source, lockfiles, curated configs or deterministic fixtures. `tools/repo_cleanup.py` is a dry-run-first, manifest-driven helper; its manifest is now an empty v0.40 baseline. Review the dry run before using a newly prepared manifest. It does not clean build caches. Never apply an old cleanup manifest blindly.
 
-Run from the updated FLUTTER directory inside your existing repository:
+## Current documentation
 
-```powershell
-python tools/repo_cleanup.py
-python tools/repo_cleanup.py --apply --backup "C:\Backups\flutter-cleanup-038.zip"
-git diff --cached --name-status
-```
-
-Choose a new backup path outside the repository. Dry run is read-only. Apply archives only exact baseline matches, stages their deletions, and untracks eligible ignored files while leaving their local copies. Changed/staged files are skipped. The helper does not commit, push, switch branches, rebase or rewrite history. Review the index before a normal commit/push. A normal push removes the files from the current remote tree, not historical Git objects.
-
-## Reference documentation
-
-- `docs/CORRECTIVE_v039.md`: current corrective review and validation.
-- `docs/CONSOLIDATION_HANDOFF.md`: v0.38 consolidation, peer comparison and implementation context.
-- `docs/ARCHITECTURE_MAP_v028.md`: historical architecture map and provenance rationale.
-- `docs/FIELD_VISIBILITY_v0371.md`, `docs/VIEWPORT_VIDEO_v037.md`: field diagnostics and exact-tick recording.
-- `docs/METABOLISM_RESEARCH_v034.md`: compound metabolism feasibility lab; not live chemistry.
-- `docs/evidence/`: preserved reproducibility configurations, source fixtures and measurements. Earlier release notes are historical, not statements about current behavior. Removed historical notes are in the separate historical archive.
+- `docs/ENGINE.md`: current architecture and simulation data flow.
+- `docs/CONFIGURATION.md`: schema, defaults, presets and import/export behavior.
+- `docs/PERFORMANCE.md`: performance paths and measurement caveats.
+- `docs/DEVELOPMENT.md`: launch modes, build caching and development workflow.
+- `docs/VALIDATION.md`: this checkout’s validation results and exact commands.
+- `docs/KNOWN_ISSUES.md`: current limitations and manual UI smoke checklist.
+- `docs/OBSERVATION_v040.md`: v0.40 feature behavior and release evidence.
+- `docs/evidence/`: preserved research, reproducibility inputs and historical measurements. Research and peer-comparison documents remain available; old operational handoffs are archived outside the active source tree.

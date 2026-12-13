@@ -20,7 +20,7 @@ def main():
     root=(a.output or ROOT/'kernel-candidates'/a.variant).resolve()
     if root==ROOT or root in ROOT.parents or root.is_relative_to(ROOT/'src'):p.error('Candidate must be separate from production source')
     root.mkdir(parents=True,exist_ok=False)
-    shutil.copytree(ROOT/'src',root/'src');shutil.copy2(ROOT/'Cargo.toml',root);shutil.copy2(ROOT/'Cargo.lock',root)
+    shutil.copytree(ROOT/'src',root/'src');shutil.copytree(ROOT/'.cargo',root/'.cargo');shutil.copy2(ROOT/'Cargo.toml',root);shutil.copy2(ROOT/'Cargo.lock',root);shutil.copy2(ROOT/'rust-toolchain.toml',root)
     original=(ROOT/'src/sim.wgsl').read_bytes();candidate=generate(original.decode('utf-8').replace('\r\n','\n'),a.variant)
     candidate += '\n// FLUTTER_KERNEL_CANDIDATE\n'
     (root/'src/sim.wgsl').write_bytes(candidate.encode('utf-8'))

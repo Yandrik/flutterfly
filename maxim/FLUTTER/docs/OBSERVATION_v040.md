@@ -1,6 +1,6 @@
 # v0.40: Consistent controls and optical intensity
 
-Baseline: FLUTTER v0.39.1 Native Test Hotfix. This release intentionally does not alter Rust or WGSL, feeding rules, configuration schema, ecology presets, field stream or contour renderer. The native test hotfix is retained, and its hardware rerun is still pending. No new native benchmark is claimed.
+Baseline: FLUTTER v0.39.1 Native Test Hotfix. This release intentionally does not alter simulation rules, feeding rules, configuration schema, ecology presets, field stream or contour renderer. The v0.39.1 native test isolation correction is included and passed the full ignored GPU suite on the Windows RTX 4050 / Vulkan setup recorded in the synchronization evidence. No new comparative performance benchmark is claimed.
 
 ## Global randomization
 
@@ -20,4 +20,4 @@ All visible shared help buttons and inline help summaries are fixed 18×18 CSS p
 
 ## Validation and limitations
 
-See `docs/evidence/v040/`. Targeted portable and browser tests passed (randomization, actual controls, setup round trip, observatory layout and weak contours, video). The full historical suite was not rerun. Native Cargo and hardware GPU unavailable here; v0.39.1 test correction still requires the user's native rerun. Source and checkpoint fingerprint inputs are byte-identical to v0.39.1. Manager version changes may affect strict Universe search provenance; existing checkpoints retain compatibility with the same v0.39/v0.39.1 engine. No Git operations were performed on the user's actual repository.
+See `docs/evidence/v040/` for the release's targeted portable and browser checks (randomization, controls, setup round trip, observatory layout, weak contours and video). The subsequent synchronization validation ran 29 ordinary Rust tests and all seven ignored native GPU tests; feeding conflicts/capacity, telemetry comparison, food projection, field controls, seam indexing and evaluation maps passed. Normal startup does not run this suite. This maintenance pass did not repeat the browser interaction suite; manual UI smoke remains listed in `docs/KNOWN_ISSUES.md`. Signal contour visibility remains a known hardware-sensitive issue. No new comparative performance benchmark is claimed. Rust simulation sources, WGSL, dependencies and checkpoint validation were not changed during synchronization, so checkpoint provenance rules and payload compatibility are unchanged.

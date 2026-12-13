@@ -36,7 +36,7 @@ def check_wire(packet, frame):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--engine',type=Path,default=ROOT/'target/release/flutter-wgpu.exe')
+    parser.add_argument('--engine',type=Path,default=ROOT/'target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe')
     parser.add_argument('--config',type=Path)
     parser.add_argument('--ticks',type=int,default=600)
     a = parser.parse_args()

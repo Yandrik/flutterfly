@@ -2,7 +2,7 @@
 import subprocess,sys,tempfile,json,hashlib
 from pathlib import Path
 root=Path(__file__).resolve().parents[1]
-engines=[Path(sys.argv[1]).resolve(),root/'target/release/flutter-wgpu.exe']
+engines=[Path(sys.argv[1]).resolve(),root/'target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe']
 rows=[]
 with tempfile.TemporaryDirectory(dir=root/'target') as tmp:
     for rep in range(4):
