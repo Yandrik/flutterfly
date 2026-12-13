@@ -44,6 +44,7 @@ impl SimEngine {
             &self.gpu.stats,
             &self.gpu.cells,
             &self.gpu.cell_ids,
+            &self.gpu.adhesion,
             &self.gpu.food,
             &self.gpu.weights_lo,
             &self.gpu.weights_hi,

@@ -1,8 +1,12 @@
 //! Size and wiring of the per-cell network, and the WGSL that is generated from it.
 //!
-//! The network is `24 inputs -> H leaky tanh -> 16 outputs` with int8 weights. Neurons are handled
-//! four at a time ("groups"), matching the four weights in a word and the `vec4` ALU. Each neuron
-//! listens to `fan_in` neurons, i.e. `fan_in / 4` whole groups.
+//! The network is `24 + 8 inputs -> H leaky tanh -> 16 + 4 outputs` with int8 weights. Neurons are
+//! handled four at a time ("groups"), matching the four weights in a word and the `vec4` ALU. Each
+//! neuron listens to `fan_in` neurons, i.e. `fan_in / 4` whole groups.
+//!
+//! The 8 contact inputs and 4 adhesion outputs were added later. Their weights follow the core
+//! block, whose layout, random streams and arithmetic are untouched: a genome from before is the
+//! prefix of a current one, and with zeros behind it the network computes exactly what it did.
 //!
 //! Sizes are baked into the shaders as fully unrolled code instead of being read from a uniform:
 //! that keeps the hidden state in registers and every weight address a compile-time offset. Changing
@@ -10,7 +14,9 @@
 
 use anyhow::{Context, Result, ensure};
 
-use crate::layout::{CELL_HIDDEN, RNN_INPUTS, RNN_OUTPUTS, WEIGHT_SCALE};
+use crate::layout::{
+    CELL_HIDDEN, RNN_ADHESION_OUTPUTS, RNN_CONTACT_INPUTS, RNN_INPUTS, RNN_OUTPUTS, WEIGHT_SCALE,
+};
 
 /// Largest network the single-pass shader supports.
 pub const MAX_RNN_HIDDEN: u32 = 256;
@@ -32,6 +38,14 @@ pub(crate) struct Offsets {
     pub(crate) b_leak: u32,
     pub(crate) w_out: u32,
     pub(crate) b_out: u32,
+    /// Words of the core block, i.e. of a genome from before contact adhesion.
+    pub(crate) core: u32,
+    /// Weights of the contact inputs, two words per neuron.
+    pub(crate) x_in: u32,
+    /// Weights of the adhesion outputs, one word per output and group.
+    pub(crate) x_out: u32,
+    /// Biases of the adhesion outputs.
+    pub(crate) x_b: u32,
     pub(crate) total: u32,
 }
 
@@ -89,6 +103,11 @@ impl RnnShape {
         self.offsets().total
     }
 
+    /// Words of the core block: the genome size before contact adhesion, and what older files hold.
+    pub fn core_weight_words(self) -> u32 {
+        self.offsets().core
+    }
+
     /// Words per cell in the `hidden_ext` buffer: activations that do not fit into `Cell`.
     pub fn hidden_ext_words(self) -> u32 {
         (self.hidden - CELL_HIDDEN) / 2
@@ -108,13 +127,20 @@ impl RnnShape {
         let b_leak = b_h + self.groups();
         let w_out = b_leak + self.groups();
         let b_out = w_out + RNN_OUTPUTS * self.groups();
+        let core = b_out + RNN_OUTPUTS / 4;
+        let x_out = core + self.hidden * (RNN_CONTACT_INPUTS / 4);
+        let x_b = x_out + RNN_ADHESION_OUTPUTS * self.groups();
         Offsets {
             w_rec,
             b_h,
             b_leak,
             w_out,
             b_out,
-            total: b_out + RNN_OUTPUTS / 4,
+            core,
+            x_in: core,
+            x_out,
+            x_b,
+            total: x_b + RNN_ADHESION_OUTPUTS / 4,
         }
     }
 
@@ -167,9 +193,13 @@ fn apply_block(shape: RnnShape) -> String {
     format!(
         "{BEGIN}{NOTE}\
          const WEIGHT_WORDS: u32 = {}u;\n\
+         // Words of the core network. Mutations are counted per this many words, as they were\n\
+         // before the contact and adhesion weights followed them.\n\
+         const CORE_WORDS: u32 = {}u;\n\
          // Groups of four neurons kept in `hidden_ext` (the first two live in `Cell`).\n\
          const EXT_GROUPS: u32 = {}u;\n",
         shape.weight_words(),
+        shape.core_weight_words(),
         shape.hidden_ext_words() / 2,
     )
 }
@@ -187,7 +217,7 @@ fn sense_block(shape: RnnShape) -> String {
         s.push('\n');
     };
     line(format!(
-        "// 24 inputs -> {hidden} leaky tanh (fan-in {}) -> 16 outputs, {} words per genome.",
+        "// 24 + 8 inputs -> {hidden} leaky tanh (fan-in {}) -> 16 + 4 outputs, {} words per genome.",
         shape.fan_in, at.total
     ));
     for (name, value) in [
@@ -197,6 +227,9 @@ fn sense_block(shape: RnnShape) -> String {
         ("B_LEAK", at.b_leak),
         ("W_OUT", at.w_out),
         ("B_OUT", at.b_out),
+        ("X_IN", at.x_in),
+        ("X_OUT", at.x_out),
+        ("X_B", at.x_b),
     ] {
         line(format!("const {name}: u32 = {value}u;"));
     }
@@ -278,13 +311,18 @@ fn sense_block(shape: RnnShape) -> String {
     ));
     line(format!("    let i = W_IN + n * {}u;", RNN_INPUTS / 4));
     line(format!("    let r = W_REC + n * {taps}u;"));
+    line(format!("    let c = X_IN + n * {}u;", RNN_CONTACT_INPUTS / 4));
     let inputs = (0u32..)
         .zip(["a", "b", "c", "d", "e", "f"])
         .map(|(i, c)| format!("dot(w4({}, local), x.{c})", word("i", i)));
     let recurrent = (0..taps).map(|t| format!("dot(w4({}, local), r{t})", word("r", t)));
+    // Last, so that the sum up to here is formed exactly as before these inputs existed.
+    let contact = (0u32..)
+        .zip(["g", "h"])
+        .map(|(i, c)| format!("dot(w4({}, local), x.{c})", word("c", i)));
     line(format!(
         "    return {};",
-        join(inputs.chain(recurrent), "\n        + ")
+        join(inputs.chain(recurrent).chain(contact), "\n        + ")
     ));
     line("}\n".into());
 
@@ -297,6 +335,15 @@ fn sense_block(shape: RnnShape) -> String {
     line(format!("    return {};", join(terms, "\n        + ")));
     line("}\n".into());
 
+    line(format!(
+        "fn adhesion_output(o: u32, local: u32, {}) -> f32 {{",
+        args(groups, "h")
+    ));
+    line(format!("    let i = X_OUT + o * {groups}u;"));
+    let terms = (0..groups).map(|g| format!("dot(w4({}, local), h{g})", word("i", g)));
+    line(format!("    return {};", join(terms, "\n        + ")));
+    line("}\n".into());
+
     line("struct Thought {".into());
     line("    h: Hidden,".into());
     line("    activity: f32,  // mean |dh|".into());
@@ -305,6 +352,7 @@ fn sense_block(shape: RnnShape) -> String {
         "chemotaxis M3, M6, chirality, emit M0",
         "emit M1..M4",
         "emit M5..M7, division drive",
+        "adhesion values 0..2, polarity bias",
     ]
     .into_iter()
     .enumerate()
@@ -349,6 +397,13 @@ fn sense_block(shape: RnnShape) -> String {
             join(outputs, "")
         ));
     }
+    let outputs = (0..RNN_ADHESION_OUTPUTS)
+        .map(|o| format!("        adhesion_output({o}u, local, {state}),\n"));
+    line(format!(
+        "    t.y{} = {open}w4(X_B, local) + vec4<f32>(\n{}    ){close};",
+        RNN_OUTPUTS / 4,
+        join(outputs, "")
+    ));
     line("    return t;\n}".into());
     s
 }
@@ -365,14 +420,15 @@ mod tests {
     fn shape_limits_and_defaults() {
         let default = RnnShape::default();
         assert_eq!(RnnShape::new(8, 0).unwrap(), default);
-        assert_eq!((default.weight_words(), default.hidden_ext_words()), (104, 0));
+        assert_eq!((default.weight_words(), default.hidden_ext_words()), (129, 0));
+        assert_eq!(default.core_weight_words(), 104);
         for (hidden, fan_in) in [(32, 32), (40, 32), (64, 32)] {
             assert_eq!(RnnShape::new(hidden, 0).unwrap().fan_in(), fan_in);
         }
         let dense = RnnShape::new(64, 64).unwrap();
-        assert_eq!((dense.fan_in(), dense.weight_words()), (64, 1700));
+        assert_eq!((dense.fan_in(), dense.core_weight_words(), dense.weight_words()), (64, 1700, 1893));
         assert_eq!(dense.hidden_ext_words(), 28);
-        assert_eq!(RnnShape::new(64, 32).unwrap().weight_words(), 1188);
+        assert_eq!(RnnShape::new(64, 32).unwrap().core_weight_words(), 1188);
         for (hidden, fan_in) in [(0, 0), (4, 0), (12, 0), (264, 0), (16, 2), (16, 6), (16, 20)] {
             assert!(RnnShape::new(hidden, fan_in).is_err(), "{hidden} {fan_in}");
         }

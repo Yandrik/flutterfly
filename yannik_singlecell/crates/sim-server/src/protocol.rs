@@ -72,6 +72,16 @@ pub fn builtin_presets() -> Vec<PresetEntry> {
             config: SimConfig::clonal_butterfly_512(),
         },
         PresetEntry {
+            id: "adhesion_tissues".to_string(),
+            label: "Adhesion Tissues (512², Clonal)".to_string(),
+            config: SimConfig::adhesion_tissues_512(),
+        },
+        PresetEntry {
+            id: "adhesion_colonies".to_string(),
+            label: "Adhesion Colonies (512², Oases)".to_string(),
+            config: SimConfig::adhesion_colonies_512(),
+        },
+        PresetEntry {
             id: "hero_1m".to_string(),
             label: "Hero 1M (1024², Uniform)".to_string(),
             config: SimConfig::hero_1m(),
@@ -94,6 +104,8 @@ pub fn resolve_preset(name_or_path: &str, seed_override: Option<u64>) -> anyhow:
         "membrane" | "vesicles" | "membrane_vesicles_512" => SimConfig::membrane_vesicles_512(),
         "search" | "default" | "butterfly_search_512" => SimConfig::search_default(),
         "clonal" | "clonal_butterfly_512" => SimConfig::clonal_butterfly_512(),
+        "adhesion" | "adhesion_tissues" | "adhesion_tissues_512" => SimConfig::adhesion_tissues_512(),
+        "adhesion_colonies" | "adhesion_colonies_512" => SimConfig::adhesion_colonies_512(),
         "hero" | "hero_1m" | "hero_1m_1024" => SimConfig::hero_1m(),
         "dense" | "dense_2m" | "dense_hero_2m_1024" => SimConfig::dense_hero_2m(),
         "dense_3m" | "hero_3m" | "dense_hero_3m_1024" => SimConfig::dense_hero_3m(),
@@ -227,6 +239,14 @@ pub struct PhysicsSnapshot {
     pub predation: bool,
     pub predation_ratio: f32,
     pub predation_efficiency: f32,
+    pub adhesion: bool,
+    pub adhesion_strength: f32,
+    pub adhesion_base: f32,
+    pub adhesion_range: f32,
+    pub adhesion_repulsion: f32,
+    pub adhesion_polarity: f32,
+    pub cost_adhesion: f32,
+    pub contact_inhibition: f32,
     pub ambient_energy: f32,
     pub mutations_per_genome: f32,
 }
@@ -252,6 +272,15 @@ impl PhysicsSnapshot {
         c.predation = self.predation;
         c.predation_ratio = self.predation_ratio;
         c.predation_efficiency = self.predation_efficiency;
+        // A preset that is about adhesion keeps it, whatever the last world had.
+        c.adhesion |= self.adhesion;
+        c.adhesion_strength = self.adhesion_strength;
+        c.adhesion_base = self.adhesion_base;
+        c.adhesion_range = self.adhesion_range;
+        c.adhesion_repulsion = self.adhesion_repulsion;
+        c.adhesion_polarity = self.adhesion_polarity;
+        c.cost_adhesion = self.cost_adhesion;
+        c.contact_inhibition = self.contact_inhibition;
         c.ambient_energy = self.ambient_energy;
         c.mutations_per_genome = self.mutations_per_genome;
     }
@@ -278,6 +307,14 @@ impl From<&SimConfig> for PhysicsSnapshot {
             predation: c.predation,
             predation_ratio: c.predation_ratio,
             predation_efficiency: c.predation_efficiency,
+            adhesion: c.adhesion,
+            adhesion_strength: c.adhesion_strength,
+            adhesion_base: c.adhesion_base,
+            adhesion_range: c.adhesion_range,
+            adhesion_repulsion: c.adhesion_repulsion,
+            adhesion_polarity: c.adhesion_polarity,
+            cost_adhesion: c.cost_adhesion,
+            contact_inhibition: c.contact_inhibition,
             ambient_energy: c.ambient_energy,
             mutations_per_genome: c.mutations_per_genome,
         }
@@ -415,6 +452,14 @@ pub enum ClientMessage {
         predation: Option<bool>,
         predation_ratio: Option<f32>,
         predation_efficiency: Option<f32>,
+        adhesion: Option<bool>,
+        adhesion_strength: Option<f32>,
+        adhesion_base: Option<f32>,
+        adhesion_range: Option<f32>,
+        adhesion_repulsion: Option<f32>,
+        adhesion_polarity: Option<f32>,
+        cost_adhesion: Option<f32>,
+        contact_inhibition: Option<f32>,
         ambient_energy: Option<f32>,
         mutations_per_genome: Option<f32>,
     },

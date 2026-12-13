@@ -55,6 +55,16 @@ const PHYSICS_SPECS: Spec<NumericKey<Physics>>[] = [
   ["mutations_per_genome", "Mutations / genome", 0, 3, 0.05, 2],
 ];
 
+const ADHESION_KEYS = [
+  "adhesion_strength",
+  "adhesion_base",
+  "adhesion_range",
+  "adhesion_repulsion",
+  "adhesion_polarity",
+  "cost_adhesion",
+  "contact_inhibition",
+] as const;
+
 // Shown until the first telemetry arrives (RenderConfig / SimConfig defaults in sim-core).
 const DEFAULT_STYLE: RenderStyle = {
   mode: "stained_glass",
@@ -91,6 +101,14 @@ const DEFAULT_PHYSICS: Physics = {
   predation: false,
   predation_ratio: 1.5,
   predation_efficiency: 0.7,
+  adhesion: false,
+  adhesion_strength: 0.3,
+  adhesion_base: 0.25,
+  adhesion_range: 1.5,
+  adhesion_repulsion: 2,
+  adhesion_polarity: 1,
+  cost_adhesion: 0.0005,
+  contact_inhibition: 2,
   ambient_energy: 0.0035,
   mutations_per_genome: 0.6,
 };
@@ -153,6 +171,10 @@ export class Drawer {
 
   private readonly predation = new Toggle("Predation", false, (predation) =>
     this.setPhysics({ predation }));
+  private readonly adhesion = new Toggle("Contact adhesion", false, (adhesion) => {
+    this.setPhysics({ adhesion });
+    this.paintAdhesion();
+  });
   private readonly physicsSliders = new Map<NumericKey<Physics>, Slider>();
   private readonly sensor: Segmented<SensorFrame>;
   private readonly quality: Slider;
@@ -323,12 +345,27 @@ export class Drawer {
         h("p", { class: "note" }, "Energy applies to new pellets. Cells can eat other lineages on contact."),
         this.resetButton(),
       ),
+      this.section(
+        "Adhesion",
+        true,
+        this.adhesion.el,
+        this.physicsSlider(["adhesion_strength", "Strongest pull", 0, 2, 0.01, 2]),
+        this.physicsSlider(["adhesion_base", "Stickiness of every pair", -1, 1, 0.01, 2]),
+        this.physicsSlider(["adhesion_range", "Reach (cell diameters)", 1.1, 2, 0.01, 2]),
+        this.physicsSlider(["adhesion_repulsion", "Contact stiffness", 0.1, 8, 0.1, 1]),
+        this.physicsSlider(["adhesion_polarity", "Poles vs sides", 0, 1, 0.01, 2]),
+        this.physicsSlider(["cost_adhesion", "Energy cost", 0, 0.01, 0.0001, 4]),
+        this.physicsSlider(["contact_inhibition", "Contact inhibition", 0, 16, 0.1, 1]),
+        h("p", { class: "note" },
+          "Cells hold on to the neighbours they touch, as their networks decide. Takes the place of Lenia."),
+      ),
       this.world(),
       this.checkpointSection(),
       cinema,
       shortcuts(),
     );
     this.paintFeeding();
+    this.paintAdhesion();
     this.setLink("idle");
   }
 
@@ -413,6 +450,8 @@ export class Drawer {
     this.foodSpawn.sync(t.physics.food_spawn);
     this.paintFeeding();
     this.predation.sync(t.physics.predation);
+    this.adhesion.sync(t.physics.adhesion);
+    this.paintAdhesion();
     this.sensor.sync(t.physics.sensor_frame);
     for (const [key, slider] of this.physicsSliders) slider.sync(t.physics[key]);
 
@@ -657,6 +696,12 @@ export class Drawer {
     this.energyNote.hidden = !this.replaceEnergy.current;
     this.physicsSliders.get("ambient_energy")!.disabled = this.replaceEnergy.current;
     this.physicsSliders.get("oasis_power")!.disabled = this.replaceEnergy.current;
+  }
+
+  private paintAdhesion(): void {
+    const on = this.adhesion.current;
+    for (const key of ADHESION_KEYS) this.physicsSliders.get(key)!.el.hidden = !on;
+    this.physicsSliders.get("lenia_strength")!.disabled = on;
   }
 
   private paintField(): void {

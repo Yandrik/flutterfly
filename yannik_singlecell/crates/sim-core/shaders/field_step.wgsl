@@ -26,6 +26,8 @@ struct SimUniforms {
     epigenetic_asym_sigma: f32, lineage_drift_prob: f32, num_scan_blocks: u32, num_super_blocks: u32,
     quorum_km: f32, food_spawn_rate: f32, predation_ratio: f32, predation_efficiency: f32,
     food_energy_tenths: u32, replace_energy: u32, food_oasis_count: u32, food_background_rate: f32,
+    adhesion: u32, adhesion_strength: f32, adhesion_base: f32, adhesion_range: f32,
+    adhesion_repulsion: f32, adhesion_polarity: f32, cost_adhesion: f32, contact_inhibition: f32,
     food_oases: array<vec4<f32>, 8>,
 }
 

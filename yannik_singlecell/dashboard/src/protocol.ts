@@ -61,6 +61,15 @@ export interface Physics {
   predation: boolean;
   predation_ratio: number;
   predation_efficiency: number;
+  /** Cells stick by contact; takes the place of the Lenia pull. */
+  adhesion: boolean;
+  adhesion_strength: number;
+  adhesion_base: number;
+  adhesion_range: number;
+  adhesion_repulsion: number;
+  adhesion_polarity: number;
+  cost_adhesion: number;
+  contact_inhibition: number;
   ambient_energy: number;
   mutations_per_genome: number;
 }
@@ -279,7 +288,7 @@ export interface RangeSpec {
   label: string;
   group: string;
   kind: "linear" | "log" | "int" | "int_log" | "choice" | "chirality" | "scale";
-  requires?: "food" | "food_oases" | "predation";
+  requires?: "food" | "food_oases" | "predation" | "adhesion";
   options?: { value: ChoiceValue; label: string; weight: number }[];
   default: SearchRange;
   limits?: [number, number];

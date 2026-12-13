@@ -36,7 +36,7 @@ MIN_AMBIENT_WITHOUT_OASES = 0.004
 _INIT_MODES = ("uniform", "clonal", "genome_bank")
 _SENSOR_FRAMES = ("polarity", "cartesian")
 _FOOD_SPAWNS = ("uniform", "fixed", "moving", "relocating")
-_BOOL_FIELDS = frozenset({"food_particles", "replace_energy", "predation"})
+_BOOL_FIELDS = frozenset({"food_particles", "replace_energy", "predation", "adhesion"})
 _STRUCTURAL_FIELDS = frozenset({"grid_size", "target_pop", "max_cells", "initial_pop"})
 _MANAGED_FIELDS = frozenset({"preset_name", "seed"})
 _INT_FIELDS = frozenset(
@@ -113,6 +113,13 @@ _FLOAT_FIELDS = frozenset(
         "food_oasis_speed",
         "predation_ratio",
         "predation_efficiency",
+        "adhesion_strength",
+        "adhesion_base",
+        "adhesion_range",
+        "adhesion_repulsion",
+        "adhesion_polarity",
+        "cost_adhesion",
+        "contact_inhibition",
     }
 )
 _ENUM_FIELDS: dict[str, tuple[str, ...]] = {
@@ -134,7 +141,8 @@ class Param:
     decode: Callable[[float], object]
     encode: Callable[[object], float]
     discrete: bool = False
-    #: Only matters while pellets (`food`), pellet oases (`food_oases`) or `predation` are on.
+    #: Only matters while pellets (`food`), pellet oases (`food_oases`), `predation` or `adhesion`
+    #: are on.
     requires: str | None = None
     #: The range holds a single value, so mutations leave it alone.
     fixed: bool = False
@@ -361,6 +369,8 @@ def _active(param: Param, config: Mapping[str, object]) -> bool:
             return food and config.get("food_spawn", "uniform") != "uniform"
         case "predation":
             return bool(config.get("predation", False))
+        case "adhesion":
+            return bool(config.get("adhesion", False))
     return True
 
 

@@ -201,6 +201,8 @@ export class SearchRanges {
         return food && allowed("food_spawn").some((v) => v !== "uniform");
       case "predation":
         return allowed("predation").includes(true);
+      case "adhesion":
+        return allowed("adhesion").includes(true);
       default:
         return true;
     }
@@ -219,6 +221,11 @@ export class SearchRanges {
       return (this.current(spec) as ChoiceValue[]).length > 1
         ? "Each trial is drawn with or without predation."
         : "Select both to search with and without predation.";
+    }
+    if (spec.key === "adhesion") {
+      return (this.current(spec) as ChoiceValue[]).length > 1
+        ? "Each trial is drawn with contact adhesion or with Lenia."
+        : "On: cells stick by contact, and the Lenia and crowding levers move nothing.";
     }
     return "";
   }

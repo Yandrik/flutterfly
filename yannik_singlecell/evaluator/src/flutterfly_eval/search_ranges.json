@@ -1,5 +1,5 @@
 {
-  "_comment": "Every SimConfig lever a sweep searches, in Sobol dimension order (target_pop follows last). Read by search_space.py, validated by sim-server (sweep.rs) and drawn by the dashboard's Sweep tab. default: the range a sweep uses unless told otherwise. limits: the widest range anyone may choose. kind: linear | log | int | int_log | choice | chirality | scale. requires: food (pellets on), food_oases (pellets from oases), predation.",
+  "_comment": "Every SimConfig lever a sweep searches, in Sobol dimension order (target_pop follows last). Read by search_space.py, validated by sim-server (sweep.rs) and drawn by the dashboard's Sweep tab. default: the range a sweep uses unless told otherwise. limits: the widest range anyone may choose. kind: linear | log | int | int_log | choice | chirality | scale. requires: food (pellets on), food_oases (pellets from oases), predation, adhesion.",
   "params": [
     {"key": "init_mode", "label": "Initial population", "group": "World", "kind": "choice",
      "options": [{"value": "clonal", "label": "Clonal", "weight": 2}, {"value": "uniform", "label": "Uniform", "weight": 1}],
@@ -49,6 +49,14 @@
      "options": [{"value": false, "label": "Off", "weight": 1}, {"value": true, "label": "On", "weight": 1}],
      "default": [false]},
     {"key": "predation_ratio", "label": "Required energy ratio", "group": "Predation", "kind": "linear", "requires": "predation", "default": [1.2, 2.5], "limits": [1.01, 4], "digits": 2},
-    {"key": "predation_efficiency", "label": "Energy retained", "group": "Predation", "kind": "linear", "requires": "predation", "default": [0.4, 0.9], "limits": [0, 1], "digits": 2}
+    {"key": "predation_efficiency", "label": "Energy retained", "group": "Predation", "kind": "linear", "requires": "predation", "default": [0.4, 0.9], "limits": [0, 1], "digits": 2},
+    {"key": "adhesion", "label": "Contact adhesion", "group": "Adhesion", "kind": "choice",
+     "options": [{"value": false, "label": "Off", "weight": 1}, {"value": true, "label": "On", "weight": 1}],
+     "default": [false]},
+    {"key": "adhesion_strength", "label": "Strongest pull", "group": "Adhesion", "kind": "linear", "requires": "adhesion", "default": [0.15, 0.8], "limits": [0, 2], "digits": 2},
+    {"key": "adhesion_base", "label": "Stickiness of every pair", "group": "Adhesion", "kind": "linear", "requires": "adhesion", "default": [0, 0.6], "limits": [-1, 1], "digits": 2},
+    {"key": "adhesion_range", "label": "Reach (cell diameters)", "group": "Adhesion", "kind": "linear", "requires": "adhesion", "default": [1.3, 1.7], "limits": [1.1, 2], "digits": 2},
+    {"key": "adhesion_polarity", "label": "Poles vs sides", "group": "Adhesion", "kind": "linear", "requires": "adhesion", "default": [0.5, 1], "limits": [0, 1], "digits": 2},
+    {"key": "contact_inhibition", "label": "Contact inhibition", "group": "Adhesion", "kind": "linear", "requires": "adhesion", "default": [0.5, 4], "limits": [0, 16], "digits": 1}
   ]
 }

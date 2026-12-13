@@ -704,6 +704,14 @@ fn handle_client_command(
             predation,
             predation_ratio,
             predation_efficiency,
+            adhesion,
+            adhesion_strength,
+            adhesion_base,
+            adhesion_range,
+            adhesion_repulsion,
+            adhesion_polarity,
+            cost_adhesion,
+            contact_inhibition,
             ambient_energy,
             mutations_per_genome,
         } => {
@@ -760,6 +768,30 @@ fn handle_client_command(
             }
             if let Some(v) = predation_efficiency {
                 config.predation_efficiency = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = adhesion {
+                config.adhesion = v;
+            }
+            if let Some(v) = adhesion_strength {
+                config.adhesion_strength = v.clamp(0.0, 2.0);
+            }
+            if let Some(v) = adhesion_base {
+                config.adhesion_base = v.clamp(-1.0, 1.0);
+            }
+            if let Some(v) = adhesion_range {
+                config.adhesion_range = v.clamp(1.1, 2.0);
+            }
+            if let Some(v) = adhesion_repulsion {
+                config.adhesion_repulsion = v.clamp(0.1, 8.0);
+            }
+            if let Some(v) = adhesion_polarity {
+                config.adhesion_polarity = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = cost_adhesion {
+                config.cost_adhesion = v.clamp(0.0, 0.1);
+            }
+            if let Some(v) = contact_inhibition {
+                config.contact_inhibition = v.clamp(0.0, 16.0);
             }
             if let Some(v) = ambient_energy {
                 config.ambient_energy = v.clamp(0.0, 0.1);

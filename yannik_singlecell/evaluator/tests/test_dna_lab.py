@@ -60,7 +60,9 @@ def _random_bank(
 )
 def test_rnn_shape_matches_rust_sim_core(hidden, fan_in, expected_words, expected_ext):
     shape = RnnShape(hidden, fan_in)
-    assert shape.weight_words == expected_words
+    assert shape.core_weight_words == expected_words
+    # Contact inputs (2 words a neuron), adhesion outputs (4 x groups) and their biases.
+    assert shape.weight_words == expected_words + 2 * hidden + hidden + 1
     assert shape.hidden_ext_words == expected_ext
     rng = np.random.default_rng(hidden * 100 + fan_in)
     words = _random_words(shape, rng)
@@ -315,7 +317,8 @@ def test_particle_checkpoint_cell_offsets(tmp_path, version):
     cells = _cells_at([(20.5, 21.5, 30.0)])
     weights = np.zeros((len(cells), shape.weight_words), dtype="<u4")
     path = write_synthetic_checkpoint(
-        tmp_path / "particles.flf", cells=cells, weights_by_slot=weights, shape=shape, grid_size=64
+        tmp_path / "particles.flf", cells=cells, weights_by_slot=weights, shape=shape, grid_size=64,
+        format_version=3,
     )
     meta, body = _read_container(path, CHECKPOINT_MAGIC)
     meta["format_version"] = version
@@ -364,3 +367,53 @@ def test_harvest_with_body_bins_leaves_out_soup_inside_the_circle(tmp_path):
     )
     assert masked.matched_mask_cells == 20
     assert {e.lineage_id for e in masked.bank.entries} == {5}
+
+
+def test_files_from_before_adhesion_are_read_with_the_new_weights_at_zero(tmp_path):
+    from flutterfly_eval.dna_lab import GENOME_BANK_MAGIC, _write_container
+
+    shape = RnnShape(16, 8)
+    core = shape.core_weight_words
+    rng = np.random.default_rng(3)
+    cells = _cells_at([(20.5, 21.5, 30.0), (40.0, 41.0, 10.0)])
+    weights = np.stack([_random_words(shape, rng) for _ in cells])
+
+    paths = {
+        version: write_synthetic_checkpoint(
+            tmp_path / f"v{version}.flf", cells=cells, weights_by_slot=weights, shape=shape,
+            grid_size=64, format_version=version,
+        )
+        for version in (3, 6)
+    }
+    old, new = (load_checkpoint_cells(paths[v]).genome_words_for(np.arange(2)) for v in (3, 6))
+    assert paths[3].stat().st_size < paths[6].stat().st_size
+    np.testing.assert_array_equal(new, weights[:2])
+    np.testing.assert_array_equal(old[:, :core], weights[:2, :core])
+    assert old.shape == new.shape and not old[:, core:].any()
+    rnn = decode_weights(old[0], shape)
+    assert not rnn.x_in.any() and not rnn.x_out.any() and not rnn.x_b.any()
+    np.testing.assert_array_equal(encode_weights(rnn, shape), old[0])
+    # A bare old genome decodes the same way.
+    np.testing.assert_array_equal(decode_weights(weights[0, :core], shape).w_out, rnn.w_out)
+
+    table = np.concatenate([np.array([[1, 2, 3]], dtype="<u4"), weights[:1, :core]], axis=1)
+    meta = {"format_version": 3, "count": 1, "rnn_hidden": 16, "rnn_fan_in": 8}
+    bank = load_genome_bank(_write_container(tmp_path / "old.flgb", GENOME_BANK_MAGIC, meta, table.tobytes()))
+    np.testing.assert_array_equal(bank.entries[0].weights, old[0])
+    saved = load_genome_bank(save_genome_bank(tmp_path / "new.flgb", bank))
+    assert saved.meta["format_version"] == 4
+    np.testing.assert_array_equal(saved.entries[0].weights, old[0])
+
+
+def test_neuron_permutation_carries_the_adhesion_weights_along():
+    shape = RnnShape(8, 8)
+    rng = np.random.default_rng(11)
+    rnn = decode_weights(_random_words(shape, rng), shape)
+    perm = rng.permutation(shape.hidden)
+    moved = permute_rnn_neurons(rnn, perm, shape)
+    np.testing.assert_array_equal(moved.x_in, rnn.x_in[perm])
+    np.testing.assert_array_equal(moved.x_out, rnn.x_out[:, perm])
+    aligned, _, cost = align_rnn_hungarian(rnn, moved, shape)
+    assert cost == pytest.approx(0.0, abs=1e-6)
+    np.testing.assert_allclose(aligned.x_in, rnn.x_in, atol=1e-6)
+    np.testing.assert_allclose(aligned.x_out, rnn.x_out, atol=1e-6)

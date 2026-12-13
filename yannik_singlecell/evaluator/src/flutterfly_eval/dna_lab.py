@@ -38,12 +38,19 @@ from .lifeform import wrap_delta
 CHECKPOINT_MAGIC = b"FLF1"
 GENOME_BANK_MAGIC = b"FLGB"
 SPECIMEN_MAGIC = b"FLSP"
-FORMAT_VERSION = 3
+#: Genome banks and specimens. Since 4 a genome also holds the weights of the contact inputs and
+#: adhesion outputs; older files are read with those at zero, which is how such cells behave.
+FORMAT_VERSION = 4
+#: Checkpoints. Since 6 they hold the longer genomes and the adhesion values of every cell.
+CHECKPOINT_VERSION = 6
 ZSTD_LEVEL = 3
 MAX_META_LEN = 16 * 1024 * 1024
 
 RNN_INPUTS = 24
 RNN_OUTPUTS = 16
+#: Contact adhesion: inputs and outputs whose weights follow the genome as it was before.
+RNN_CONTACT_INPUTS = 8
+RNN_ADHESION_OUTPUTS = 4
 CELL_HIDDEN = 8
 MAX_RNN_HIDDEN = 256
 DEFAULT_FAN_IN = 32
@@ -239,6 +246,9 @@ class RnnShape:
         b_leak = b_h + self.groups
         w_out = b_leak + self.groups
         b_out = w_out + RNN_OUTPUTS * self.groups
+        core = b_out + RNN_OUTPUTS // 4
+        x_out = core + self.hidden * (RNN_CONTACT_INPUTS // 4)
+        x_b = x_out + RNN_ADHESION_OUTPUTS * self.groups
         return {
             "w_in": 0,
             "w_rec": w_rec,
@@ -246,12 +256,21 @@ class RnnShape:
             "b_leak": b_leak,
             "w_out": w_out,
             "b_out": b_out,
-            "total": b_out + RNN_OUTPUTS // 4,
+            "core": core,
+            "x_in": core,
+            "x_out": x_out,
+            "x_b": x_b,
+            "total": x_b + RNN_ADHESION_OUTPUTS // 4,
         }
 
     @property
     def weight_words(self) -> int:
         return self.offsets["total"]
+
+    @property
+    def core_weight_words(self) -> int:
+        """Words of a genome from before contact adhesion; the rest was appended."""
+        return self.offsets["core"]
 
     def sources(self, group: int) -> list[int]:
         """Exact mirror of `RnnShape::sources` in crates/sim-core/src/rnn.rs."""
@@ -321,13 +340,30 @@ class DecodedRnn:
     b_leak: np.ndarray  # (H,)
     w_out: np.ndarray  # (16, H)
     b_out: np.ndarray  # (16,)
+    x_in: np.ndarray  # (H, 8) contact inputs
+    x_out: np.ndarray  # (4, H) adhesion outputs
+    x_b: np.ndarray  # (4,)
+
+
+def upgrade_weights(words: np.ndarray, shape: RnnShape) -> np.ndarray:
+    """Genomes `(..., words)` in the current layout; ones from before adhesion get zeros appended."""
+    w = np.asarray(words, dtype="<u4")
+    if w.shape[-1] == shape.weight_words:
+        return w
+    if w.shape[-1] != shape.core_weight_words:
+        raise ValueError(
+            f"expected {shape.weight_words} or {shape.core_weight_words} weight words, got {w.shape}"
+        )
+    pad = np.zeros((*w.shape[:-1], shape.weight_words - shape.core_weight_words), dtype="<u4")
+    return np.concatenate([w, pad], axis=-1)
 
 
 def decode_weights(words: np.ndarray, shape: RnnShape) -> DecodedRnn:
-    """Unpacks `shape.weight_words` uint32 words into structured float32 RNN parameter arrays."""
+    """Unpacks the uint32 words of one genome into structured float32 RNN parameter arrays."""
     w = np.asarray(words, dtype="<u4")
-    if w.shape != (shape.weight_words,):
-        raise ValueError(f"expected {shape.weight_words} weight words, got {w.shape}")
+    if w.ndim != 1:
+        raise ValueError(f"expected one genome of {shape.weight_words} weight words, got {w.shape}")
+    w = np.ascontiguousarray(upgrade_weights(w, shape))
     raw = w.view(np.int8).astype(np.float32) / 127.0
     raw = np.clip(raw, -1.0, 1.0)
     off = shape.offsets
@@ -337,8 +373,14 @@ def decode_weights(words: np.ndarray, shape: RnnShape) -> DecodedRnn:
     b_h = raw[off["b_h"] * 4 : off["b_leak"] * 4].copy()
     b_leak = raw[off["b_leak"] * 4 : off["w_out"] * 4].copy()
     w_out = raw[off["w_out"] * 4 : off["b_out"] * 4].reshape(RNN_OUTPUTS, h).copy()
-    b_out = raw[off["b_out"] * 4 : off["total"] * 4].copy()
-    return DecodedRnn(w_in=w_in, w_rec=w_rec, b_h=b_h, b_leak=b_leak, w_out=w_out, b_out=b_out)
+    b_out = raw[off["b_out"] * 4 : off["core"] * 4].copy()
+    x_in = raw[off["x_in"] * 4 : off["x_out"] * 4].reshape(h, RNN_CONTACT_INPUTS).copy()
+    x_out = raw[off["x_out"] * 4 : off["x_b"] * 4].reshape(RNN_ADHESION_OUTPUTS, h).copy()
+    x_b = raw[off["x_b"] * 4 : off["total"] * 4].copy()
+    return DecodedRnn(
+        w_in=w_in, w_rec=w_rec, b_h=b_h, b_leak=b_leak, w_out=w_out, b_out=b_out,
+        x_in=x_in, x_out=x_out, x_b=x_b,
+    )
 
 
 def encode_weights(rnn: DecodedRnn, shape: RnnShape) -> np.ndarray:
@@ -350,6 +392,9 @@ def encode_weights(rnn: DecodedRnn, shape: RnnShape) -> np.ndarray:
         rnn.b_leak.reshape(-1),
         rnn.w_out.reshape(-1),
         rnn.b_out.reshape(-1),
+        rnn.x_in.reshape(-1),
+        rnn.x_out.reshape(-1),
+        rnn.x_b.reshape(-1),
     ]
     flat = np.concatenate(parts).astype(np.float32)
     q = np.clip(np.rint(flat * 127.0), -127, 127).astype(np.int8)
@@ -442,12 +487,10 @@ class GenomeBank:
     source_preset: str = "dna_lab"
     source_seed: int = 0
     source_tick: int = 0
-    format_version: int = FORMAT_VERSION
-
     @property
     def meta(self) -> dict:
         return {
-            "format_version": self.format_version,
+            "format_version": FORMAT_VERSION,
             "source_preset": self.source_preset,
             "source_seed": int(self.source_seed),
             "source_tick": int(self.source_tick),
@@ -466,7 +509,8 @@ def load_genome_bank(path: str | Path) -> GenomeBank:
         fan_in = hidden
     shape = RnnShape(hidden, fan_in)
     count = int(meta["count"])
-    words = shape.weight_words
+    version = int(meta.get("format_version", 1))
+    words = shape.weight_words if version >= FORMAT_VERSION else shape.core_weight_words
     rec_bytes = (3 + words) * 4
     expected_bytes = count * rec_bytes
     if len(body) != expected_bytes:
@@ -476,7 +520,7 @@ def load_genome_bank(path: str | Path) -> GenomeBank:
         GenomeRecord(
             traits_packed=(int(raw[i, 0]), int(raw[i, 1])),
             lineage_id=int(raw[i, 2]),
-            weights=raw[i, 3:].copy(),
+            weights=upgrade_weights(raw[i, 3:], shape).copy(),
         )
         for i in range(count)
     ]
@@ -486,7 +530,6 @@ def load_genome_bank(path: str | Path) -> GenomeBank:
         source_preset=str(meta.get("source_preset", "")),
         source_seed=int(meta.get("source_seed", 0)),
         source_tick=int(meta.get("source_tick", 0)),
-        format_version=int(meta.get("format_version", FORMAT_VERSION)),
     )
 
 
@@ -548,10 +591,13 @@ class CheckpointCells:
 
 
 def load_checkpoint_cells(path: str | Path) -> CheckpointCells:
-    """Parses a `.flf` checkpoint (v1–v5) in pure Python without launching `sim-server`."""
+    """Parses a `.flf` checkpoint (v1–v6) in pure Python without launching `sim-server`.
+
+    Genomes come back in the current layout whatever the file's age, see `upgrade_weights`.
+    """
     meta, body = _read_container(Path(path), CHECKPOINT_MAGIC)
     fmt_ver = int(meta.get("format_version", 1))
-    if not (1 <= fmt_ver <= 5):  # v4 adds a grazing count and a trailing food plane
+    if not (1 <= fmt_ver <= CHECKPOINT_VERSION):
         raise ValueError(f"{path}: unsupported checkpoint format_version {fmt_ver}")
 
     cfg = meta.get("config", {})
@@ -568,7 +614,10 @@ def load_checkpoint_cells(path: str | Path) -> CheckpointCells:
         raise ValueError(f"{path}: truncated checkpoint payload")
     (tick,) = struct.unpack_from("<I", body, off)
     off += 4
-    off += SIM_STATS_BYTES + (4 if fmt_ver >= 4 else 0)
+    # A grazing count follows the stats of files with a food plane: v4 and v5 always have one,
+    # later files when pellets are on.
+    food = cfg.get("food_particles", False) if fmt_ver >= CHECKPOINT_VERSION else fmt_ver >= 4
+    off += SIM_STATS_BYTES + (4 if food else 0)
 
     if fmt_ver == 1:
         n_cells, n_wlo, n_whi, *_ = struct.unpack_from("<7I", body, off)
@@ -577,15 +626,18 @@ def load_checkpoint_cells(path: str | Path) -> CheckpointCells:
     elif fmt_ver == 2:
         n_cells, n_wlo, n_whi, n_hext, *_ = struct.unpack_from("<8I", body, off)
         off += 8 * 4
-    else:
+    elif fmt_ver < CHECKPOINT_VERSION:
         n_cells, n_wlo, n_whi, n_hext, *_ = struct.unpack_from("<9I", body, off)
         off += 9 * 4
+    else:  # the adhesion values come last
+        n_cells, n_wlo, n_whi, n_hext, *_ = struct.unpack_from("<10I", body, off)
+        off += 10 * 4
 
     if n_cells != max_cells:
         raise ValueError(f"{path}: cells section length {n_cells} != max_cells {max_cells}")
     lo = (max_cells + 1) // 2
     hi = max_cells - lo
-    words = shape.weight_words
+    words = shape.weight_words if fmt_ver >= CHECKPOINT_VERSION else shape.core_weight_words
     expected_wlo, expected_whi = lo * words, hi * words
     expected_hext = max_cells * shape.hidden_ext_words
     if (n_wlo, n_whi, n_hext) != (expected_wlo, expected_whi, expected_hext):
@@ -607,6 +659,8 @@ def load_checkpoint_cells(path: str | Path) -> CheckpointCells:
     off += wlo_bytes
     weights_hi = np.frombuffer(body, dtype="<u4", count=n_whi, offset=off).reshape(words, hi).copy()
     off += whi_bytes
+    weights_lo = np.ascontiguousarray(upgrade_weights(weights_lo.T, shape).T)
+    weights_hi = np.ascontiguousarray(upgrade_weights(weights_hi.T, shape).T)
     if n_hext > 0:
         hidden_ext = (
             np.frombuffer(body, dtype="<u4", count=n_hext, offset=off)
@@ -972,13 +1026,16 @@ def merge_symbiotic_dna(
 
 
 def neuron_functional_descriptors(rnn: DecodedRnn) -> np.ndarray:
-    """Computes `(H, 42)` permutation-invariant functional descriptors `[W_in[i], W_out[:, i], b_h[i], b_leak[i]]`."""
+    """Computes `(H, 54)` permutation-invariant functional descriptors: what goes into neuron `i`
+    and what it drives, `[W_in[i], W_out[:, i], b_h[i], b_leak[i], X_in[i], X_out[:, i]]`."""
     return np.concatenate(
         [
             rnn.w_in,  # (H, 24)
             rnn.w_out.T,  # (H, 16)
             rnn.b_h[:, None],  # (H, 1)
             rnn.b_leak[:, None],  # (H, 1)
+            rnn.x_in,  # (H, 8)
+            rnn.x_out.T,  # (H, 4)
         ],
         axis=1,
     )
@@ -1001,6 +1058,9 @@ def permute_rnn_neurons(rnn: DecodedRnn, perm: np.ndarray, shape: RnnShape) -> D
         b_leak=b_leak,
         w_out=w_out,
         b_out=rnn.b_out.copy(),
+        x_in=rnn.x_in[p].copy(),
+        x_out=rnn.x_out[:, p].copy(),
+        x_b=rnn.x_b.copy(),
     )
 
 
@@ -1051,6 +1111,9 @@ def _mutate_decoded_rnn(
         b_leak=perturb(rnn.b_leak),
         w_out=perturb(rnn.w_out),
         b_out=perturb(rnn.b_out),
+        x_in=perturb(rnn.x_in),
+        x_out=perturb(rnn.x_out),
+        x_b=perturb(rnn.x_b),
     )
 
 
@@ -1090,6 +1153,9 @@ def crossover_genomes(
         b_leak = (1.0 - alpha) * rnn_a.b_leak + alpha * aligned_b.b_leak
         w_out = (1.0 - alpha) * rnn_a.w_out + alpha * aligned_b.w_out
         b_out = (1.0 - alpha) * rnn_a.b_out + alpha * aligned_b.b_out
+        x_in = (1.0 - alpha) * rnn_a.x_in + alpha * aligned_b.x_in
+        x_out = (1.0 - alpha) * rnn_a.x_out + alpha * aligned_b.x_out
+        x_b = (1.0 - alpha) * rnn_a.x_b + alpha * aligned_b.x_b
     else:
         # Whole-neuron crossover: each hidden neuron brings its full receptive field, recurrent
         # row, biases, and output projections cleanly from one aligned parent.
@@ -1101,8 +1167,14 @@ def crossover_genomes(
         # Blend output biases smoothly across aligned parents.
         b_mix = float(rng.uniform(0.3, 0.7))
         b_out = (1.0 - b_mix) * rnn_a.b_out + b_mix * aligned_b.b_out
+        x_in = np.where(take_b[:, None], aligned_b.x_in, rnn_a.x_in)
+        x_out = np.where(take_b[None, :], aligned_b.x_out, rnn_a.x_out)
+        x_b = (1.0 - b_mix) * rnn_a.x_b + b_mix * aligned_b.x_b
 
-    child_rnn = DecodedRnn(w_in=w_in, w_rec=w_rec, b_h=b_h, b_leak=b_leak, w_out=w_out, b_out=b_out)
+    child_rnn = DecodedRnn(
+        w_in=w_in, w_rec=w_rec, b_h=b_h, b_leak=b_leak, w_out=w_out, b_out=b_out,
+        x_in=x_in, x_out=x_out, x_b=x_b,
+    )
     child_rnn = _mutate_decoded_rnn(child_rnn, rng, mutation_rate, mutation_sigma_i8)
     child_words = encode_weights(child_rnn, shape)
 
@@ -1316,12 +1388,22 @@ def write_synthetic_checkpoint(
     seed: int = 42,
     preset_name: str = "synthetic",
     hidden_ext_by_slot: np.ndarray | None = None,
+    format_version: int = CHECKPOINT_VERSION,
 ) -> Path:
-    """Helper that writes a valid v3 `.flf` checkpoint matching `checkpoint.rs` for unit tests."""
+    """Helper that writes a `.flf` checkpoint laid out like `checkpoint.rs` does, for unit tests.
+
+    `format_version` 3 gives a file from before contact adhesion: genomes without the appended
+    weights and no adhesion values.
+    """
+    if format_version not in (3, CHECKPOINT_VERSION):
+        raise ValueError(f"cannot write checkpoint format_version {format_version}")
+    current = format_version == CHECKPOINT_VERSION
     max_cells = len(cells)
     words = shape.weight_words
     if weights_by_slot.shape != (max_cells, words):
         raise ValueError(f"weights_by_slot shape {weights_by_slot.shape} != {(max_cells, words)}")
+    if not current:
+        weights_by_slot = weights_by_slot[:, : shape.core_weight_words]
     lo = (max_cells + 1) // 2
     hi = max_cells - lo
     weights_lo = np.ascontiguousarray(weights_by_slot[:lo].T, dtype="<u4")
@@ -1348,9 +1430,10 @@ def write_synthetic_checkpoint(
         med,
         coarse,
         max_cells,
+        *([max_cells] if current else []),
     ]
     meta = {
-        "format_version": FORMAT_VERSION,
+        "format_version": format_version,
         "preset_name": preset_name,
         "seed": seed,
         "tick": tick,
@@ -1373,7 +1456,7 @@ def write_synthetic_checkpoint(
         [
             struct.pack("<I", tick),
             bytes(SIM_STATS_BYTES),
-            struct.pack("<9I", *lengths),
+            struct.pack(f"<{len(lengths)}I", *lengths),
             np.ascontiguousarray(cells, dtype=CELL_DTYPE).tobytes(),
             weights_lo.tobytes(),
             weights_hi.tobytes(),
@@ -1383,6 +1466,7 @@ def write_synthetic_checkpoint(
             bytes(med * 16),
             bytes(coarse * 16),
             bytes(max_cells * 4),
+            bytes(max_cells * 4 if current else 0),
         ]
     )
     return _write_container(Path(path), CHECKPOINT_MAGIC, meta, body)

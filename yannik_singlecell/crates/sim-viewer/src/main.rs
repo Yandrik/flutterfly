@@ -146,6 +146,8 @@ fn resolve_config_arg(spec: &str, seed_override: Option<u64>) -> Result<SimConfi
         "membrane" | "vesicles" | "membrane_vesicles_512" => SimConfig::membrane_vesicles_512(),
         "search" | "default" | "butterfly_search_512" => SimConfig::search_default(),
         "clonal" | "clonal_butterfly_512" => SimConfig::clonal_butterfly_512(),
+        "adhesion" | "adhesion_tissues" | "adhesion_tissues_512" => SimConfig::adhesion_tissues_512(),
+        "adhesion_colonies" | "adhesion_colonies_512" => SimConfig::adhesion_colonies_512(),
         "hero" | "hero_1m" | "hero_1m_1024" => SimConfig::hero_1m(),
         "dense" | "dense_2m" | "dense_hero_2m_1024" => SimConfig::dense_hero_2m(),
         "dense_3m" | "hero_3m" | "dense_hero_3m_1024" => SimConfig::dense_hero_3m(),
@@ -1007,6 +1009,14 @@ impl ViewerState {
                                     }
                                 });
                                 ui.horizontal(|ui| {
+                                    if ui.button("Adhesion tissues").clicked() {
+                                        reset_request = Some(SimConfig::adhesion_tissues_512());
+                                    }
+                                    if ui.button("Adhesion colonies").clicked() {
+                                        reset_request = Some(SimConfig::adhesion_colonies_512());
+                                    }
+                                });
+                                ui.horizontal(|ui| {
                                     if ui.button("Hero 1M").clicked() {
                                         reset_request = Some(SimConfig::hero_1m());
                                     }
@@ -1279,6 +1289,27 @@ impl ViewerState {
                                 self.last_stats.pellets_eaten, self.last_stats.kills_this_tick
                             ));
                         });
+
+                        egui::CollapsingHeader::new("Contact adhesion")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                config_dirty |= ui
+                                    .checkbox(&mut self.config.adhesion, "Cells stick by contact (replaces Lenia)")
+                                    .changed();
+                                let c = &mut self.config;
+                                for (value, range, text) in [
+                                    (&mut c.adhesion_strength, 0.0..=2.0, "Strongest pull"),
+                                    (&mut c.adhesion_base, -1.0..=1.0, "Stickiness of every pair"),
+                                    (&mut c.adhesion_range, 1.1..=2.0, "Reach (cell diameters)"),
+                                    (&mut c.adhesion_repulsion, 0.1..=8.0, "Contact stiffness"),
+                                    (&mut c.adhesion_polarity, 0.0..=1.0, "Poles vs sides"),
+                                    (&mut c.cost_adhesion, 0.0..=0.01, "Energy cost"),
+                                    (&mut c.contact_inhibition, 0.0..=16.0, "Contact inhibition"),
+                                ] {
+                                    config_dirty |=
+                                        ui.add(egui::Slider::new(value, range).text(text)).changed();
+                                }
+                            });
 
                         egui::CollapsingHeader::new("Fields, Oases & Metabolism")
                             .default_open(false)

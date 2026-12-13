@@ -6,8 +6,13 @@ use crate::config::{CameraState, FoodSpawn, RenderConfig, SimConfig};
 // Core Architectural Constants (must match WGSL shaders bit-for-bit)
 // ============================================================================
 
+/// Inputs and outputs of the core network. Their weights come first in every genome, laid out as
+/// they always were, so genomes from before contact adhesion are a prefix of today's.
 pub const RNN_INPUTS: u32 = 24;
 pub const RNN_OUTPUTS: u32 = 16;
+/// Contact senses and adhesion readouts; their weights follow the core block (see `rnn::Offsets`).
+pub const RNN_CONTACT_INPUTS: u32 = 8;
+pub const RNN_ADHESION_OUTPUTS: u32 = 4;
 /// Hidden activations stored inside `Cell`, which is also the smallest network. Larger networks
 /// keep the rest in a separate buffer; see `rnn::RnnShape` for the sizes that follow from it.
 pub const CELL_HIDDEN: u32 = 8;
@@ -251,11 +256,24 @@ pub struct SimUniforms {
     pub replace_energy: u32,
     pub food_oasis_count: u32,
     pub food_background_rate: f32,
+
+    // vec4 #19: contact adhesion (`adhesion` = 0 skips the contact pass)
+    pub adhesion: u32,
+    pub adhesion_strength: f32,
+    pub adhesion_base: f32,
+    pub adhesion_range: f32,
+
+    // vec4 #20: contact adhesion
+    pub adhesion_repulsion: f32,
+    pub adhesion_polarity: f32,
+    pub cost_adhesion: f32,
+    pub contact_inhibition: f32,
+
     /// Centre xy, inverse radius squared, and peak probability per empty texel.
     pub food_oases: [[f32; 4]; 8],
 }
 
-const _: () = assert!(std::mem::size_of::<SimUniforms>() == 27 * 16);
+const _: () = assert!(std::mem::size_of::<SimUniforms>() == 29 * 16);
 
 // Compute once per tick, independent of submission batches, rewind and GPU scheduling.
 // The compact quadratic profile integrates to pi*r²/3. Normalize to the uniform budget
@@ -400,6 +418,17 @@ impl SimUniforms {
             replace_energy: u32::from(cfg.replace_energy),
             food_oasis_count,
             food_background_rate: cfg.food_background_rate,
+
+            adhesion: u32::from(cfg.adhesion),
+            adhesion_strength: cfg.adhesion_strength,
+            adhesion_base: cfg.adhesion_base,
+            adhesion_range: cfg.adhesion_range,
+
+            adhesion_repulsion: cfg.adhesion_repulsion,
+            adhesion_polarity: cfg.adhesion_polarity,
+            cost_adhesion: cfg.cost_adhesion,
+            contact_inhibition: cfg.contact_inhibition,
+
             food_oases,
         }
     }

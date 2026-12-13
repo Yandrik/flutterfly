@@ -145,7 +145,29 @@ Choose 1–8 oases and a radius measured as a percentage of the world width. The
 - **Predation** lets a cell eat a touching cell with a different lineage ID if it has at least 1.5 times the prey’s energy. The winner keeps 70% by default, subject to the cell energy cap. Both values are adjustable. Identical lineage IDs are protected, but a daughter whose lineage ID has drifted can become prey.
 - The highest-energy eligible cell wins each meal, with stable cell IDs breaking ties. A cell targeted by a hunter cannot feed that tick. Contact is evaluated before movement. The counters show pellets eaten and kills on the last sampled tick. Kills also count as deaths.
 
-Rewind and checkpoints preserve feeding settings and pellets. Particle worlds use version 5 checkpoints. Version 4 pellets load at their old centres with their remaining energy intact. With particles off, checkpoints keep version 3. To benchmark all four combinations, run `cargo test --release -p sim-core --lib feeding_throughput -- --ignored --nocapture`.
+Rewind and checkpoints preserve feeding settings and pellets. Version 4 pellets load at their old centres with their remaining energy intact. To benchmark all four combinations, run `cargo test --release -p sim-core --lib feeding_throughput -- --ignored --nocapture`.
+
+#### Contact adhesion
+
+**Adhesion → Contact adhesion** in the dashboard (**Contact adhesion** in the native viewer) lets cells hold on to the neighbours they touch, as their networks decide. It takes the place of the Lenia pull and of the crowding wall: while it is on, `lenia_strength`, `crowd_max` and `crowd_repulsion` move nothing. The switch and its sliders apply live. Two presets start with it: `adhesion_tissues` (a crowded world where tissues of different kinds hold territories) and `adhesion_colonies` (solid colonies around drifting nutrient oases).
+
+```sh
+cargo run --release -p sim-server -- run --preset adhesion_tissues --ticks 12000 --out-dir /tmp/tissues --save-checkpoint
+```
+
+- Every cell shows three **adhesion values** and a **polarity bias**, four extra outputs of its network. What it shows follows what the network asks for slowly (a tenth of the way per tick), and a daughter starts with her mother's.
+- Two cells closer than **Reach** attract or repel with `Strongest pull × affinity`, where affinity is **Stickiness of every pair** plus the dot product of their adhesion values, kept within −1..1. Cells showing the same values stick; cells showing opposite ones part. The pull is in the units of the motor force, so a bond stronger than **Motor strength** holds a cell that swims away.
+- The polarity bias makes a cell stickier at its poles (positive) or its sides (negative). **Poles vs sides** scales how much.
+- Overlapping cells push apart with **Contact stiffness**. A cell that is held moves slowly: single cells swim, tissues creep.
+- **Contact inhibition** raises the energy a squeezed cell needs to divide, so tissues grow where they have room. **Energy cost** is paid per tick for the adhesion values a cell shows.
+- Cells sense their contacts through eight extra inputs: how crowded they are, the net grip, the direction towards their neighbours, the neighbours' mean adhesion values and how well their polarities align.
+- Hue shifts with the adhesion values, so tissues of different kinds have different colours.
+
+The network is the same in every world; with adhesion off, the extra inputs and outputs are idle and worlds run exactly as they did before. Checkpoints, genome banks and specimens from before adhesion load as they are: their genomes get the new weights at zero, so with adhesion switched on such cells all stick alike until mutation gives them something to do with it. Files written now are version 6 (checkpoints) and 4 (genome banks and specimens), which older builds cannot read.
+
+The contact pass costs about 13% of the tick rate (clonal preset, 45k cells, RTX 4090: 3,090 → 2,700 ticks/s; `cargo test --release -p sim-core --lib adhesion_throughput -- --ignored --nocapture`). Sweeps search it once **Contact adhesion** is set to On, or to both, under **Adhesion** in the Sweep tab (`--ranges '{"adhesion": [true]}'`).
+
+To watch the physics without evolution, `cargo run --release -p sim-core --example adhesion_demo -- sort /tmp/sort` writes checkpoints of two hand-made kinds of cells sorting out of a random mix, and `--example adhesion_stats -- world.flf` prints how the cells of a checkpoint sit and what they show.
 
 #### Field heatmap
 
