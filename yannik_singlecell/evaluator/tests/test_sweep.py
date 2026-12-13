@@ -99,7 +99,7 @@ class FakeSim:
 
     def run_trial(self, config_path, out_dir, *, gpu, ticks, eval_interval, macro_interval,
                   genome_bank, export_genome_bank, should_stop, keep_checkpoint_at=None,
-                  final_image_size=0):  # fmt: skip
+                  final_image_size=0, timeout=None):  # fmt: skip
         config = json.loads(config_path.read_text())
         self.mid_ticks.append(keep_checkpoint_at)
         with self.lock:

@@ -241,6 +241,8 @@ export interface SweepRequest {
   energy?: EnergySource;
   /** Search ranges that differ from the defaults of `search_ranges.json`. */
   ranges?: Record<string, SearchRange>;
+  /** Ticks per trial, instead of `fast`. */
+  ticks?: number;
   /** Hidden neurons per cell; none uses the network of the server's live worlds. */
   neurons?: number;
   /** Entries that keep their full checkpoints. */

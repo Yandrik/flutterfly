@@ -525,6 +525,8 @@ class Sweep:
             genome_bank=seed_bank,
             export_genome_bank=work / "genomes.flgb",
             keep_checkpoint_at=cfg.mid_tick,
+            # Long runs of big worlds take longer than the default limit made for 4000 ticks.
+            timeout=1800.0 * max(1.0, cfg.ticks / 4000),
             final_image_size=cfg.final_image_size,
             should_stop=lambda: self._stop.is_set() or gate(),
         )

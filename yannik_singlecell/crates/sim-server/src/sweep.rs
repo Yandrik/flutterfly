@@ -48,6 +48,9 @@ const DEFAULT_NEURONS: u32 = 8;
 const MAX_NEURONS: u32 = 256;
 /// Most full checkpoints a sweep may keep (about 45 MB each for the small default worlds).
 const MAX_KEPT_CHECKPOINTS: u32 = 10_000;
+/// Ticks per trial the dashboard allows.
+const MIN_TICKS: u32 = 600;
+const MAX_TICKS: u32 = 200_000;
 /// Largest final image of a trial.
 const MAX_FINAL_IMAGE: u32 = 8192;
 
@@ -121,6 +124,9 @@ pub struct SweepRequest {
     /// Search ranges replacing the defaults of `search_ranges.json`, checked against its limits.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ranges: BTreeMap<String, Value>,
+    /// Ticks per trial, instead of `fast`; none keeps the default (4000).
+    #[serde(default)]
+    pub ticks: Option<u32>,
     /// Hidden neurons per cell; none uses the network of this server's live worlds.
     #[serde(default)]
     pub neurons: Option<u32>,
@@ -213,6 +219,15 @@ fn validate_range(key: &str, value: &Value) -> Result<()> {
 
 fn one() -> u32 {
     1
+}
+
+/// Eval map and overview image intervals for a trial of `ticks`: as `--fast` for short trials,
+/// the defaults at 4000 ticks, and always about five overview images, which the novelty
+/// embedding compares.
+fn trial_intervals(ticks: u32) -> (u32, u32) {
+    let eval = if ticks < 2000 { 100 } else { 200 };
+    let overview = ((ticks as f64 / 5.0 / eval as f64).round() as u32).max(2) * eval;
+    (eval, overview)
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -398,6 +413,14 @@ mod tests {
     }
 
     #[test]
+    fn trial_intervals_match_the_presets() {
+        assert_eq!(trial_intervals(800), (100, 200));
+        assert_eq!(trial_intervals(4000), (200, 800));
+        assert_eq!(trial_intervals(20_000), (200, 4000));
+        assert_eq!(trial_intervals(600), (100, 200));
+    }
+
+    #[test]
     fn custom_world_sizes_are_checked() {
         let size = |grid, lo, hi, cap| WorldSize {
             grid_size: grid,
@@ -541,6 +564,13 @@ impl SweepManager {
         for (key, value) in &request.ranges {
             validate_range(key, value)?;
         }
+        if let Some(ticks) = request.ticks {
+            ensure!(!request.fast, "choose fast trials or a number of ticks, not both");
+            ensure!(
+                (MIN_TICKS..=MAX_TICKS).contains(&ticks),
+                "ticks must be within {MIN_TICKS}..{MAX_TICKS}"
+            );
+        }
         if let Some(n) = request.neurons {
             ensure!(
                 (8..=MAX_NEURONS).contains(&n) && n % 8 == 0,
@@ -622,6 +652,17 @@ impl SweepManager {
         ];
         if request.fast {
             args.push("--fast".into());
+        }
+        if let Some(ticks) = request.ticks {
+            let (eval, overview) = trial_intervals(ticks);
+            args.extend([
+                "--ticks".into(),
+                ticks.to_string(),
+                "--eval-interval".into(),
+                eval.to_string(),
+                "--macro-interval".into(),
+                overview.to_string(),
+            ]);
         }
         if let Some(world) = &request.world {
             args.push(format!("--{world}"));

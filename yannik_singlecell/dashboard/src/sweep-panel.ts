@@ -49,7 +49,8 @@ interface LaunchPrefs {
   trials: number;
   workers: number;
   world: string;
-  fast: boolean;
+  /** Older dashboards: the "Fast trials" toggle, now the ticks slider. */
+  fast?: boolean;
   pause: boolean;
   gpus: number[] | null;
 }
@@ -104,10 +105,9 @@ export class SweepPanel {
   private readonly world: WorldControls;
   private readonly fileInput = h("input", { type: "file", accept: ".json,application/json", hidden: true });
   private readonly gpuPills = h("div", { class: "segmented", role: "group", "aria-label": "Sweep GPUs" });
-  private readonly fast: Toggle;
   private readonly pause: Toggle;
   private readonly searchRanges = new SearchRanges();
-  private readonly output = new OutputControls();
+  private readonly output: OutputControls;
   private gpus: Set<number> | null;
 
   private readonly steerBox: HTMLFieldSetElement;
@@ -127,15 +127,14 @@ export class SweepPanel {
       trials: 300,
       workers: 1,
       world: "",
-      fast: false,
       pause: true,
       gpus: null,
     });
+    this.output = new OutputControls(prefs.fast === true);
     this.trials.valueAsNumber = prefs.trials;
     this.workers.valueAsNumber = prefs.workers;
     this.world = new WorldControls(prefs.world);
     this.gpus = prefs.gpus ? new Set(prefs.gpus) : null;
-    this.fast = new Toggle("Fast trials (800 ticks)", prefs.fast, () => this.saveLaunch());
     this.pause = new Toggle("Pause live worlds on those GPUs", prefs.pause, () => this.saveLaunch());
     for (const el of [this.trials, this.workers]) {
       el.addEventListener("change", () => this.saveLaunch());
@@ -150,9 +149,8 @@ export class SweepPanel {
       h("div", { class: "row" }, field("Trials", this.trials), field("Workers per GPU", this.workers)),
       h("div", { class: "field" }, h("span", { class: "field-label" }, "GPUs"), this.gpuPills),
       this.world.el,
-      this.fast.el,
       this.pause.el,
-      h("h4", {}, "Network and saved results"),
+      h("h4", {}, "Trials, network and saved results"),
       this.output.el,
       this.searchRanges.el,
       this.settingsButtons(),
@@ -405,7 +403,7 @@ export class SweepPanel {
       trials: Math.round(this.trials.valueAsNumber),
       gpus,
       workers_per_gpu: Math.round(this.workers.valueAsNumber),
-      fast: this.fast.current,
+      fast: false,
       ...this.world.request(),
       pause_live: this.pause.current,
       ...this.searchRanges.request(),
@@ -453,7 +451,7 @@ export class SweepPanel {
   // --- Settings files ---------------------------------------------------------------------------
 
   private settingsButtons(): HTMLElement {
-    const exportButton = h("button", { type: "button", title: "Save energy source, search ranges, world size, network and saved results as a JSON file" }, "Export Settings");
+    const exportButton = h("button", { type: "button", title: "Save energy source, search ranges, world size, trial length, network and saved results as a JSON file" }, "Export Settings");
     const importButton = h("button", { type: "button", title: "Load settings from an exported JSON file" }, "Import Settings");
     exportButton.addEventListener("click", () => this.exportSettings());
     importButton.addEventListener("click", () => this.fileInput.click());
@@ -514,7 +512,6 @@ export class SweepPanel {
       trials: this.trials.valueAsNumber || 300,
       workers: this.workers.valueAsNumber || 1,
       world: "",
-      fast: this.fast.current,
       pause: this.pause.current,
       gpus: this.gpus ? [...this.gpus] : null,
     };
