@@ -127,6 +127,11 @@ export class ForkController {
   private readonly previewTitle = h("p", { class: "fork-preview" });
   private readonly previewDetail = h("p", { class: "note fork-detail" });
   private readonly goButton = h("button", { type: "button", class: "primary" }, "Fork & Play");
+  private readonly randomButton = h(
+    "button",
+    { type: "button", title: "Pick a random kind and size of change for this cell, as random-tries does" },
+    "Random change",
+  );
   private readonly kind: Segmented<Kind>;
   private readonly kindButtons: Map<Kind, HTMLButtonElement> = new Map();
 
@@ -157,10 +162,12 @@ export class ForkController {
     const cancel = h("button", { type: "button" }, "Cancel");
     cancel.addEventListener("click", () => this.cancel());
     this.goButton.addEventListener("click", () => this.create());
+    this.randomButton.addEventListener("click", () => this.randomize());
     this.body.append(
       this.cellLine,
       this.kind.el,
       this.params,
+      h("div", { class: "row" }, this.randomButton),
       h("div", { class: "fork-preview-box" }, this.previewTitle, this.previewDetail),
       h("div", { class: "row" }, cancel, this.goButton),
     );
@@ -306,6 +313,7 @@ export class ForkController {
 
   private showPanel(): void {
     this.panel.hidden = false;
+    this.randomButton.disabled = !this.target;
     this.endMenu.hidden = true;
     this.paintHeader();
     this.paintParams();
@@ -488,11 +496,54 @@ export class ForkController {
   }
 
   private changed(): void {
+    this.randomButton.disabled = !this.target;
     this.previewOk = false;
     this.goButton.disabled = true;
     if (!this.target) return;
     setText(this.previewDetail, "Working out the change…");
     this.preview();
+  }
+
+  /**
+   * Fills the form with a random change for the chosen cell, with the sizes `random-tries` uses
+   * (log-uniform, from imperceptible to large). Moves are left out: a nudge covers up to a diameter.
+   */
+  private randomize(): void {
+    if (!this.target) return;
+    const f = this.form;
+    const kinds: Kind[] = ["nudge", "rotate", "mutate_weight", "kill", "clone"];
+    if (this.telemetry?.physics.adhesion) kinds.push("mutate_adhesion");
+    const kind = pick(kinds);
+    const direction = Math.floor(Math.random() * 360);
+    switch (kind) {
+      case "nudge":
+        f.nudgePercent = significant(logUniform(0.1, 100));
+        f.nudgeAngle = direction;
+        break;
+      case "rotate":
+        f.degrees = Math.round(logUniform(0.1, 30) * 100) / 100 * sign();
+        break;
+      case "mutate_weight":
+        f.weightChoice = "random";
+        f.weightSeed = Math.floor(Math.random() * 2 ** 32);
+        f.weightDelta = smallDelta();
+        break;
+      case "mutate_adhesion":
+        f.channel = pick([0, 1, 2, 3] as const);
+        f.adhesionDelta = smallDelta();
+        break;
+      case "clone": {
+        const a = (direction * Math.PI) / 180;
+        f.cloneDx = Math.round(Math.cos(a) * 1000) / 1000;
+        f.cloneDy = Math.round(Math.sin(a) * 1000) / 1000;
+        break;
+      }
+      default:
+        break;
+    }
+    f.kind = kind;
+    // Repaints the parameters and previews the change.
+    this.kind.commit(kind);
   }
 
   private requestPreview(): void {
@@ -729,6 +780,28 @@ function numberField(
 
 function note(text: string): HTMLElement {
   return h("p", { class: "note" }, text);
+}
+
+function pick<T>(options: readonly T[]): T {
+  return options[Math.floor(Math.random() * options.length)]!;
+}
+
+function logUniform(lo: number, hi: number): number {
+  return lo * (hi / lo) ** Math.random();
+}
+
+function sign(): number {
+  return Math.random() < 0.5 ? 1 : -1;
+}
+
+/** ±1 to ±8, as random-tries changes weights. */
+function smallDelta(): number {
+  return (1 + Math.floor(Math.random() * 8)) * sign();
+}
+
+/** Three significant digits. */
+function significant(v: number): number {
+  return Number(v.toPrecision(3));
 }
 
 function round(v: number): number {
