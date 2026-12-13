@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -133,6 +133,70 @@ pub struct RenderVideoArgs {
     pub x264_preset: String,
 }
 
+/// An `ffmpeg` process turning sRGB RGBA frames into an H.264 BT.709 MP4.
+pub struct Mp4Encoder {
+    child: Child,
+    stdin: Option<ChildStdin>,
+}
+
+impl Mp4Encoder {
+    /// Both sides of `size` must be even.
+    pub fn start(
+        output: &Path,
+        (width, height): (u32, u32),
+        fps: u32,
+        crf: u32,
+        x264_preset: &str,
+    ) -> Result<Self> {
+        let mut child = Command::new("ffmpeg")
+            .args(["-y", "-nostdin", "-loglevel", "error"])
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba"])
+            .args(["-s", &format!("{width}x{height}"), "-r", &fps.to_string(), "-i", "-"])
+            // Without the explicit matrix, ffmpeg converts with BT.601 and players show shifted colours.
+            .args(["-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"])
+            .args(["-color_range", "tv", "-crf", &crf.to_string(), "-preset", x264_preset])
+            .args(["-movflags", "+faststart", "-f", "mp4"])
+            .arg(output)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("Failed to start ffmpeg (is it installed and on PATH?)")?;
+        let stdin = child.stdin.take();
+        Ok(Self { child, stdin })
+    }
+
+    pub fn write(&mut self, rgba: &[u8]) -> Result<()> {
+        let stdin = self.stdin.as_mut().context("ffmpeg has already finished")?;
+        if let Err(e) = stdin.write_all(rgba) {
+            // ffmpeg quit early; its own message says why.
+            self.finish()?;
+            return Err(e).context("Failed to pass a frame to ffmpeg");
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> Result<()> {
+        drop(self.stdin.take());
+        let mut errors = String::new();
+        if let Some(mut stderr) = self.child.stderr.take() {
+            let _ = stderr.read_to_string(&mut errors);
+        }
+        let status = self.child.wait().context("Failed waiting for ffmpeg")?;
+        anyhow::ensure!(status.success(), "ffmpeg failed ({status}): {}", errors.trim());
+        Ok(())
+    }
+}
+
+impl Drop for Mp4Encoder {
+    fn drop(&mut self) {
+        // Only does something when the video was abandoned half way.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// Smoothly refine tracked `(cx, cy)` toward the local density center-of-mass within `search_radius`
 /// world texels (toroidally wrapped) using the 256x256 GPU eval map.
 fn track_local_centroid(
@@ -184,6 +248,25 @@ fn track_local_centroid(
     } else {
         Ok((cx, cy))
     }
+}
+
+/// Moves `(cx, cy)` a quarter of the way to the organism around it, so the camera glides.
+pub fn follow_organism(
+    eval_extractor: &mut EvalMapExtractor,
+    engine: &SimEngine,
+    (cx, cy): (f32, f32),
+    zoom: f32,
+) -> (f32, f32) {
+    let g = engine.config().grid_size as f32;
+    let search_r = (g / zoom.max(2.0) * 0.45).clamp(18.0, 96.0);
+    let Ok((nx, ny)) = track_local_centroid(eval_extractor, engine, cx, cy, search_r) else {
+        return (cx, cy);
+    };
+    let mut dx = nx - cx;
+    dx -= g * (dx / g).round();
+    let mut dy = ny - cy;
+    dy -= g * (dy / g).round();
+    ((cx + 0.25 * dx).rem_euclid(g), (cy + 0.25 * dy).rem_euclid(g))
 }
 
 /// Export an H.264 BT.709 MP4 video via `ffmpeg` using optional 2x supersampling,
@@ -246,51 +329,13 @@ pub fn export_video(args: RenderVideoArgs) -> Result<()> {
         }
     }
 
-    let size_arg = format!("{}x{}", args.width, args.height);
-    let fps_arg = args.fps.to_string();
-    let crf_arg = args.crf.to_string();
-
-    let mut child = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-s",
-            &size_arg,
-            "-r",
-            &fps_arg,
-            "-i",
-            "-",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-crf",
-            &crf_arg,
-            "-preset",
-            &args.x264_preset,
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(&args.output)
-        .stdin(Stdio::piped())
-        .spawn()
-        .context("Failed to spawn ffmpeg (is ffmpeg installed on PATH?)")?;
-
-    let mut stdin = child
-        .stdin
-        .take()
-        .context("Failed to open ffmpeg stdin pipe")?;
+    let mut encoder = Mp4Encoder::start(
+        &args.output,
+        (args.width, args.height),
+        args.fps,
+        args.crf,
+        &args.x264_preset,
+    )?;
 
     let g_f32 = grid_size as f32;
     let mut tracked_cx = args.cx.unwrap_or(g_f32 * 0.5).rem_euclid(g_f32);
@@ -330,16 +375,8 @@ pub fn export_video(args: RenderVideoArgs) -> Result<()> {
         };
 
         if let Some(ext) = eval_extractor.as_mut() {
-            let search_r = (g_f32 / camera.zoom.max(2.0) * 0.45).clamp(18.0, 96.0);
-            if let Ok((nx, ny)) = track_local_centroid(ext, &engine, tracked_cx, tracked_cy, search_r)
-            {
-                let mut dx = nx - tracked_cx;
-                dx -= g_f32 * (dx / g_f32).round();
-                let mut dy = ny - tracked_cy;
-                dy -= g_f32 * (dy / g_f32).round();
-                tracked_cx = (tracked_cx + 0.25 * dx).rem_euclid(g_f32);
-                tracked_cy = (tracked_cy + 0.25 * dy).rem_euclid(g_f32);
-            }
+            let target = (tracked_cx, tracked_cy);
+            (tracked_cx, tracked_cy) = follow_organism(ext, &engine, target, camera.zoom);
             camera.cx = tracked_cx;
             camera.cy = tracked_cy;
         }
@@ -350,14 +387,9 @@ pub fn export_video(args: RenderVideoArgs) -> Result<()> {
         } else {
             renderer.render_to_rgba8(&res, &camera, &render_cfg, args.width, args.height)?
         };
-        stdin
-            .write_all(&rgba)
-            .context("Failed writing RGBA frame to ffmpeg stdin")?;
+        encoder.write(&rgba)?;
     }
-
-    drop(stdin);
-    let status = child.wait().context("Failed waiting on ffmpeg process")?;
-    anyhow::ensure!(status.success(), "ffmpeg exited with status {status}");
+    encoder.finish()?;
 
     info!(
         output = ?args.output,
@@ -551,6 +583,19 @@ pub struct HeadlessRunArgs {
     pub export_genome_bank: Option<PathBuf>,
     pub export_genome_count: usize,
     pub early_stop_pop_frac: f32,
+    /// Also keep a checkpoint of this tick as `mid_tNNNNNN.flf` (sweeps: part-way through a run).
+    pub keep_checkpoint_at: Option<u32>,
+    /// Edge of a square `final_hires.jpg` of the whole world at the end of the run (0 = none).
+    pub final_image_size: u32,
+}
+
+/// The high-resolution image `final_image_size` asks for.
+const FINAL_IMAGE: &str = "final_hires.jpg";
+const FINAL_JPEG_QUALITY: u8 = 88;
+
+/// Name of the checkpoint `--keep-checkpoint-at` keeps.
+pub fn mid_checkpoint_name(tick: u32) -> String {
+    format!("mid_t{tick:06}.flf")
 }
 
 // A partial last interval also produces a snapshot at the requested final tick.
@@ -593,8 +638,17 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
         info!(bank = ?bank_path, seeded, "Seeded trial from genome bank");
     }
 
+    // Sweeps and checkpoint regeneration both request rolling checkpoints.
+    if args.keep_last_checkpoints > 0 {
+        std::fs::write(
+            args.out_dir.join("initial_state_hash.txt"),
+            blake3::Hash::from_bytes(engine.compute_state_hash()).to_hex().as_str(),
+        )?;
+    }
+
     let mut eval_extractor = EvalMapExtractor::new(gpu.device.clone(), gpu.queue.clone())?;
-    let need_renderer = args.save_preview_png || args.macro_interval > 0;
+    let need_renderer =
+        args.save_preview_png || args.macro_interval > 0 || args.final_image_size > 0;
     let mut renderer = if need_renderer {
         Some(SimRenderer::new(
             gpu.device.clone(),
@@ -625,6 +679,8 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
     let mut next_macro = if macro_iv > 0 { macro_iv } else { u32::MAX };
     let mut writer = None;
     let mut rolling_ckpts: VecDeque<PathBuf> = VecDeque::new();
+    let keep_at = args.keep_checkpoint_at.filter(|&t| t > 0 && t < args.ticks);
+    let mut next_keep = keep_at.unwrap_or(u32::MAX);
     let mut early_stopped_reason: Option<String> = None;
 
     let macro_cam = CameraState::centered(cfg.grid_size);
@@ -632,7 +688,7 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
 
     while engine.tick() < args.ticks {
         let cur = engine.tick();
-        let next_stop = args.ticks.min(next_eval).min(next_macro);
+        let next_stop = args.ticks.min(next_eval).min(next_macro).min(next_keep);
         let mut step_rem = next_stop.saturating_sub(cur);
         while step_rem > 0 {
             let batch = step_rem.min(64);
@@ -641,6 +697,16 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
         }
         gpu.device.poll(wgpu::Maintain::Wait);
         let tick = engine.tick();
+
+        if tick >= next_keep {
+            // Written next to the simulation like the tail checkpoints; one state in memory at most.
+            finish_snapshot(&mut writer)?;
+            let path = args.out_dir.join(mid_checkpoint_name(tick));
+            let write =
+                sim_core::checkpoint::capture_checkpoint(&engine, &gpu.info.name, &render_hash);
+            writer = Some(std::thread::spawn(move || write(&path).map(|_| ())));
+            next_keep = u32::MAX;
+        }
 
         if tick >= next_eval || tick == args.ticks {
             let eval_map = eval_extractor.extract(&engine)?;
@@ -726,6 +792,17 @@ pub fn run_headless_trial(args: HeadlessRunArgs) -> Result<()> {
                 let res = engine.resources();
                 ren.save_png(&res, &macro_cam, &macro_rcfg, 768, 768, &final_macro)?;
             }
+        }
+    }
+
+    if args.final_image_size > 0 && early_stopped_reason.is_none() {
+        if let Some(ren) = renderer.as_mut() {
+            let res = engine.resources();
+            let size = args.final_image_size;
+            let rgba = ren.render_to_rgba8(&res, &macro_cam, &macro_rcfg, size, size)?;
+            // A JPEG: a 4K PNG of a busy world is near 40 MB, this a fifth of that.
+            let jpeg = crate::jpeg::encode_rgba(&rgba, size as u16, size as u16, FINAL_JPEG_QUALITY)?;
+            std::fs::write(args.out_dir.join(FINAL_IMAGE), jpeg)?;
         }
     }
 

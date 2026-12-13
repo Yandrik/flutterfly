@@ -1,3 +1,5 @@
+> Historical v0.18–0.20 environment documentation. For current entropy randomization, genome protection, and development metrics, see [v0.25 Exploration](EXPLORATION_v025.md). Seeded shuffle controls described below have been retired.
+
 # FLUTTER v0.18 — Environment Lab
 
 ## Scope and provenance

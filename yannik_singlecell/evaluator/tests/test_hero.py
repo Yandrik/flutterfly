@@ -60,6 +60,7 @@ class FakeSim:
         config = json.loads(config_path.read_text())
         self.calls.append(("run", config, ticks, genome_bank))
         out_dir.mkdir(parents=True)
+        (out_dir / "initial_state_hash.txt").write_text("a" * 64)
         exact = genome_bank == self.exact_bank
         em = world(blob(100, 100), ticks, field_gini=0.5 if exact else 0.6)
         (out_dir / f"eval_t{ticks:06}.flm").write_bytes(em.to_bytes())
@@ -373,3 +374,31 @@ def test_cli_breed_hero(tmp_path, monkeypatch, recorder, capsys):
     assert sim.names()[3:] == ["export", "breed"]
     assert cli.main([*command, "--exp-id", "nope"]) == 1
     assert "no entry nope" in capsys.readouterr().err
+
+
+def test_recorded_founders_override_parent_and_never_fall_back(tmp_path):
+    child = row(
+        2, stored=False, parent_exp_id="exp-00001", used_founder_bank=True,
+        initial_state_hash="a" * 64,
+    )
+    archive = write_archive(tmp_path / "a", child)
+    bank = archive / "runs" / child["exp_id"] / "founders.flgb"
+    parent = archive / "runs" / "exp-00001" / "genomes.flgb"
+    parent.parent.mkdir(parents=True)
+    parent.write_bytes(b"parent")
+    assert H.genome_bank_candidates(archive, child | {"used_founder_bank": False}) == [None]
+    sim = FakeSim(exact_bank=bank)
+    with pytest.raises(FileNotFoundError, match="founders.flgb"):
+        H.run_breed_hero(archive, tmp_path / "ckpt", tmp_path / "out", sim)
+    assert not sim.calls
+    bank.parent.mkdir()
+    bank.write_bytes(b"merged")
+    assert H.run_breed_hero(archive, tmp_path / "ckpt", tmp_path / "out", sim).regenerated
+    assert sim.calls[0][3] == bank
+
+
+def test_regeneration_rejects_mismatched_initial_state(tmp_path):
+    archive = write_archive(tmp_path / "a", row(1, stored=False, initial_state_hash="b" * 64))
+    with pytest.raises(SimError, match="tick-zero"):
+        H.run_breed_hero(archive, tmp_path / "ckpt", tmp_path / "out", FakeSim())
+    assert not (tmp_path / "ckpt").exists()

@@ -8,7 +8,7 @@ WebGPU neural-field artificial life simulator, multi-GPU live streaming server &
 - **GPU** with Vulkan (Linux/Windows), Metal (macOS), or DX12 (Windows)
 - **Node.js + `pnpm`** (for building `dashboard/`)
 - **`uv` + Python 3.12** (optional, for automated discovery sweeps in `evaluator/`)
-- **`ffmpeg`** (optional, for `sim-server render` / `breed-hero` MP4 video export)
+- **`ffmpeg`** (optional, for videos from the dashboard, `sim-server render` and `breed-hero`)
 
 ## Quick Start
 
@@ -78,7 +78,7 @@ Built-in presets:
 
 #### Neurons per cell
 
-Every cell runs its own recurrent network with 8 hidden neurons by default. The dashboard has a slider for it under **World**, applied on the next launch. `serve` and `run` take `--rnn-hidden N` (a multiple of 8, up to 64); JSON presets and sweeps (`--set rnn_hidden=32`) use the same name:
+Every cell runs its own recurrent network with 8 hidden neurons by default. The dashboard has a slider for it under **World**, applied on the next launch. `serve` and `run` take `--rnn-hidden N` (a multiple of 8, up to 256); JSON presets and sweeps (`--set rnn_hidden=32`) use the same name:
 
 ```sh
 ./start_flutterfly.sh --neurons 32   # --rnn-hidden 32, with ./archive-n32 and ./checkpoints-n32
@@ -100,6 +100,74 @@ Measured with the `search` preset (250k target population) on an RTX 4090:
 | 64 with `--dense` | 6,800 | ~260 |
 
 Genomes are stored in two buffers of at most 2 GiB each, which limits the 1M preset to 48 neurons (40 with `--dense`).
+
+#### Live stream
+
+**Stream** sets the picture: 16:9 (default) or square, 720p to 4K, up to 60 fps. At zoom 1 the world's height fits the picture. The world wraps around, so a 16:9 picture repeats it seamlessly to the sides; from zoom 1.78 on nothing repeats. Like the camera, these settings apply to everyone watching that GPU.
+
+Frames are JPEGs, so detail costs bandwidth: a busy world at quality 88 takes about 45 MB/s at 1080p30 and 145 MB/s at 1440p60. Over Wi-Fi or a VPN, choose 720p or 15 fps. An RTX 4090 with a 32-thread CPU keeps up with 1440p60 and 4K30.
+
+#### Videos from the dashboard
+
+**Video → Render Video** renders the current view and look offline as a 2x supersampled 16:9 H.264 MP4 (1080p, 1440p or 4K) while the live world carries on. It needs `ffmpeg`.
+
+- **From**: *Now* continues from a snapshot of the live world. *Start of run* replays it from tick 0, from the checkpoint it was loaded from, or from where a bred world began. Physics changes made during the run are not replayed.
+- **Ticks per frame** sets the speed: 1 at 60 fps is close to the default live speed of 64 steps/s.
+- **Video quality**: for a busy world at 1080p60, *Compact* takes about 60 Mbit/s, *High* 95 and *Master* 155; 4K takes about 3.5 times as much.
+- **Follow organism** keeps the organism at the centre of the view in the picture.
+
+Videos are rendered one after another and stay in `./videos` (`--videos-dir`), where the dashboard lists them for download until you delete them.
+
+#### Rewind in the dashboard and native viewer
+
+Click **Rewind** or press `,` to pause at the previous snapshot. Use `.` to advance one tick or Space to resume. For example, from tick 1100 two rewinds take you to 1024 and then 512. Rewind restores the physics settings and keeps the current camera. Going back discards newer snapshots. On the dashboard this changes the shared world for everyone watching that GPU.
+
+Recording starts at the initial or loaded tick and repeats every 512 ticks. One frozen GPU copy is immediately usable while the engine transfers up to 8 MiB per frame or server iteration into a rolling RAM history. If a transfer is still busy at the next boundary, the engine skips that snapshot. Resets, checkpoint loads and compute shader changes clear the history. Headless runs, sweeps and video exports do not record it.
+
+History uses up to 4 GiB of RAM per live world, allocated as needed. The default 8-neuron clonal world uses about 47 MiB per snapshot with 3 MiB of staging. Clonal with 32 neurons fits 20 snapshots and Hero 1M with 8 neurons fits 6. Worlds that fit only one snapshot keep just the latest GPU copy. Rewind is unavailable if one snapshot exceeds 4 GiB or the device buffer limit.
+
+#### Feeding experiments
+
+Open **Feeding** in the dashboard or native viewer. For a pellet-only world, turn on **Food particles** and **Replace field energy**, then choose a **Pellet distribution**. Changes apply live.
+
+**Replace field energy** clears dissolved nutrients before cells feed on the next tick. It stops ambient replenishment, nutrient oases, pellet leakage and energy recovery from dead cells. The food heatmap and nutrient gradient are then zero. Cells keep their stored energy, pay normal costs and can still eat pellets or prey. The switch is independent of particle spawning, so turning both food sources off can starve the world. Switching replacement off lets the field refill with its previous supply settings.
+
+- **Uniform** (default) rolls the spawn chance independently for each empty food texel.
+- **Background / tick** adds a uniform spawn chance across the whole world in all three oasis modes, even while an oasis fades. It defaults to 0.00002 per empty texel per tick (about five pellets per tick in an empty 512×512 world). Set it to zero to restrict new pellets to oases.
+- **Fixed oases** keep producing pellets in the same regions indefinitely.
+- **Moving oases** travel at the selected speed in texels per tick and wrap around the world.
+- **Fade and relocate** keeps each oasis in place for two thirds of its lifetime, then gradually reduces spawning to zero and picks a new location. Relocations are staggered. Pellets already on the ground stay behind.
+
+Choose 1–8 oases and a radius measured as a percentage of the world width. The default is four oases with a 12% radius. The oasis contribution is strongest at the centre and stops at the edge. The simulator concentrates the uniform spawn budget into those regions, so shrinking them increases local abundance. Crowding, probability saturation and fading can reduce the actual number of spawns. The seed and tick determine locations, including after rewind and checkpoint reload.
+
+- **Food particles** spawn at random positions within empty food texels (base probability 0.002 per tick). The small gray pellets repel each other gently and exchange a weaker push with nearby cells. They can drift across the world seam.
+- **Energy per pellet** sets the nutrition of new pellets from 0.1 to 5.0 in steps of 0.1 (default 1.5). Each pellet decays over 128 ticks. Its lost energy enters the nutrient field only when that field is enabled. Contact gives one cell the remainder, bypassing quorum metabolism. Set both spawn rates to zero in oasis modes to let existing pellets decay or get eaten without replacement. Switching particles off clears them immediately.
+- **Predation** lets a cell eat a touching cell with a different lineage ID if it has at least 1.5 times the prey’s energy. The winner keeps 70% by default, subject to the cell energy cap. Both values are adjustable. Identical lineage IDs are protected, but a daughter whose lineage ID has drifted can become prey.
+- The highest-energy eligible cell wins each meal, with stable cell IDs breaking ties. A cell targeted by a hunter cannot feed that tick. Contact is evaluated before movement. The counters show pellets eaten and kills on the last sampled tick. Kills also count as deaths.
+
+Rewind and checkpoints preserve feeding settings and pellets. Version 4 pellets load at their old centres with their remaining energy intact. To benchmark all four combinations, run `cargo test --release -p sim-core --lib feeding_throughput -- --ignored --nocapture`.
+
+#### Contact adhesion
+
+**Adhesion → Contact adhesion** in the dashboard (**Contact adhesion** in the native viewer) lets cells hold on to the neighbours they touch, as their networks decide. It takes the place of the Lenia pull and of the crowding wall: while it is on, `lenia_strength`, `crowd_max` and `crowd_repulsion` move nothing. The switch and its sliders apply live. Two presets start with it: `adhesion_tissues` (a crowded world where tissues of different kinds hold territories) and `adhesion_colonies` (solid colonies around drifting nutrient oases).
+
+```sh
+cargo run --release -p sim-server -- run --preset adhesion_tissues --ticks 12000 --out-dir /tmp/tissues --save-checkpoint
+```
+
+- Every cell shows three **adhesion values** and a **polarity bias**, four extra outputs of its network. What it shows follows what the network asks for slowly (a tenth of the way per tick), and a daughter starts with her mother's.
+- Two cells closer than **Reach** attract or repel with `Strongest pull × affinity`, where affinity is **Stickiness of every pair** plus the dot product of their adhesion values, kept within −1..1. Cells showing the same values stick; cells showing opposite ones part. The pull is in the units of the motor force, so a bond stronger than **Motor strength** holds a cell that swims away.
+- The polarity bias makes a cell stickier at its poles (positive) or its sides (negative). **Poles vs sides** scales how much.
+- Overlapping cells push apart with **Contact stiffness**. A cell that is held moves slowly: single cells swim, tissues creep.
+- **Contact inhibition** raises the energy a squeezed cell needs to divide, so tissues grow where they have room. **Energy cost** is paid per tick for the adhesion values a cell shows.
+- Cells sense their contacts through eight extra inputs: how crowded they are, the net grip, the direction towards their neighbours, the neighbours' mean adhesion values and how well their polarities align.
+- Hue shifts with the adhesion values, so tissues of different kinds have different colours.
+
+The network is the same in every world; with adhesion off, the extra inputs and outputs are idle and worlds run exactly as they did before. Checkpoints, genome banks and specimens from before adhesion load as they are: their genomes get the new weights at zero, so with adhesion switched on such cells all stick alike until mutation gives them something to do with it. Files written now are version 6 (checkpoints) and 4 (genome banks and specimens), which older builds cannot read.
+
+The contact pass costs about 13% of the tick rate (clonal preset, 45k cells, RTX 4090: 3,090 → 2,700 ticks/s; `cargo test --release -p sim-core --lib adhesion_throughput -- --ignored --nocapture`). Sweeps search it once **Contact adhesion** is set to On, or to both, under **Adhesion** in the Sweep tab (`--ranges '{"adhesion": [true]}'`).
+
+To watch the physics without evolution, `cargo run --release -p sim-core --example adhesion_demo -- sort /tmp/sort` writes checkpoints of two hand-made kinds of cells sorting out of a random mix, and `--example adhesion_stats -- world.flf` prints how the cells of a checkpoint sit and what they show.
 
 #### Field heatmap
 
@@ -170,6 +238,21 @@ Key `sweep` sizing & override flags (all default to the `512²` / `80k–250k` s
 ./start_flutterfly.sh --tag wings --neurons 64                           # view it
 ```
 
+#### Sweeps from the dashboard
+
+The Discovery Atlas has a **Sweep** tab that starts, stops and steers sweeps on the archive the server shows. A sweep started there is the same process as `./run_eval.sh`, with the server's own `sim-server` binary and network size; one started in a terminal on the same archive can be steered there too.
+
+- **New sweep**: trials, GPUs, workers per GPU, world size preset, `--fast`, and whether the live worlds on those GPUs pause meanwhile. *Stop* ends it like Ctrl-C; it can be continued later.
+- **Steering** is saved as `steer.json` in the archive folder and read before every trial, so it applies to trials that start from then on and to later sweeps:
+  - *Optimize for*: `lifeform` (the default), `butterfly`, `organism`, `open_ended`, or custom weights. `selection = lifeform·L + butterfly·B + organism·O` chooses parents, `merit = max(selection + 0.3·L·oe, oe·OE)` decides who holds a niche. The butterfly score is a tag on lifeforms: it is 0 for a body that fails as a lifeform. A CLI sweep takes `--objective NAME`; an objective in `steer.json` wins.
+  - *Resources*: 0 (almost no nutrients) to 100 (abundant) pins `ambient_energy` and `oasis_power` on a log scale; 50 is the simulator default.
+  - *Live population*: a minimum and maximum (worlds ending outside are not archived) and a goal (merit halves at ½× or 2× the goal).
+  - *Exploration* and *mutation strength* of the search.
+  - Per world, in the Inspector: **Breed From This** (mutations descend only from the pinned worlds), **Boost** (bonus on its merit) and **Ban** (retires it; permanent).
+- Anyone who can reach the server can run and steer sweeps, like the rest of the dashboard.
+
+Changing the objective does not bring back worlds that were retired under the previous one; use a new `--tag` for a clean comparison.
+
 ### 4. Direct Headless Trials & Video Export
 
 ```sh
@@ -177,7 +260,7 @@ Key `sweep` sizing & override flags (all default to the `512²` / `80k–250k` s
 cargo run --release -p sim-server -- run \
   --preset clonal --gpu 0 --ticks 4000 --out-dir /tmp/trial_01 --save-checkpoint
 
-# Render a 2x supersampled H.264 MP4 from a preset or .flf checkpoint
+# Render a 2x supersampled 1920x1080 H.264 MP4 from a preset or .flf checkpoint
 cargo run --release -p sim-server -- render \
   --input clonal --output /tmp/preview.mp4 --gpu 0 --frames 360 --fps 60
 ```

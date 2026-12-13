@@ -24,6 +24,16 @@ impl InitMode {
     }
 }
 
+/// Spatial distribution of new pellets, independent of dissolved nutrient oases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoodSpawn {
+    Uniform,
+    Fixed,
+    Moving,
+    Relocating,
+}
+
 /// Spatial gradient frame presented to each cell's RNN.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -122,6 +132,26 @@ pub struct SimConfig {
     pub oasis_drift_speed: f32,
     /// Background ambient nutrient replenishment per tick (scaled by thermostat alongside oases).
     pub ambient_energy: f32,
+    pub food_particles: bool,
+    /// Spawn probability per empty texel per tick.
+    pub food_spawn_rate: f32,
+    /// Additional probability per empty texel per tick in oasis modes only.
+    pub food_background_rate: f32,
+    /// Energy of a newly spawned pellet, quantized to tenths.
+    pub food_energy: f32,
+    /// Disable the dissolved nutrient field, including recycled nutrients.
+    pub replace_energy: bool,
+    pub food_spawn: FoodSpawn,
+    pub food_oasis_count: u32,
+    /// Radius as a percentage of the world width.
+    pub food_oasis_radius: f32,
+    /// World texels per tick.
+    pub food_oasis_speed: f32,
+    /// Ticks between relocations of each oasis.
+    pub food_oasis_lifetime: u32,
+    pub predation: bool,
+    pub predation_ratio: f32,
+    pub predation_efficiency: f32,
     /// Thermostat exponent gamma: scale = clamp((N_target / N)^gamma, 0.02, 10.0).
     pub thermostat_gamma: f32,
     /// Thermostat EMA smoothing factor per tick.
@@ -188,8 +218,34 @@ pub struct SimConfig {
     /// Morphogen emission amplitude scale.
     pub emit_strength: f32,
 
+    // --- Contact adhesion (cells pull on the neighbours they touch; live, like the other physics) ---
+    /// Run the contact pass: touching cells attract or repel by their adhesion values, which the
+    /// network sets, and sense their contacts. It takes the place of the Lenia pull and of the
+    /// crowding wall (`lenia_strength`, `crowd_max`, `crowd_repulsion`), which then move nothing.
+    /// Off, the adhesion outputs and contact inputs are idle.
+    pub adhesion: bool,
+    /// Largest pull between two cells whose adhesion values match perfectly, in the units of the
+    /// motor force (`motor_strength` is the most one motor term can push).
+    pub adhesion_strength: f32,
+    /// Stickiness every pair of touching cells has before their adhesion values are compared
+    /// (-1..1). This is all that holds worlds from before adhesion together once Lenia is turned down.
+    pub adhesion_base: f32,
+    /// Distance in cell diameters at which two cells stop feeling each other (1.1..2).
+    pub adhesion_range: f32,
+    /// Contact stiffness: push per cell diameter of overlap, in the units of the motor force.
+    pub adhesion_repulsion: f32,
+    /// How much a cell's polarity output can shift its stickiness between its poles and its sides
+    /// (0 = same all round).
+    pub adhesion_polarity: f32,
+    /// Energy per tick for full expression of one adhesion value.
+    pub cost_adhesion: f32,
+    /// How much being squeezed raises the energy a cell needs to divide: the threshold grows by
+    /// this factor for every cell diameter that the neighbours overlap it in total (0 = not at all).
+    pub contact_inhibition: f32,
+
     // --- Evolution & mutation ---
-    /// Expected number of weight mutations per genome per division (0.2..1.0 recommended).
+    /// Expected number of weight mutations per division in the core network (0.2..1.0
+    /// recommended); the contact and adhesion weights mutate at the same rate per weight.
     pub mutations_per_genome: f32,
     /// Quantized int8 mutation step amplitude (in i8 units, e.g. 6..20).
     pub mutation_step_i8: f32,
@@ -243,6 +299,19 @@ impl SimConfig {
             oasis_radius: 44.0,
             oasis_drift_speed: 0.10,
             ambient_energy: 0.006,
+            food_particles: false,
+            food_spawn_rate: 0.002,
+            food_background_rate: 0.00002,
+            food_energy: 1.5,
+            replace_energy: false,
+            food_spawn: FoodSpawn::Uniform,
+            food_oasis_count: 4,
+            food_oasis_radius: 12.0,
+            food_oasis_speed: 0.1,
+            food_oasis_lifetime: 1200,
+            predation: false,
+            predation_ratio: 1.5,
+            predation_efficiency: 0.7,
             thermostat_gamma: 1.8,
             thermostat_ema_alpha: 0.06,
 
@@ -275,6 +344,15 @@ impl SimConfig {
             crowd_max: 1.05,
             crowd_repulsion: 1.75,
             emit_strength: 0.32,
+
+            adhesion: false,
+            adhesion_strength: 0.30,
+            adhesion_base: 0.25,
+            adhesion_range: 1.5,
+            adhesion_repulsion: 2.0,
+            adhesion_polarity: 1.0,
+            cost_adhesion: 0.0005,
+            contact_inhibition: 2.0,
 
             mutations_per_genome: 0.55,
             mutation_step_i8: 12.0,
@@ -324,6 +402,30 @@ impl SimConfig {
         cfg.lenia_sigma = 0.52;
         cfg.crowd_max = 1.05;
         cfg.crowd_repulsion = 1.85;
+        cfg
+    }
+
+    /// Contact adhesion in place of Lenia on a crowded torus: tissues of different adhesion types
+    /// hold territories with their own textures (stripes, dots, branching strands).
+    pub fn adhesion_tissues_512() -> Self {
+        let mut cfg = Self::clonal_butterfly_512();
+        cfg.preset_name = "adhesion_tissues_512".to_string();
+        cfg.adhesion = true;
+        cfg.max_cells = 160_000;
+        cfg.target_pop = 110_000;
+        cfg.initial_pop = 20_000;
+        cfg
+    }
+
+    /// Contact adhesion in place of Lenia around drifting oases: solid colonies with fronds.
+    pub fn adhesion_colonies_512() -> Self {
+        let mut cfg = Self::clonal_butterfly_512();
+        cfg.preset_name = "adhesion_colonies_512".to_string();
+        cfg.adhesion = true;
+        cfg.num_oases = 6;
+        cfg.oasis_power = 0.08;
+        cfg.oasis_radius = 40.0;
+        cfg.ambient_energy = 0.002;
         cfg
     }
 
@@ -385,6 +487,34 @@ impl SimConfig {
             "num_oases ({}) must be <= 8",
             self.num_oases
         );
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&self.food_spawn_rate)
+                && (0.0..=1.0).contains(&self.food_background_rate)
+                && (0.1..=5.0).contains(&self.food_energy)
+                && (1..=8).contains(&self.food_oasis_count)
+                && (2.0..=50.0).contains(&self.food_oasis_radius)
+                && (0.0..=2.0).contains(&self.food_oasis_speed)
+                && (1..=100_000).contains(&self.food_oasis_lifetime)
+                && (1.01..=10.0).contains(&self.predation_ratio)
+                && (0.0..=1.0).contains(&self.predation_efficiency),
+            "invalid feeding parameters"
+        );
+        anyhow::ensure!(
+            (0.0..=2.0).contains(&self.adhesion_strength)
+                && (-1.0..=1.0).contains(&self.adhesion_base)
+                && (1.1..=2.0).contains(&self.adhesion_range)
+                && (0.1..=8.0).contains(&self.adhesion_repulsion)
+                && (0.0..=1.0).contains(&self.adhesion_polarity)
+                && (0.0..=0.1).contains(&self.cost_adhesion)
+                && (0.0..=16.0).contains(&self.contact_inhibition),
+            "invalid adhesion parameters"
+        );
+        if self.food_particles || self.predation || self.adhesion {
+            anyhow::ensure!(
+                self.cell_diameter_texels > 0.0 && self.cell_diameter_texels <= self.grid_size as f32 * 0.5,
+                "feeding and adhesion require a positive cell diameter no larger than half the world"
+            );
+        }
         self.rnn_shape()?;
         Ok(())
     }

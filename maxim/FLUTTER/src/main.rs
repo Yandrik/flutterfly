@@ -1,5 +1,11 @@
 //! Native wgpu compute host. Local manager owns lifecycle; snapshots are immutable commits.
+#![recursion_limit = "256"]
+mod analysis_wire;
+#[cfg(test)]
+mod seam_probe;
 mod bank;
+mod evaluation_map;
+mod telemetry;
 mod checkpoint;
 use bytemuck::{Pod, Zeroable};
 use serde::Serialize;
@@ -147,6 +153,24 @@ impl Rng {
 struct Opt {
     resume: Option<PathBuf>,
     save: Option<PathBuf>,
+    evaluation_map: Option<PathBuf>,
+    experiment_mode: u32,
+    developmental_controller: u32,
+    identity_enabled: u32,
+    developmental_lifecycle: u32,
+    quorum_metabolism: u32,
+    corpse_field: u32,
+    bilateral_sensing: u32,
+    resource_thermostat: u32,
+    population_pi: u32,
+    quorum_eta_percent: u32,
+    cubic_sampling: u32,
+    independent_steering: u32,
+    neural_tanh: u32,
+    turnover_rate: f32,
+    turnover_target: u32,
+    medium_lifetime: u32,
+    long_lifetime: u32,
     medium_flow: u32,
     daughter_noise: i32,
     batch: u32,
@@ -156,10 +180,15 @@ struct Opt {
     full_cell_layout: bool,
     compact_cell_layout: bool,
     gpu_profile: bool,
+    profile_start_tick: u32,
     hash_genomes: bool,
     stream_port: u16,
     record_snapshots: bool,
     analysis_min_ms: u32,
+    analysis_on_demand: bool,
+    no_report_file: bool,
+    live_telemetry: bool,
+    interactive_queue_ticks: u32,
     grid: u32,
     initial: u32,
     cap: u32,
@@ -236,6 +265,24 @@ impl Default for Opt {
         Self {
             resume: None,
             save: None,
+            evaluation_map: None,
+            experiment_mode: 0,
+            developmental_controller: 0,
+            identity_enabled: 1,
+            developmental_lifecycle: 0,
+            quorum_metabolism: 0,
+            corpse_field: 0,
+            bilateral_sensing: 0,
+            resource_thermostat: 0,
+            population_pi: 0,
+            quorum_eta_percent: 100,
+            cubic_sampling: 0,
+            independent_steering: 0,
+            neural_tanh: 0,
+            turnover_rate: 0.0,
+            turnover_target: 56,
+            medium_lifetime: 0,
+            long_lifetime: 0,
             medium_flow: 0,
             daughter_noise: -1,
             batch: 1,
@@ -245,10 +292,15 @@ impl Default for Opt {
             full_cell_layout: false,
             compact_cell_layout: false,
             gpu_profile: false,
+            profile_start_tick: GPU_PROFILE_WARMUP_TICKS,
             hash_genomes: false,
             stream_port: 0,
             record_snapshots: false,
             analysis_min_ms: 0,
+            analysis_on_demand: false,
+            no_report_file: false,
+            live_telemetry: false,
+            interactive_queue_ticks: 4,
             grid: 64,
             initial: 256,
             cap: 3072,
@@ -389,9 +441,17 @@ impl Opt {
                 0
             }
     }
-    fn parameters(&self) -> usize {
+    fn base_parameters(&self) -> usize {
         self.hidden_size * (I + self.hidden_size + 1) + O * (self.hidden_size + 1)
     }
+    fn parameters(&self) -> usize {
+        self.base_parameters() + if self.developmental_controller == 1 {
+            17 * self.hidden_size + 24 * (self.hidden_size + 1) + 832
+        } else { 0 }
+    }
+    // Canonical h[0..H] is recurrence, h[H..H+16] identity, h[H+16..H+20] emissions, h[H+20..H+24] contour motors.
+    fn stored_hidden(&self) -> usize { self.hidden_size + 24 * self.developmental_controller as usize }
+    fn live_stride(&self) -> usize { 80 + 16 * self.developmental_controller as usize }
     fn genome_stride(&self) -> usize {
         self.parameters() + 4
     }
@@ -433,18 +493,18 @@ impl Opt {
     }
     fn compact_cells(&self) -> bool {
         !self.full_cell_layout
-            && (self.hidden_size == 8 || (self.hidden_size == 16 && self.compact_cell_layout))
+            && (self.hidden_size == 8 || (self.hidden_size == 16 && (self.compact_cell_layout || self.developmental_controller == 1)))
     }
     fn cell_stride(&self) -> usize {
         if self.compact_cells() {
-            CELL_TAIL_OFFSET + CELL_CANONICAL_BYTES - CELL_TAIL_OFFSET - (64 - self.hidden_size) * 4
+            CELL_TAIL_OFFSET + CELL_CANONICAL_BYTES - CELL_TAIL_OFFSET - (64 - self.stored_hidden()) * 4
         } else {
             CELL_CANONICAL_BYTES
         }
     }
     fn resolved_weight(&self) -> usize {
         if self.weight_index >= P - O {
-            self.parameters() - O + self.weight_index - (P - O)
+            self.base_parameters() - O + self.weight_index - (P - O)
         } else {
             self.weight_index
         }
@@ -455,6 +515,23 @@ impl Opt {
     }
     fn shader_with_shards(&self, shard_floats: u32) -> String {
         let shader = include_str!("sim.wgsl")
+            .replace("// ECOLOGY_FUNCTIONS", include_str!("ecology.wgsl"))
+            .replace("const QUORUM_METABOLISM: u32 = 0u;", &format!("const QUORUM_METABOLISM: u32 = {}u;", self.quorum_metabolism))
+            .replace("const CORPSE_FIELD: u32 = 0u;", &format!("const CORPSE_FIELD: u32 = {}u;", self.corpse_field))
+            .replace("const BILATERAL_SENSING: u32 = 0u;", &format!("const BILATERAL_SENSING: u32 = {}u;", self.bilateral_sensing))
+            .replace("const RESOURCE_THERMOSTAT: u32 = 0u;", &format!("const RESOURCE_THERMOSTAT: u32 = {}u;", self.resource_thermostat))
+            .replace("const POPULATION_PI: u32 = 0u;", &format!("const POPULATION_PI: u32 = {}u;", self.population_pi))
+            .replace("const QUORUM_ETA_PERCENT: u32 = 100u;", &format!("const QUORUM_ETA_PERCENT: u32 = {}u;", self.quorum_eta_percent))
+            .replace("const DEV_LIFECYCLE: u32 = 0u;", &format!("const DEV_LIFECYCLE: u32 = {}u;", self.developmental_lifecycle))
+            .replace("const DEV_CONTROLLER: u32 = 0u;", &format!("const DEV_CONTROLLER: u32 = {}u;", self.developmental_controller))
+            .replace("const IDENTITY_ENABLED: u32 = 1u;", &format!("const IDENTITY_ENABLED: u32 = {}u;", self.identity_enabled))
+            .replace("const CUBIC_SAMPLING: u32 = 0u;", &format!("const CUBIC_SAMPLING: u32 = {}u;", self.cubic_sampling))
+            .replace("const INDEPENDENT_STEERING: u32 = 0u;", &format!("const INDEPENDENT_STEERING: u32 = {}u;", self.independent_steering))
+            .replace("const NEURAL_TANH: u32 = 0u;", &format!("const NEURAL_TANH: u32 = {}u;", self.neural_tanh))
+            .replace("const TURNOVER_RATE: f32 = 0.0;", &format!("const TURNOVER_RATE: f32 = {:.9};", self.turnover_rate))
+            .replace("const TURNOVER_TARGET: u32 = 56u;", &format!("const TURNOVER_TARGET: u32 = {}u;", self.turnover_target))
+            .replace("const MEDIUM_LIFETIME: u32 = 0u;", &format!("const MEDIUM_LIFETIME: u32 = {}u;", self.medium_lifetime))
+            .replace("const LONG_LIFETIME: u32 = 0u;", &format!("const LONG_LIFETIME: u32 = {}u;", self.long_lifetime))
             .replace(
                 "const BANK_SIZE: u32 = 0u;",
                 &format!(
@@ -492,13 +569,15 @@ impl Opt {
                 )
         };
         if self.compact_cells() {
-            shader.replace("array<f32,64>", "array<f32,H>")
+            shader.replace("array<f32,64>", &format!("array<f32,{}>", self.stored_hidden()))
         } else {
             shader
         }
     }
     fn live_shader(&self) -> String {
         include_str!("live.wgsl")
+            .replace("const LIVE_WORDS: u32 = 20u;", &format!("const LIVE_WORDS: u32 = {}u;", self.live_stride()/4))
+            .replace("const ID_OFFSET: u32 = 12u;", &format!("const ID_OFFSET: u32 = {}u;", 12+self.hidden_size))
             .replace(
                 "const CELL_STRIDE_WORDS: u32 = 98u;",
                 &format!(
@@ -520,7 +599,7 @@ fn pack_gpu_cells(cells: &[Cell], o: &Opt) -> Vec<u8> {
     if !o.compact_cells() {
         return bytemuck::cast_slice(cells).to_vec();
     }
-    let hidden_bytes = o.hidden_size * 4;
+    let hidden_bytes = o.stored_hidden() * 4;
     let mut packed = Vec::with_capacity(cells.len() * o.cell_stride());
     for cell in cells {
         let raw = bytemuck::bytes_of(cell);
@@ -536,7 +615,7 @@ fn unpack_gpu_cells(packed: &[u8], o: &Opt) -> Vec<u8> {
         return packed.to_vec();
     }
     assert_eq!(packed.len() % o.cell_stride(), 0);
-    let hidden_bytes = o.hidden_size * 4;
+    let hidden_bytes = o.stored_hidden() * 4;
     let mut canonical = Vec::with_capacity(packed.len() / o.cell_stride() * CELL_CANONICAL_BYTES);
     for record in packed.chunks_exact(o.cell_stride()) {
         let mut cell = Cell::zeroed();
@@ -586,6 +665,18 @@ fn parse() -> Result<Opt, String> {
             o.verify_weights = true;
             continue;
         }
+        if k == "--analysis-on-demand" {
+            o.analysis_on_demand = true;
+            continue;
+        }
+        if k == "--live-telemetry" {
+            o.live_telemetry = true;
+            continue;
+        }
+        if k == "--no-report-file" {
+            o.no_report_file = true;
+            continue;
+        }
         if k == "--record-snapshots" {
             o.record_snapshots = true;
             continue;
@@ -605,6 +696,8 @@ fn parse() -> Result<Opt, String> {
         match k.as_str() {
             "--stream-port" => num!(stream_port),
             "--analysis-min-ms" => num!(analysis_min_ms),
+            "--interactive-queue-ticks" => num!(interactive_queue_ticks),
+            "--profile-start-tick" => num!(profile_start_tick),
             "--grid" => num!(grid),
             "--initial" => num!(initial),
             "--capacity" => num!(cap),
@@ -684,8 +777,28 @@ fn parse() -> Result<Opt, String> {
             }
             "--genome-groups" => num!(genome_groups),
             "--source-count" => num!(source_count),
+            "--experiment-mode" => num!(experiment_mode),
+            "--developmental-controller" => num!(developmental_controller),
+            "--identity-enabled" => num!(identity_enabled),
+            "--developmental-lifecycle" => num!(developmental_lifecycle),
+            "--quorum-metabolism" => num!(quorum_metabolism),
+            "--corpse-field" => num!(corpse_field),
+            "--bilateral-sensing" => num!(bilateral_sensing),
+            "--resource-thermostat" => num!(resource_thermostat),
+            "--population-pi" => num!(population_pi),
+            "--quorum-eta-percent" => num!(quorum_eta_percent),
+
+            "--cubic-sampling" => num!(cubic_sampling),
+            "--independent-steering" => num!(independent_steering),
+            "--neural-tanh" => num!(neural_tanh),
+            "--turnover-rate" => num!(turnover_rate),
+            "--turnover-target" => num!(turnover_target),
+            "--medium-lifetime" => num!(medium_lifetime),
+            "--long-lifetime" => num!(long_lifetime),
+
             "--resume" => o.resume = Some(v.into()),
             "--checkpoint" => o.save = Some(v.into()),
+            "--evaluation-map" => o.evaluation_map = Some(v.into()),
             "--medium-flow" => num!(medium_flow),
             "--daughter-noise" => num!(daughter_noise),
             "--batch" => num!(batch),
@@ -694,14 +807,25 @@ fn parse() -> Result<Opt, String> {
             _ => return Err(format!("unknown option: {k}")),
         }
     }
+    if [o.quorum_metabolism,o.corpse_field,o.bilateral_sensing,o.resource_thermostat,o.population_pi].into_iter().any(|v| v>1) || !(100..=140).contains(&o.quorum_eta_percent) {return Err("invalid coupled ecology parameters".into());}
+    if o.corpse_field==1 && o.donation!=0 {return Err("Corpse field occupies the reserve plane: disable energy exchange".into());}
+    if o.bilateral_sensing==1 && (o.sensor_frame!=3 || o.polar_signals!=1 || o.directional_signals!=0) {return Err("Bilateral sensing requires polar gradient motor and isotropic emission".into());}
+    if (o.resource_thermostat==1 || o.population_pi==1) && (o.native_fields!=1 || o.turnover_rate<=0.0) {return Err("Adaptive population feedback requires native fields and regulated turnover".into());}
     if o.medium_flow > 2
         || (o.medium_flow != 0 && (o.native_fields != 1 || o.sensor_frame != 3 || o.cic != 1))
     {
         return Err("medium flow requires native fields, gradient motor and CIC".into());
     }
+    if o.experiment_mode>1 || (o.experiment_mode==1 && o.perturb!="none") { return Err("Observe mode requires no intervention; choose matched worlds to perturb".into()); }
+    if o.experiment_mode==1 {o.adapters.truncate(1);}
+    if o.identity_enabled>1 || o.developmental_lifecycle>1 || o.developmental_controller > 1 || (o.developmental_controller == 1 && o.hidden_size > 32) { return Err("developmental controller requires H8, H16 or H32".into()); }
+    if o.cubic_sampling>1 || o.independent_steering>1 || o.neural_tanh>1 || !(0.0..=0.25).contains(&o.turnover_rate) || !(1..=95).contains(&o.turnover_target) || o.medium_lifetime>4096 || o.long_lifetime>4096 { return Err("invalid unified ecology parameters".into()); }
+    if o.independent_steering==1 && (o.sensor_frame!=3 || o.polar_signals!=1 || o.affinity!=0 || o.chemotaxis!=0 || o.alignment_strength!=0 || o.directional_signals!=0) { return Err("independent steering requires polar gradients without legacy motor/port coupling".into()); }
+    if o.turnover_rate>0.0 && o.immigration_period>0 { return Err("regulated turnover requires immigration off".into()); }
     if !(-1..=100).contains(&o.daughter_noise) {
         return Err("daughter noise must be -1..100".into());
     }
+    if o.evaluation_map.as_ref().is_some_and(|p| p.exists()) {return Err("evaluation map already exists".into());}
     if o.save.as_ref().is_some_and(|p| p.exists()) {
         return Err("checkpoint already exists".into());
     }
@@ -738,7 +862,7 @@ fn parse() -> Result<Opt, String> {
         || !(2..=256).contains(&o.signal_decay)
         || o.resource_mode > 2
         || o.donation > 1
-        || !(1..=64).contains(&o.uptake)
+        || !(1..=128).contains(&o.uptake)
         || !(4..=128).contains(&o.signal_diff)
         || o.pressure > 200
         || o.affinity > 200
@@ -865,6 +989,19 @@ fn density_footprint(o: &Opt, x: f32, y: f32) -> [(usize, i32); 4] {
         (idx(1, 1), 256 - a - b - c),
     ]
 }
+fn developmental_weight(h: usize, k: usize, r: u32) -> f32 {
+    let b = h * (I + h + 1) + O * (h + 1);
+    let extra = b + 17*h;
+    if k >= b && k < b+h { return -1.2 + 2.4 * (r >> 8) as f32 / 16777216.0; }
+    let scale = if k < h*(I+h) { 0.28 }
+        else if k < h*(I+h+1) { 0.14 }
+        else if k < b-O { 0.28 }
+        else if k < b { 0.14 }
+        else if k < extra { 0.28 }
+        else if k < extra + 24*(h+1) { if (k-extra)%(h+1)==h {0.14} else {0.28} }
+        else { 0.35 };
+    (((r & 65535) + (r >> 16)) as f32 / 65535.0 - 1.0) * 2.4494897 * scale
+}
 fn initial_state(o: &Opt) -> (Vec<Cell>, Vec<f32>, Vec<Texel>) {
     let mut rng = Rng(o.seed);
     let mut c = vec![Cell::zeroed(); o.cap as usize];
@@ -887,6 +1024,15 @@ fn initial_state(o: &Opt) -> (Vec<Cell>, Vec<f32>, Vec<Texel>) {
             256 + 128 * (key % 12) as i32
         };
     }
+    // The first medium texel has unused lanes 0,4,5,15. They are committed
+    // controller state, not field concentrations, only in adaptive runs.
+    if o.resource_thermostat==1 || o.population_pi==1 {
+        let goal = (o.cap as f32 * o.turnover_target as f32 / 100.0).max(1.0);
+        let ratio = (65536.0*o.initial as f32/goal).round() as i32;
+        let state = &mut field[(o.grid*o.grid) as usize].v;
+        state[0] = ratio;
+        state[15] = (65536.0*(1.0/(ratio as f32/65536.0).max(1.0/goal)).powf(1.8).clamp(0.02,10.0)).round() as i32;
+    }
     let groups = o.genome_groups.min(o.initial) as usize;
     // A founder label is inherited on slot reuse. Its residue is the immutable bank index.
     let mut labels = Vec::new();
@@ -908,7 +1054,10 @@ fn initial_state(o: &Opt) -> (Vec<Cell>, Vec<f32>, Vec<Texel>) {
         c[j] = Cell {
             x,
             y,
-            energy: 2048,
+            energy: if o.developmental_controller==1 {
+                let u=(hash32(o.spatial_seed.unwrap_or(o.seed)^hash32(j as u32)^0x91e5) >> 8) as f32 / 16777216.0;
+                (1638.4*(0.8+0.4*u)) as u32
+            } else {2048},
             alive: 1,
             founder: j as u32,
             ..Cell::zeroed()
@@ -961,6 +1110,14 @@ fn initial_state(o: &Opt) -> (Vec<Cell>, Vec<f32>, Vec<Texel>) {
         for k in start..start + O * h {
             w[b + k] = rng.signed(1.0 / (h as f32).sqrt());
         }
+        if o.developmental_controller == 1 {
+            // Peer-inspired triangular distribution, per-neuron leak and nonzero biases.
+            // This is a new initialization stream, not the peer's PCG genome format.
+            for k in 0..o.parameters() {
+                let a = hash32(genome_seed ^ hash32((j as u32)^0x6a100000) ^ hash32((k as u32)^0xb9300000));
+                w[b+k] = developmental_weight(h, k, a);
+            }
+        }
         for k in 0..4 {
             w[b + o.parameters() + k] = 2.0
                 * ((hash32(genome_seed ^ hash32(j as u32) ^ hash32(0x5e71 + k as u32)) >> 8)
@@ -1011,7 +1168,8 @@ struct PendingReadback<'a> {
     size: u64,
     class: ReadbackClass,
     slot: usize,
-    receiver: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    receiver: mpsc::Receiver<(Result<(), wgpu::BufferAsyncError>, Instant)>,
+    ready_result: Option<(Result<(), wgpu::BufferAsyncError>, Instant)>,
     submission: wgpu::SubmissionIndex,
     started: Instant,
 }
@@ -1034,33 +1192,51 @@ struct PendingGpuProfile {
     submission: wgpu::SubmissionIndex,
 }
 impl PendingReadback<'_> {
+    // Polling is nonblocking; retain the callback result for finish().
+    fn ready(&mut self) -> bool {
+        if self.ready_result.is_none() {
+            self.gpu.device.poll(wgpu::Maintain::Poll);
+            match self.receiver.try_recv() {
+                Ok(result) => self.ready_result = Some(result),
+                Err(mpsc::TryRecvError::Empty) => {},
+                Err(mpsc::TryRecvError::Disconnected) => panic!("readback callback disconnected"),
+            }
+        }
+        self.ready_result.is_some()
+    }
     fn finish(self) -> ReadbackResult {
+        let (bytes, latency_ms) = self.finish_with(|view| view.to_vec());
+        ReadbackResult { bytes, latency_ms }
+    }
+    // Live packing can consume mapped bytes directly. Analytical/checkpoint callers
+    // still take an owned copy when they need it after unmapping.
+    fn finish_with<T>(self, consume: impl FnOnce(&[u8]) -> T) -> (T, f64) {
         let Self {
             gpu,
             size,
             class,
             slot,
             receiver,
+            ready_result,
             submission,
             started,
         } = self;
-        gpu.device
-            .poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
-        receiver
-            .recv()
-            .expect("map callback")
-            .expect("readback map");
+        let (result, completed) = match ready_result {
+            Some(result) => result,
+            None => {
+                gpu.device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+                receiver.recv().expect("map callback")
+            }
+        };
+        result.expect("readback map");
         let mut pool = gpu.staging.lock().expect("readback pool lock");
         let ring = pool.get_mut(&(size, class)).expect("readback ring");
         let view = ring.buffers[slot].slice(..size).get_mapped_range();
-        let bytes = view.to_vec();
+        let result = consume(&view);
         drop(view);
         ring.buffers[slot].unmap();
         ring.busy[slot] = false;
-        ReadbackResult {
-            bytes,
-            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
-        }
+        (result, completed.saturating_duration_since(started).as_secs_f64() * 1000.0)
     }
 }
 impl Gpu {
@@ -1076,8 +1252,8 @@ impl Gpu {
         let cell_bytes = o.cap as u64 * o.cell_stride() as u64;
         let field_bytes = o.field_slots() * 64;
         let accumulator_bytes = o.field_slots() * 80;
-        let birth_bytes = o.cap as u64 * 8;
-        let live_bytes = o.cap as u64 * 48;
+        let birth_bytes = (o.cap as u64 + 1) * 8;
+        let live_bytes = o.cap as u64 * o.live_stride() as u64;
         let shard_count = genome_bytes.div_ceil(shard_bytes);
         assert!(
             shard_count <= GENOME_SHARDS as u64
@@ -1307,11 +1483,12 @@ impl Gpu {
             enc.copy_buffer_to_buffer(src, offset, staging, dest, n);
             dest += n;
         }
+        let started = Instant::now();
         let submission = self.queue.submit(Some(enc.finish()));
         let slice = staging.slice(..);
         let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
+            let _ = tx.send((result, Instant::now()));
         });
         drop(pool);
         PendingReadback {
@@ -1320,8 +1497,9 @@ impl Gpu {
             class,
             slot,
             receiver: rx,
+            ready_result: None,
             submission,
-            started: Instant::now(),
+            started,
         }
     }
     fn staging_allocated_bytes(&self) -> u64 {
@@ -1387,7 +1565,7 @@ impl Gpu {
             self.record_profile(&item.ranges, &timestamps);
         }
     }
-    fn profile_json(&self, requested: bool) -> serde_json::Value {
+    fn profile_json(&self, requested: bool, requested_start_tick: u32) -> serde_json::Value {
         let profile = self.profile.lock().expect("profile lock");
         let mut passes = serde_json::Map::new();
         for (&name, values) in profile.iter() {
@@ -1412,7 +1590,8 @@ impl Gpu {
             "requested":requested,
             "timestamp_query_supported":self.timestamp_supported,
             "enabled":self.timestamp_queries,
-            "warmup_ticks":GPU_PROFILE_WARMUP_TICKS,
+            "warmup_ticks":requested_start_tick,
+            "requested_start_tick":requested_start_tick,
             "sample_ticks":GPU_PROFILE_SAMPLE_TICKS,
             "passes":passes,
         })
@@ -1459,7 +1638,7 @@ impl World {
         let field = gpu.storage("committed fields", bytemuck::cast_slice(f));
         let mid = gpu.zero_storage("diffusion intermediate", o.field_slots() * 64);
         let acc = gpu.zero_storage("integer reductions", o.field_slots() * 80);
-        let birth = gpu.zero_storage("birth claims", o.cap as u64 * 8);
+        let birth = gpu.zero_storage("birth claims", (o.cap as u64 + 1) * 8);
         let buffers = [
             &cfg,
             &cells,
@@ -1483,7 +1662,7 @@ impl World {
             layout: &gpu.layout,
             entries: &entries,
         });
-        let live = gpu.zero_storage("packed live cells", o.cap as u64 * 48);
+        let live = gpu.zero_storage("packed live cells", o.cap as u64 * o.live_stride() as u64);
         let live_bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pack live bind"),
             layout: &gpu.live_layout,
@@ -1692,7 +1871,8 @@ impl World {
         let resources: Vec<u32> = field.iter().map(|f| f.v[0].max(0) as u32).collect();
         let field_energy = resources.iter().map(|&x| x as u64).sum();
         let reserve: Vec<u32> = field.iter().map(|f| f.v[15].max(0) as u32).collect();
-        let reserve_energy = reserve.iter().map(|&x| x as u64).sum::<u64>();
+        let reserve_mass = reserve.iter().map(|&x| x as u64).sum::<u64>();
+        let (reserve_energy, corpse_units) = if o.corpse_field==1 {(0,reserve_mass)} else {(reserve_mass,0)};
         let signals: Vec<Vec<i32>> = (2..15)
             .map(|k| field.iter().map(|f| f.v[k]).collect())
             .collect();
@@ -1721,6 +1901,8 @@ impl World {
             resources,
             reserve,
             reserve_energy,
+            corpse_units,
+            reserve_kind: if o.corpse_field==1 {"corpse"} else {"energy"},
             signals,
             cell_bytes: cb,
             field_bytes: fb,
@@ -1841,6 +2023,8 @@ struct Snapshot {
     resources: Vec<u32>,
     reserve: Vec<u32>,
     reserve_energy: u64,
+    corpse_units: u64,
+    reserve_kind: &'static str,
     signals: Vec<Vec<i32>>,
     #[serde(skip)]
     cell_bytes: Vec<u8>,
@@ -2128,8 +2312,8 @@ fn submit_steps(worlds: &[World], group: &[usize], o: &Opt, start: u32, end: u32
     let gpu = &worlds[group[0]].gpu;
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     let stride = std::mem::size_of::<Params>() as u64;
-    let profile_start = start.max(GPU_PROFILE_WARMUP_TICKS);
-    let profile_end = end.min(GPU_PROFILE_WARMUP_TICKS + GPU_PROFILE_SAMPLE_TICKS);
+    let profile_start = start.max(o.profile_start_tick);
+    let profile_end = end.min(o.profile_start_tick.saturating_add(GPU_PROFILE_SAMPLE_TICKS));
     let profile_ticks = profile_end.saturating_sub(profile_start);
     let query_set = if o.gpu_profile && gpu.timestamp_queries && profile_ticks > 0 {
         Some(gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
@@ -2204,12 +2388,18 @@ fn submit_steps(worlds: &[World], group: &[usize], o: &Opt, start: u32, end: u32
 }
 
 // Visualization is separate from authoritative analytics. No random draws or writes to the GPU.
-// FLV1: magic, tick, grid, world count, then for each world count + 48-byte records.
+// FLV2: magic, tick, grid, world count, then for each world count + 80-byte records.
 // Only live cells are sent. Floats are transported by their IEEE-754 bits, not JSON.
 fn push_u32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
-fn pack_legacy(c: &Cell) -> [u32; 12] {
+fn pack_identity(c: &Cell,h:usize)->[u32;4] {
+    std::array::from_fn(|k| (0..4).fold(0u32,|word,lane| {
+        let v = (c.h[h+4*k+lane].clamp(-1.0,1.0)*127.0) as i32;
+        word | (((v as u32)&255) << (lane*8))
+    }))
+}
+fn pack_legacy(c: &Cell) -> [u32; 20] {
     [
         c.alive,
         c.born,
@@ -2223,6 +2413,15 @@ fn pack_legacy(c: &Cell) -> [u32; 12] {
         c.generation,
         c.a[17].to_bits(),
         0,
+        c.h[0].to_bits(),
+        c.h[1].to_bits(),
+        c.h[2].to_bits(),
+        c.h[3].to_bits(),
+        c.h[4].to_bits(),
+        c.h[5].to_bits(),
+        c.h[6].to_bits(),
+        c.h[7].to_bits(),
+
     ]
 }
 struct PendingLiveGroup<'a> {
@@ -2231,9 +2430,19 @@ struct PendingLiveGroup<'a> {
 }
 struct PendingLiveFrame<'a> {
     tick: u32,
+    started: Instant,
     groups: Vec<PendingLiveGroup<'a>>,
 }
+impl PendingLiveFrame<'_> {
+    fn ready(&mut self) -> bool {
+        // Evaluate every group, including independently executing GPUs.
+        let mut ready = true;
+        for group in &mut self.groups { ready &= group.readback.ready(); }
+        ready
+    }
+}
 fn begin_live_frame<'a>(worlds: &'a [World], o: &Opt, tick: u32) -> PendingLiveFrame<'a> {
+    let started = Instant::now();
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (i, world) in worlds.iter().enumerate() {
         if !o.legacy_live && !o.ungrouped_live {
@@ -2257,7 +2466,7 @@ fn begin_live_frame<'a>(worlds: &'a [World], o: &Opt, tick: u32) -> PendingLiveF
             if o.legacy_live {
                 srcs.push((&world.cells, 0, o.cap as u64 * o.cell_stride() as u64));
             } else {
-                srcs.push((&world.live, 0, o.cap as u64 * 48));
+                srcs.push((&world.live, 0, o.cap as u64 * o.live_stride() as u64));
                 packs.push((&world.live_bind, o.cap));
             }
         }
@@ -2269,6 +2478,7 @@ fn begin_live_frame<'a>(worlds: &'a [World], o: &Opt, tick: u32) -> PendingLiveF
     }
     PendingLiveFrame {
         tick,
+        started,
         groups: pending,
     }
 }
@@ -2277,24 +2487,22 @@ fn finish_live_frame(
     worlds: &[World],
     o: &Opt,
 ) -> (Vec<u8>, Vec<f64>) {
-    let mut out = Vec::with_capacity(16 + worlds.len() * (4 + o.cap as usize * 48));
-    out.extend_from_slice(b"FLV1");
+    let mut out = Vec::with_capacity(16 + worlds.len() * (4 + o.cap as usize * o.live_stride()));
+    out.extend_from_slice(if o.developmental_controller==1 { b"FLV3" } else { b"FLV2" });
     push_u32(&mut out, pending.tick);
     push_u32(&mut out, o.grid);
     push_u32(&mut out, worlds.len() as u32);
     let mut sections: Vec<Vec<u8>> = (0..worlds.len()).map(|_| Vec::new()).collect();
     let mut latencies = Vec::with_capacity(pending.groups.len());
     for group in pending.groups {
-        let result = group.readback.finish();
-        latencies.push(result.latency_ms);
-        let stride = if o.legacy_live { o.cell_stride() } else { 48 };
+        let PendingLiveGroup { worlds: indices, readback } = group;
+        let stride = if o.legacy_live { o.cell_stride() } else { o.live_stride() };
         let world_size = o.cap as usize * stride;
-        for (&i, part) in group
-            .worlds
-            .iter()
-            .zip(result.bytes.chunks_exact(world_size))
-        {
-            let section = &mut sections[i];
+        let (_, latency_ms) = readback.finish_with(|mapped| {
+        for (&i, part) in indices.iter().zip(mapped.chunks_exact(world_size)) {
+            // Single-world observation is the usual case: write directly into the
+            // outgoing packet. Multi-world sections retain original world ordering.
+            let section = if worlds.len() == 1 { &mut out } else { &mut sections[i] };
             let section_start = section.len();
             push_u32(section, 0);
             let mut count = 0u32;
@@ -2308,25 +2516,24 @@ fn finish_live_frame(
                     let mut record = pack_legacy(&cell);
                     record[11] = id as u32;
                     count += 1;
-                    for value in record {
-                        push_u32(section, value);
+                    for value in record { push_u32(section, value); }
+                    if o.developmental_controller==1 {
+                        for value in pack_identity(&cell,o.hidden_size) { push_u32(section,value); }
                     }
                 }
             } else {
-                for (id, bytes) in part.chunks_exact(48).enumerate() {
-                    let mut record: [u32; 12] = bytemuck::pod_read_unaligned(bytes);
-                    if record[0] == 0 {
-                        continue;
-                    }
-                    record[11] = id as u32;
+                for (id, bytes) in part.chunks_exact(o.live_stride()).enumerate() {
+                    if bytes[..4] == [0,0,0,0] { continue; }
                     count += 1;
-                    for value in record {
-                        push_u32(section, value);
-                    }
+                    section.extend_from_slice(&bytes[..44]);
+                    push_u32(section,id as u32);
+                    section.extend_from_slice(&bytes[48..]);
                 }
             }
             section[section_start..section_start + 4].copy_from_slice(&count.to_le_bytes());
         }
+        });
+        latencies.push(latency_ms);
     }
     for section in sections {
         out.extend_from_slice(&section);
@@ -2357,10 +2564,12 @@ fn publish_pending_live(
     perf: &mut [f64; 4],
     counts: &mut [u64; 4],
     latency: &mut Vec<f64>,
+    publish_age: &mut Vec<f64>,
     wire_bytes: &mut u64,
     disk_bytes: &mut u64,
 ) {
     let started = Instant::now();
+    let scheduled = pending.started;
     let (frame, readback_latency) = finish_live_frame(pending, worlds, o);
     if stream.is_some() {
         publish(stream, 2, &frame).expect("publish live frame");
@@ -2373,6 +2582,7 @@ fn publish_pending_live(
     if latency.len() < 4096 {
         latency.extend(elapsed_ms.take(4096 - latency.len()));
     }
+    if publish_age.len() < 4096 { publish_age.push(scheduled.elapsed().as_secs_f64() * 1000.0); }
     perf[2] += started.elapsed().as_secs_f64();
     counts[2] += 1;
 }
@@ -2432,7 +2642,7 @@ fn main() {
         return;
     }
     if env::args().any(|x| x == "--help") {
-        println!("flutter-wgpu --list-adapters | --limits | [--batch 1..32] [--checkpoint FILE] [--resume FILE] [--medium-flow 0..2] [--daughter-noise -1..100] [--genome-groups 0..64] [--cohort-percent 10,20,30,40 --genome-seed N --spatial-seed N --bank-input JSON --bank-output JSON] --adapters 0,0,0 --grid 64 --initial 256 --capacity 3072 --seed 42 --ticks 2000 --every 20 --out out --perturb position|weight|none --slot 0 --delta 0.001 [--intervention-tick 0 --weight-index 0 --target-mode 0..3] [--verify-weights] [--supply 75 --basal 10 --move-cost 6 --crowd 2 --max-age 0 --mutation-rate 0.005 --mutation-step 0.12 --signal-decay 16 --resource-mode 2 --donation 1 --uptake 64 --signal-diff 8 --pressure 0 --affinity 0 --chemotaxis 0 --reach 3 --source-period 3000 --source-radius 7 --reserve-diff 32 --reserve-decay 128 --morphogen-scale 0 --sensor-frame 0 --brain-period 1 --memory-percent 100 --birth-density 0 --controller-mode 0 --pulse-period 0 --signal-cost 0 --cic 0 --ambient 0 --immigration-period 0 --smooth-transport 0 --directional-signals 0 --hidden-size 64 --niche-strength 0 --chemistry-strength 0 --age-cost 0 --division-cost 0 --trait-mutation 0.06 --polar-signals 0 --alignment-strength 0 --polar-turn 15 --polar-decay 32 --native-fields 0 --mutation-budget -1] [--legacy-live-readback] [--full-cell-layout] [--compact-cell-layout] [--gpu-profile] [--legacy-submit] [--ungrouped-live] [--hash-genomes] [--final-only-files] [--stream-port PORT --analysis-min-ms N --record-snapshots]");
+        println!("flutter-wgpu --list-adapters | --limits | [--batch 1..32] [--checkpoint FILE] [--evaluation-map FILE] [--resume FILE] [--medium-flow 0..2] [--daughter-noise -1..100] [--genome-groups 0..64] [--cohort-percent 10,20,30,40 --genome-seed N --spatial-seed N --bank-input JSON --bank-output JSON] --adapters 0,0,0 --grid 64 --initial 256 --capacity 3072 --seed 42 --ticks 2000 --every 20 --out out --perturb position|weight|none --slot 0 --delta 0.001 [--intervention-tick 0 --weight-index 0 --target-mode 0..3] [--verify-weights] [--supply 75 --basal 10 --move-cost 6 --crowd 2 --max-age 0 --mutation-rate 0.005 --mutation-step 0.12 --signal-decay 16 --resource-mode 2 --donation 1 --uptake 64 --signal-diff 8 --pressure 0 --affinity 0 --chemotaxis 0 --reach 3 --source-period 3000 --source-radius 7 --reserve-diff 32 --reserve-decay 128 --morphogen-scale 0 --sensor-frame 0 --brain-period 1 --memory-percent 100 --birth-density 0 --controller-mode 0 --pulse-period 0 --signal-cost 0 --cic 0 --ambient 0 --immigration-period 0 --smooth-transport 0 --directional-signals 0 --hidden-size 64 --niche-strength 0 --chemistry-strength 0 --age-cost 0 --division-cost 0 --trait-mutation 0.06 --polar-signals 0 --alignment-strength 0 --polar-turn 15 --polar-decay 32 --native-fields 0 --mutation-budget -1] [--quorum-metabolism 0|1 --quorum-eta-percent 100..140 --corpse-field 0|1 --bilateral-sensing 0|1 --resource-thermostat 0|1 --population-pi 0|1] [--legacy-live-readback] [--full-cell-layout] [--compact-cell-layout] [--gpu-profile] [--legacy-submit] [--ungrouped-live] [--hash-genomes] [--final-only-files] [--stream-port PORT --analysis-min-ms N --analysis-on-demand --live-telemetry --no-report-file --record-snapshots]");
         return;
     }
     let o = parse().unwrap_or_else(|e| panic!("{e}"));
@@ -2453,6 +2663,7 @@ fn main() {
     };
     let write_files = o.stream_port == 0 || o.record_snapshots;
     let mut analysis_bytes = 0u64;
+    let mut analysis_binary_bytes = 0u64;
     let mut wire_bytes = 0u64;
     let mut disk_bytes = 0u64;
     let mut last_analysis: Option<Instant> = None;
@@ -2525,6 +2736,11 @@ fn main() {
     drop(c);
     drop(w);
     drop(f);
+    let telemetry: Vec<_> = if o.live_telemetry && stream.is_some() { worlds.iter().map(|w| telemetry::Reduction::new(w,&o)).collect() } else { Vec::new() };
+    let mut last_telemetry: Option<Instant> = None;
+    let mut telemetry_bytes=0u64;
+    let mut telemetry_samples=0u64;
+    let mut telemetry_seconds=0.0f64;
     let mut trace = Trace::default();
     // Group only worlds that share a device. Each world has private uniform and storage buffers.
     // Per-world compute pass order remains identical, with the same tick written before submission.
@@ -2548,6 +2764,14 @@ fn main() {
     let mut checked = Instant::now();
     let mut last_live: Option<Instant> = None;
     let mut latency = Vec::new();
+    let mut live_publish_age = Vec::new();
+    let mut live_skipped = 0u64;
+    let mut max_pending_live = 0usize;
+    let mut analysis_stream_bytes = 0u64;
+    let analysis_request = o.out.join("analysis.request");
+    let mut requested_analysis = false;
+    let mut manual_analysis_count = 0u64;
+    let interactive_queue_ticks = o.interactive_queue_ticks.clamp(1, 32);
     let mut analytical_latency = Vec::new();
     let mut pending_live = VecDeque::new();
     let mut live_schedule_seconds = 0.0f64;
@@ -2568,6 +2792,8 @@ fn main() {
             visual = view_settings(&o.out);
             stop_requested = stop.exists();
             pausing = pause.exists();
+            // Coalesced, explicit detailed snapshot request from the local manager.
+            if o.stream_port != 0 && fs::remove_file(&analysis_request).is_ok() { requested_analysis = true; }
             checked = Instant::now();
         }
         let ending = tick == horizon || stop_requested;
@@ -2626,15 +2852,21 @@ fn main() {
             }
         }
         let early = early_sample;
+        // Keep all scientific/headless and matched-world samples. Single-world live
+        // observation can omit periodic detailed snapshots without changing ticks.
+        let on_demand = o.analysis_on_demand && stream.is_some() && !write_files && worlds.len() == 1;
         let routine = tick == start_tick
-            || tick % o.every == 0
+            || !on_demand && tick % o.every == 0
                 && last_analysis.map_or(true, |t| {
                     t.elapsed() >= Duration::from_millis(o.analysis_min_ms as u64)
                 });
-        if routine || ending || early || pausing {
+        if routine || ending || early || pausing || requested_analysis {
+            if requested_analysis { manual_analysis_count += 1; requested_analysis = false; }
             let profile_start = Instant::now();
             let (snapshots, readback_ms) = snapshot_all(&worlds, &o);
-            analytical_latency.extend(readback_ms);
+            if analytical_latency.len() < 4096 {
+                analytical_latency.extend(readback_ms.into_iter().take(4096 - analytical_latency.len()));
+            }
             perf[1] += profile_start.elapsed().as_secs_f64();
             counts[1] += 1;
             for snapshot in &snapshots {
@@ -2645,7 +2877,7 @@ fn main() {
                 );
             } // Small validation runs check that GPU projection agrees byte-for-byte with authoritative state.
             if o.verify_weights && o.cap <= 1024 && (tick == 0 || ending) {
-                // Check the entire FLV1 wire, including device grouping and world order.
+                // Check the entire FLV2 wire, including device grouping and world order.
                 let mut grouped = o.clone();
                 grouped.legacy_live = false;
                 grouped.ungrouped_live = false;
@@ -2659,16 +2891,21 @@ fn main() {
                 );
                 for (w, snapshot) in worlds.iter().zip(&snapshots) {
                     let packed = w.gpu.read_many(
-                        &[(&w.live, 0, o.cap as u64 * 48)],
+                        &[(&w.live, 0, o.cap as u64 * o.live_stride() as u64)],
                         Some((&w.live_bind, o.cap)),
                     );
                     for (raw, compact) in snapshot
                         .cell_bytes
                         .chunks_exact(CELL_CANONICAL_BYTES)
-                        .zip(packed.chunks_exact(48))
+                        .zip(packed.chunks_exact(o.live_stride()))
                     {
                         let expected = pack_legacy(&bytemuck::pod_read_unaligned::<Cell>(raw));
-                        let actual: [u32; 12] = bytemuck::pod_read_unaligned(compact);
+                        let actual: [u32; 20] = bytemuck::pod_read_unaligned(&compact[..80]);
+                        if o.developmental_controller==1 {
+                            let expected_id=pack_identity(&bytemuck::pod_read_unaligned::<Cell>(raw),o.hidden_size);
+                            let actual_id:[u32;4]=bytemuck::pod_read_unaligned(&compact[80..]);
+                            assert_eq!(actual_id,expected_id,"identity projection mismatch");
+                        }
                         assert_eq!(actual, expected, "live projection mismatch at tick {tick}");
                     }
                 }
@@ -2702,7 +2939,9 @@ fn main() {
             let secs = start.elapsed().saturating_sub(paused_time).as_secs_f64();
             let frame = Frame {
                 founding_bank_hashes: &bank_hashes,
-                model: if o.banked() {
+                model: if o.developmental_controller==1 || o.developmental_lifecycle==1 {
+                    "NPF-WGPU-24-development"
+                } else if o.banked() {
                     "NPF-WGPU-15-bank"
                 } else if o.medium_flow != 0 {
                     "NPF-WGPU-14-flow"
@@ -2729,14 +2968,24 @@ fn main() {
             };
             let analysis_start = Instant::now();
             let save_frame = write_files && (!o.final_only_files || ending);
-            if stream.is_some() || save_frame {
+            if stream.is_some() {
+                let bytes = analysis_wire::encode(&frame);
+                analysis_binary_bytes += bytes.len() as u64;
+                publish(&mut stream, 1, &bytes).expect("publish analytical frame");
+                wire_bytes += bytes.len() as u64 + 5;
+                analysis_stream_bytes += bytes.len() as u64 + 5;
+                if !telemetry.is_empty() {
+                    let totals:Vec<_>=snapshots.iter().map(telemetry::Totals::from_snapshot).collect();
+                    let packet=serde_json::to_vec(&serde_json::json!({"tick":tick,"worlds":totals})).unwrap();
+                    publish(&mut stream,3,&packet).expect("publish telemetry");
+                    telemetry_bytes+=packet.len() as u64+5; wire_bytes+=packet.len() as u64+5; telemetry_samples+=1; last_telemetry=Some(Instant::now());
+                }
+            }
+            // JSON files remain the scientific export / offline compatibility format.
+            if save_frame {
                 let bytes = serde_json::to_vec(&frame).unwrap();
                 analysis_bytes += bytes.len() as u64;
-                if stream.is_some() {
-                    publish(&mut stream, 1, &bytes).expect("publish analytical frame");
-                    wire_bytes += bytes.len() as u64 + 5;
-                }
-                if save_frame {
+                {
                     disk_bytes += bytes.len() as u64;
                     let temp = o.out.join("latest.tmp");
                     fs::write(&temp, &bytes).unwrap(); // Windows readers/antivirus can briefly hold a destination handle. Retry
@@ -2761,8 +3010,8 @@ fn main() {
                 }
             }
             last_analysis = Some(Instant::now());
-            if write_files || ending {
-                let mut summary = serde_json::json!({"tick":tick,"intervention":&intervention,"trace":&trace,"population":snapshots.iter().map(|s|s.population).collect::<Vec<_>>(),"generation":snapshots.iter().map(|s|s.generations).collect::<Vec<_>>(),"mean_generation":snapshots.iter().map(|s|s.mean_generation).collect::<Vec<_>>(),"mean_age":snapshots.iter().map(|s|s.mean_age).collect::<Vec<_>>(),"births":snapshots.iter().map(|s|s.births).collect::<Vec<_>>(),"deaths":snapshots.iter().map(|s|s.deaths).collect::<Vec<_>>(),"immigrants":snapshots.iter().map(|s|s.immigrants).collect::<Vec<_>>(),"immigration_energy":snapshots.iter().map(|s|s.immigration_energy).collect::<Vec<_>>(),"lineages":snapshots.iter().map(|s|s.lineages).collect::<Vec<_>>(),"total_energy":snapshots.iter().map(|s|s.total_energy).collect::<Vec<_>>(),"field_energy":snapshots.iter().map(|s|s.field_energy).collect::<Vec<_>>(),"reserve_energy":snapshots.iter().map(|s|s.reserve_energy).collect::<Vec<_>>(),"density_signature":snapshots.iter().map(|s|density_signature(&s.density,o.grid)).collect::<Vec<_>>(),"hashes":snapshots.iter().map(|s|&s.state_hash).collect::<Vec<_>>(),"control_matches_twin":twin,"genomes_match_at_final":genomes,"density_distance":frame.density_distance,"resource_distance":frame.resource_distance,"wall_ticks_per_second":frame.wall_ticks_per_second});
+            if write_files || (ending && !o.no_report_file) {
+                let mut summary = serde_json::json!({"tick":tick,"intervention":&intervention,"trace":&trace,"population":snapshots.iter().map(|s|s.population).collect::<Vec<_>>(),"generation":snapshots.iter().map(|s|s.generations).collect::<Vec<_>>(),"mean_generation":snapshots.iter().map(|s|s.mean_generation).collect::<Vec<_>>(),"mean_age":snapshots.iter().map(|s|s.mean_age).collect::<Vec<_>>(),"births":snapshots.iter().map(|s|s.births).collect::<Vec<_>>(),"deaths":snapshots.iter().map(|s|s.deaths).collect::<Vec<_>>(),"immigrants":snapshots.iter().map(|s|s.immigrants).collect::<Vec<_>>(),"immigration_energy":snapshots.iter().map(|s|s.immigration_energy).collect::<Vec<_>>(),"lineages":snapshots.iter().map(|s|s.lineages).collect::<Vec<_>>(),"total_energy":snapshots.iter().map(|s|s.total_energy).collect::<Vec<_>>(),"field_energy":snapshots.iter().map(|s|s.field_energy).collect::<Vec<_>>(),"reserve_energy":snapshots.iter().map(|s|s.reserve_energy).collect::<Vec<_>>(),"corpse_units":snapshots.iter().map(|s|s.corpse_units).collect::<Vec<_>>(),"density_signature":snapshots.iter().map(|s|density_signature(&s.density,o.grid)).collect::<Vec<_>>(),"hashes":snapshots.iter().map(|s|&s.state_hash).collect::<Vec<_>>(),"control_matches_twin":twin,"genomes_match_at_final":genomes,"density_distance":frame.density_distance,"resource_distance":frame.resource_distance,"wall_ticks_per_second":frame.wall_ticks_per_second});
                 // Compact headless sample for offline morphology. No additional GPU readback.
                 if snapshots.len() == 1 {
                     summary["morphology_points"] = serde_json::json!(snapshots[0]
@@ -2775,28 +3024,37 @@ fn main() {
             }
             analysis_cpu += analysis_start.elapsed().as_secs_f64();
         }
+        // Low-frequency, read-only totals do not serialize individual cells or fields.
+        if !telemetry.is_empty() && last_telemetry.map_or(true,|t|t.elapsed()>=Duration::from_secs(1)) {
+            let started=Instant::now();
+            let totals:Vec<_>=telemetry.iter().zip(&worlds).map(|(r,w)|r.sample(w)).collect();
+            let packet=serde_json::to_vec(&serde_json::json!({"tick":tick,"worlds":totals})).unwrap();
+            publish(&mut stream,3,&packet).expect("publish telemetry");
+            telemetry_bytes+=packet.len() as u64+5; wire_bytes+=packet.len() as u64+5; telemetry_samples+=1;
+            telemetry_seconds+=started.elapsed().as_secs_f64();last_telemetry=Some(Instant::now());
+        }
+        // Retire completed samples immediately instead of waiting for two newer samples.
+        // FIFO order preserves the original sample ordering, including grouped devices.
+        while pending_live.front_mut().is_some_and(|p: &mut PendingLiveFrame<'_>| p.ready()) {
+            publish_pending_live(pending_live.pop_front().unwrap(), &worlds, &o, &mut stream,
+                &mut perf, &mut counts, &mut latency, &mut live_publish_age, &mut wire_bytes, &mut disk_bytes);
+        }
         if visual.0 > 0
-            && (tick == 0
-                || ending
-                || pausing
+            && (tick == start_tick || ending || pausing
                 || last_live.map_or(true, |t| t.elapsed().as_secs_f64() >= 1.0 / visual.0 as f64))
         {
-            if pending_live.len() >= 2 {
-                publish_pending_live(
-                    pending_live.pop_front().unwrap(),
-                    &worlds,
-                    &o,
-                    &mut stream,
-                    &mut perf,
-                    &mut counts,
-                    &mut latency,
-                    &mut wire_bytes,
-                    &mut disk_bytes,
-                );
+            // Never drop a terminal or pause-boundary observation. Ordinary live samples
+            // may be skipped when both staging entries are occupied; physics never skips.
+            if pending_live.len() >= 2 && (ending || pausing) {
+                publish_pending_live(pending_live.pop_front().unwrap(), &worlds, &o, &mut stream,
+                    &mut perf, &mut counts, &mut latency, &mut live_publish_age, &mut wire_bytes, &mut disk_bytes);
             }
-            let scheduled = Instant::now();
-            pending_live.push_back(begin_live_frame(&worlds, &o, tick));
-            live_schedule_seconds += scheduled.elapsed().as_secs_f64();
+            if pending_live.len() < 2 {
+                let scheduled = Instant::now();
+                pending_live.push_back(begin_live_frame(&worlds, &o, tick));
+                live_schedule_seconds += scheduled.elapsed().as_secs_f64();
+                max_pending_live = max_pending_live.max(pending_live.len());
+            } else { live_skipped += 1; }
             last_live = Some(Instant::now());
         }
         if pausing && pause.exists() && !ending {
@@ -2809,6 +3067,7 @@ fn main() {
                     &mut perf,
                     &mut counts,
                     &mut latency,
+                    &mut live_publish_age,
                     &mut wire_bytes,
                     &mut disk_bytes,
                 );
@@ -2828,14 +3087,22 @@ fn main() {
             pausing = false;
             stop_requested = stop.exists();
         }
-        // Bound in-flight submissions in headless intervals, preventing unbounded queue growth.
-        if tick % 32 == 0 {
+        // Headless batching retains its old 32-tick drain; live view bounds queue depth
+        // to a much smaller window. Submission/pass order is unchanged.
+        let drain_ticks = if visual.0 > 0 { interactive_queue_ticks } else { 32 };
+        if tick % drain_ticks == 0 {
             let t = Instant::now();
             for gpu in devices.values() {
                 gpu.device.poll(wgpu::Maintain::Wait);
             }
             perf[3] += t.elapsed().as_secs_f64();
             counts[3] += 1;
+            // A drain also completes preceding map callbacks. Publish before any
+            // rate-limit sleep rather than holding a ready frame another tick.
+            while pending_live.front_mut().is_some_and(|p: &mut PendingLiveFrame<'_>| p.ready()) {
+                publish_pending_live(pending_live.pop_front().unwrap(), &worlds, &o, &mut stream,
+                    &mut perf, &mut counts, &mut latency, &mut live_publish_age, &mut wire_bytes, &mut disk_bytes);
+            }
         }
         if ending {
             break;
@@ -2854,6 +3121,7 @@ fn main() {
             &mut perf,
             &mut counts,
             &mut latency,
+            &mut live_publish_age,
             &mut wire_bytes,
             &mut disk_bytes,
         );
@@ -2864,10 +3132,17 @@ fn main() {
     if let Some(path) = &o.save {
         checkpoint::save(path, &o, &worlds[0], final_tick, &adapter).expect("save world A");
     }
+    if let Some(path)=&o.evaluation_map {evaluation_map::save(path,&worlds[0],&o,final_tick).expect("save GPU evaluation map");}
+    // Pure exploration does not need to assemble or write a diagnostic report.
+    if o.no_report_file {
+        if !all_match { std::process::exit(2); }
+        return;
+    }
     let live_ms = percentiles(&mut latency);
     let analytics_ms = percentiles(&mut analytical_latency);
+    let publish_age_ms = percentiles(&mut live_publish_age);
     let wall_seconds = start.elapsed().saturating_sub(paused_time).as_secs_f64();
-    let gpu_buffer_bytes = worlds.iter().map(World::allocated_bytes).sum::<u64>();
+    let gpu_buffer_bytes = worlds.iter().map(World::allocated_bytes).sum::<u64>()+telemetry.iter().map(telemetry::Reduction::bytes).sum::<u64>();
     let gpu_staging_bytes = devices
         .values()
         .map(|gpu| gpu.staging_allocated_bytes())
@@ -2879,7 +3154,7 @@ fn main() {
             "genome_shards_per_world":if gpu.weight_shard_floats==u32::MAX {1} else {GENOME_SHARDS},
             "genome_shard_bytes":gpu.weight_shard_bytes,
             "genome_shader_shard_floats":gpu.weight_shard_floats,
-            "profile":gpu.profile_json(o.gpu_profile)})
+            "profile":gpu.profile_json(o.gpu_profile, o.profile_start_tick)})
         })
         .collect();
     let report = serde_json::json!({
@@ -2889,13 +3164,13 @@ fn main() {
         "cpu_wall_stage_seconds":{"submit":perf[0],"analytics_read_and_decode":perf[1],
             "live_map_pack_and_publish":perf[2],"live_schedule":live_schedule_seconds,
             "queue_backpressure":perf[3]},
-        "counts":counts,
+        "counts":counts,"telemetry_samples":telemetry_samples,"telemetry_stream_bytes":telemetry_bytes,"telemetry_wall_seconds":telemetry_seconds,
         "live_readback_latency_ms_p50_p95_p99":live_ms,
         "live_ms_first_4096_p50_p95_p99":live_ms,
         "analytical_readback_latency_ms_p50_p95_p99":analytics_ms,
         "live_readback_groups_per_sample":if o.legacy_live||o.ungrouped_live{worlds.len()}else{devices.len()},
-        "live_bytes_per_slot":48,
-        "live_readback_source_bytes_per_slot":if o.legacy_live{o.cell_stride()}else{48},
+        "live_bytes_per_slot":o.live_stride(),
+        "live_readback_source_bytes_per_slot":if o.legacy_live{o.cell_stride()}else{o.live_stride()},
         "gpu_cell_record_bytes_per_slot":o.cell_stride(),
         "gpu_cell_layout":if o.compact_cells(){format!("compact-H{}",o.hidden_size)}else{"full-H64".to_owned()},
         "device_genome_entries":o.device_genomes(),"genome_entries":o.genome_slots(),"cohort_sizes":o.cohort_sizes(),"frozen_bank":o.banked(),
@@ -2904,12 +3179,18 @@ fn main() {
         "gpu_buffer_bytes":gpu_buffer_bytes,
         "gpu_staging_bytes_allocated":gpu_staging_bytes,
         "gpu_profile":gpu_profiles,
-        "live_wire_format":"FLV1","analysis_json_bytes":analysis_bytes,
+        "live_wire_format":if o.developmental_controller==1 {"FLV3"}else{"FLV2"},"analysis_json_bytes":analysis_bytes,"analysis_binary_bytes":analysis_binary_bytes,"analysis_wire_format":"FLA1",
         "stream_bytes":wire_bytes,"frame_file_bytes_attempted":disk_bytes,
-        "analysis_min_ms":o.analysis_min_ms,"record_snapshots":write_files,
+        "analysis_min_ms":o.analysis_min_ms,"analysis_on_demand":o.analysis_on_demand && stream.is_some() && !write_files && worlds.len()==1,"record_snapshots":write_files,
         "final_only_files":o.final_only_files,"tick_submissions":submission_count,
         "analysis_encode_publish_seconds":analysis_cpu,
-        "notes":"Readback latency is host-observed time from mapped-copy scheduling to map completion; it includes queue wait and can overlap simulation work. GPU buffer and staging totals are engine allocations, not total board VRAM. CPU stage intervals include waits; kernel times require --gpu-profile."
+        "observation_report_version":2,"interactive_queue_ticks":interactive_queue_ticks,
+        "live_publish_age_ms_p50_p95_p99":publish_age_ms,"live_skipped_busy":live_skipped,
+        "live_max_pending":max_pending_live,"manual_analysis_count":manual_analysis_count,
+        "analysis_stream_bytes":analysis_stream_bytes,"live_stream_bytes":wire_bytes.saturating_sub(analysis_stream_bytes),
+        "live_samples_per_second":counts[2] as f64 / wall_seconds.max(1e-9),
+        "analysis_samples_per_second":counts[1] as f64 / wall_seconds.max(1e-9),
+        "notes":"V2 readback latency ends at host map callback (includes queue wait and polling cadence). Publish age includes retirement, pack and transport. V1 latency included delayed retirement; not directly comparable. GPU buffer totals exclude driver memory. CPU intervals include waits; kernel times require --gpu-profile."
     });
     let _ = fs::write(
         o.out.join("performance.json"),
@@ -3146,6 +3427,34 @@ mod tests {
         }
     }
     #[test]
+    fn unified_shader_parses_and_validates() {
+        for hidden_size in [8,16,32,64] {
+            let o=Opt { hidden_size, cubic_sampling:1, independent_steering:1, neural_tanh:1,
+                turnover_rate:0.02, medium_lifetime:96, long_lifetime:256, sensor_frame:3,
+                polar_signals:1, controller_mode:1, genome_groups:4, ..Opt::default() };
+            for shader in [o.shader(),o.shader_with_shards(1024)] {
+                let m=naga::front::wgsl::parse_str(&shader).expect("unified WGSL parse");
+                naga::valid::Validator::new(naga::valid::ValidationFlags::all(),naga::valid::Capabilities::all()).validate(&m).expect("unified WGSL validate");
+            }
+        }
+    }
+    #[test]
+    fn developmental_shader_layouts_validate() {
+        for hidden_size in [8,16,32] {
+            for identity_enabled in [0,1] {
+                let o=Opt{hidden_size,identity_enabled,developmental_controller:1,developmental_lifecycle:1,
+                    cubic_sampling:1,independent_steering:1,neural_tanh:1,turnover_rate:0.012,
+                    sensor_frame:3,polar_signals:1,controller_mode:1,genome_groups:4,..Opt::default()};
+                assert_eq!(o.parameters(),o.base_parameters()+17*hidden_size+24*(hidden_size+1)+832);
+                assert_eq!(o.live_stride(),96);
+                for shader in [o.shader(),o.shader_with_shards(1024),o.live_shader()] {
+                    let m=naga::front::wgsl::parse_str(&shader).expect("development WGSL parse");
+                    naga::valid::Validator::new(naga::valid::ValidationFlags::all(),naga::valid::Capabilities::all()).validate(&m).expect("development WGSL validate");
+                }
+            }
+        }
+    }
+    #[test]
     fn live_pack_layout() {
         let mut c = Cell::zeroed();
         c.alive = 1;
@@ -3165,7 +3474,7 @@ mod tests {
             a,
             [
                 raw[5], raw[7], raw[6], raw[0], raw[1], raw[2], raw[3], raw[4], raw[9], raw[8],
-                raw[93], 0
+                raw[93], 0, raw[12], raw[13], raw[14], raw[15], raw[16], raw[17], raw[18], raw[19]
             ]
         );
     }
@@ -3195,9 +3504,10 @@ mod tests {
     }
     #[test]
     fn compact_cell_layout_round_trips_canonical_state() {
-        for hidden_size in [8, 16] {
+        for (hidden_size, developmental_controller) in [(8, 0), (16, 0), (8, 1), (16, 1)] {
             let o = Opt {
                 hidden_size,
+                developmental_controller,
                 compact_cell_layout: hidden_size == 16,
                 initial: 2,
                 cap: 3,
@@ -3209,24 +3519,32 @@ mod tests {
             cells[0].founder = 7;
             cells[0].energy = 1234;
             cells[0].a[17] = -0.375;
-            for i in 0..hidden_size {
+            // Developmental layouts also retain 16 identity and 8 action lanes.
+            let stored_hidden = hidden_size + 24 * developmental_controller as usize;
+            assert_eq!(o.stored_hidden(), stored_hidden);
+            for i in 0..stored_hidden {
                 cells[0].h[i] = i as f32 * 0.125 - 0.5;
             }
             let packed = pack_gpu_cells(&cells, &o);
-            assert_eq!(o.cell_stride(), 136 + hidden_size * 4);
+            assert_eq!(o.cell_stride(), 136 + stored_hidden * 4);
             assert_eq!(packed.len(), o.cap as usize * o.cell_stride());
             let unpacked = unpack_gpu_cells(&packed, &o);
             assert_eq!(unpacked.len(), cells.len() * CELL_CANONICAL_BYTES);
             for (index, raw) in unpacked.chunks_exact(CELL_CANONICAL_BYTES).enumerate() {
                 let actual = bytemuck::pod_read_unaligned::<Cell>(raw);
                 let mut expected = cells[index];
-                expected.h[hidden_size..].fill(0.0);
+                expected.h[stored_hidden..].fill(0.0);
                 assert_eq!(bytemuck::bytes_of(&actual), bytemuck::bytes_of(&expected));
             }
             let shader = o.shader();
-            assert!(shader.contains("h: array<f32,H>"));
-            assert!(shader.contains("var nh: array<f32,H>"));
-            assert_eq!(o.cell_stride() / 4, 34 + hidden_size);
+            // The generator emits the stored state width, not the recurrence constant H.
+            assert!(shader.contains(&format!("h: array<f32,{}>", stored_hidden)));
+            assert!(shader.contains(&format!("var nh: array<f32,{}>", stored_hidden)));
+            assert_eq!(o.cell_stride() / 4, 34 + stored_hidden);
+            let live_shader = o.live_shader();
+            assert!(live_shader.contains(&format!("const CELL_STRIDE_WORDS: u32 = {}u;", 34 + stored_hidden)));
+            assert!(live_shader.contains(&format!("const CELL_ACTION_OFFSET: u32 = {}u;", 29 + stored_hidden)));
+            assert!(live_shader.contains(&format!("const ID_OFFSET: u32 = {}u;", 12 + hidden_size)));
         }
     }
     #[test]

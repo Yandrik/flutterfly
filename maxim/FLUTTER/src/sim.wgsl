@@ -1,3 +1,20 @@
+const DEV_LIFECYCLE: u32 = 0u;
+const QUORUM_METABOLISM: u32 = 0u;
+const CORPSE_FIELD: u32 = 0u;
+const BILATERAL_SENSING: u32 = 0u;
+const RESOURCE_THERMOSTAT: u32 = 0u;
+const POPULATION_PI: u32 = 0u;
+const QUORUM_ETA_PERCENT: u32 = 100u;
+
+const DEV_CONTROLLER: u32 = 0u;
+const IDENTITY_ENABLED: u32 = 1u;
+const CUBIC_SAMPLING: u32 = 0u;
+const INDEPENDENT_STEERING: u32 = 0u;
+const NEURAL_TANH: u32 = 0u;
+const TURNOVER_RATE: f32 = 0.0;
+const TURNOVER_TARGET: u32 = 56u;
+const MEDIUM_LIFETIME: u32 = 0u;
+const LONG_LIFETIME: u32 = 0u;
 // NPF-WGPU-6: independent neural particle field prototype. See README for deviations.
 const F: u32 = 16u;
 const MEDIUM_FLOW: u32 = 0u;
@@ -38,8 +55,17 @@ fn hash32(v: u32) -> u32 {
     x = (x ^ (x >> 15u)) * 0x846ca68bu; return x ^ (x >> 16u);
 }
 fn rand01(v: u32) -> f32 { return f32(hash32(v) >> 8u) * (1.0/16777216.0); }
+// BEGIN_PERIODIC_COORD
+// Use only nonnegative unsigned remainder, even for i32::MIN. This avoids
+// the signed-remainder seam failure documented in docs/MEDIUM_FLOW.md.
+fn periodic_coord(v:i32,g:u32)->u32 {
+    if v>=0 {return u32(v)%g;}
+    let rem=(0u-bitcast<u32>(v))%g;
+    return select(g-rem,0u,rem==0u);
+}
+// END_PERIODIC_COORD
 fn wrap_index(x: i32, y: i32) -> u32 {
-    let g = i32(cfg.grid); return u32((y % g + g) % g) * cfg.grid + u32((x % g + g) % g);
+    return periodic_coord(y,cfg.grid)*cfg.grid+periodic_coord(x,cfg.grid);
 }
 fn wrap_pos(v: f32) -> f32 { let g = f32(cfg.grid); let q=v-floor(v/g)*g; return select(q,0.0,q>=g); }
 fn bin_at(x: f32,y: f32) -> u32 { return wrap_index(i32(floor(x)),i32(floor(y))); }
@@ -72,12 +98,23 @@ fn local_density(pos:vec2<f32>) -> f32 {
 fn recycle_energy(amount:u32,fp:Footprint) {
     for(var k=0u;k<select(1u,4u,cfg.cic==1u);k++){atomicAdd(&acc[fp.ids[k]].recycle,portion(amount,fp,k));}
 }
+// Corpses reuse the mutually exclusive donation plane (v[15], reserve_gift).
+// Mass is a chemical concentration proxy, not stored nutrient energy.
+fn deposit_corpse(fp:Footprint) {
+    if CORPSE_FIELD==1u {
+        for(var k=0u;k<select(1u,4u,cfg.cic==1u);k++) {
+            atomicAdd(&acc[fp.ids[k]].reserve_gift,portion(1843u,fp,k));
+        }
+    }
+}
+// ECOLOGY_FUNCTIONS
 fn norm_field(v: i32, c: u32) -> f32 {
     if c == 0u || c == 15u { return f32(v)/4096.0; }
     if c == 1u { return min(f32(v)/(8.0*f32(density_units())), 1.0); }
     return clamp(f32(v)/512.0,-1.0,1.0);
 }
 fn sample_field(pos: vec2<f32>, c: u32) -> f32 {
+    if CUBIC_SAMPLING==1u {return cubic_sample(pos,c).x;}
     let stride=signal_stride(c);let qpos=pos/f32(stride);let p=floor(qpos);let q=fract(qpos);let x=i32(p.x);let y=i32(p.y);
     let a=native_value(x,y,c,stride);let b=native_value(x+1,y,c,stride);
     let d=native_value(x,y+1,c,stride);let e=native_value(x+1,y+1,c,stride);
@@ -97,8 +134,8 @@ fn level_offset(stride:u32)->u32 {
     if stride==2u {return fine;}if stride==8u {return fine+fine/4u;}return 0u;
 }
 fn level_index(x:i32,y:i32,stride:u32)->u32 {
-    let g=i32(cfg.grid/stride);
-    return level_offset(stride)+u32((y%g+g)%g)*u32(g)+u32((x%g+g)%g);
+    let g=cfg.grid/stride;
+    return level_offset(stride)+periodic_coord(y,g)*g+periodic_coord(x,g);
 }
 fn field_slots()->u32 {let fine=cfg.grid*cfg.grid;return fine+select(0u,fine/4u+fine/64u,cfg.native_fields==1u);}
 fn level_footprint(pos:vec2<f32>,stride:u32)->Footprint {
@@ -155,7 +192,7 @@ fn native_diffuse(j:u32) {
         if signal_stride(c)!=stride {continue;}
         let v=old_field[j].v[c];let k=max(8,i32(cfg.signal_diff));
         let z=v-4*(v/k)+old_field[n].v[c]/k+old_field[s].v[c]/k+old_field[w].v[c]/k+old_field[e].v[c]/k;
-        let lifetime=i32(cfg.signal_decay)*select(8,3,stride==2u);
+        let derived=cfg.signal_decay*select(8u,3u,stride==2u);let custom_lifetime=select(LONG_LIFETIME,MEDIUM_LIFETIME,stride==2u);let lifetime=i32(select(derived,custom_lifetime,custom_lifetime>0u));
         let loss=(abs(z)+lifetime-1)/lifetime;
         mid_field[j].v[c]=z-select(-loss,loss,z>=0);
     }
@@ -186,7 +223,20 @@ fn sample_polar(pos:vec2<f32>)->vec2<f32> {
     return (a*(1.0-q.x)+b*q.x)*(1.0-q.y)+(d*(1.0-q.x)+e*q.x)*q.y;
 }
 // Value and exact within-texel derivative of bilinear interpolation, four fetches.
+// Tensor cubic B-spline, as in both Yannik samplers; FLUTTER native storage and normalization retained.
+fn cubic_weights(t:f32)->vec4<f32>{let u=1.0-t;return vec4<f32>(u*u*u,3.0*t*t*t-6.0*t*t+4.0,-3.0*t*t*t+3.0*t*t+3.0*t+1.0,t*t*t)/6.0;}
+fn cubic_derivative(t:f32)->vec4<f32>{let u=1.0-t;return vec4<f32>(-0.5*u*u,1.5*t*t-2.0*t,-1.5*t*t+t+0.5,0.5*t*t);}
+fn cubic_sample(pos:vec2<f32>,c:u32)->vec3<f32>{
+    let stride=signal_stride(c);let q=pos/f32(stride);let p=vec2<i32>(floor(q));let f=fract(q);
+    let wx=cubic_weights(f.x);let wy=cubic_weights(f.y);let dx=cubic_derivative(f.x);let dy=cubic_derivative(f.y);
+    var result=vec3<f32>(0.0);
+    for(var y=0u;y<4u;y++){for(var x=0u;x<4u;x++){
+        let v=native_value(p.x+i32(x)-1,p.y+i32(y)-1,c,stride);
+        result+=v*vec3<f32>(wx[x]*wy[y],dx[x]*wy[y],wx[x]*dy[y]);
+    }}return vec3<f32>(result.x,result.yz/f32(stride));
+}
 fn sample_gradient(pos:vec2<f32>,c:u32)->vec3<f32> {
+    if CUBIC_SAMPLING==1u {return cubic_sample(pos,c);}
     let stride=signal_stride(c);let qpos=pos/f32(stride);let p=floor(qpos);let q=fract(qpos);let x=i32(p.x);let y=i32(p.y);
     let a=native_value(x,y,c,stride);let b=native_value(x+1,y,c,stride);
     let d=native_value(x,y+1,c,stride);let e=native_value(x+1,y+1,c,stride);
@@ -242,6 +292,7 @@ fn metabolic_efficiency(pos:vec2<f32>,gene:vec3<f32>) -> f32 {
 }
 // Bounded odd activation; avoids backend-specific tanh implementation.
 fn squash(x: f32) -> f32 { return x/(1.0+abs(x)); }
+fn neural_activation(x:f32)->f32 {if NEURAL_TANH==1u {return tanh(clamp(x,-12.0,12.0));}return squash(x);}
 @compute @workgroup_size(64)
 fn clear(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j=gid.x;
@@ -251,10 +302,12 @@ fn clear(@builtin(global_invocation_id) gid: vec3<u32>) {
         for(var c=0u;c<13u;c++){atomicStore(&acc[j].signal[c],0);}
         atomicStore(&acc[j].reserve_demand,0u); atomicStore(&acc[j].reserve_used,0u); atomicStore(&acc[j].reserve_gift,0u);
     }
+    if j==0u {atomicStore(&birth[cfg.cap].winner,0u);}
     if j<cfg.cap { atomicStore(&birth[j].winner,NONE); birth[j].target_slot=NONE; }
 }
 // Three moving Gaussian sources. Shared seed and tick give all worlds the same forcing.
 fn source_at(pos: vec2<f32>) -> i32 {
+    if cfg.supply==0u {return 0;}
     let epoch=cfg.tick/cfg.source_period;
     let t=f32(cfg.tick%cfg.source_period)/f32(cfg.source_period);
     let blend=t*t*(3.0-2.0*t);
@@ -292,7 +345,7 @@ fn diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
         if c==1u {mid_field[j].v[c]=v;continue;}
         // Conservative integer edge flux before source, signal decay, and clipping.
         var k=select(i32(cfg.signal_diff),16,c==0u);
-        if c==15u { k=i32(cfg.reserve_diff); }
+        if c==15u { k=i32(cfg.reserve_diff);if CORPSE_FIELD==1u {k=16;} }
         if (cfg.morphogen_scale>0u || cfg.native_fields==1u) && c>=6u && c<=14u {k=max(8,k);}
         var z=v-4*(v/k)+old_field[n].v[c]/k+old_field[s].v[c]/k+old_field[w].v[c]/k+old_field[e].v[c]/k;
         // Optional dyadic transport: local flux plus periodically changing long-range
@@ -311,18 +364,29 @@ fn diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if c==0u {
             // Fixed smooth patchy resource supply, not a cell-specific reward.
-            let tile=max(1u,cfg.grid/8u);
-            let resource_patch=hash32(u32(x)/tile+131u*(u32(y)/tile)+cfg.seed)%9u;
-            let source_units=select(3+i32(resource_patch),0,cfg.resource_mode==1u && resource_patch<6u);
-            var injection=source_units*i32(cfg.supply)/100;
-            if cfg.resource_mode==2u { injection=source_at(vec2<f32>(f32(x)+0.5,f32(y)+0.5)); }
+            var injection=0;
+            if cfg.supply>0u {
+                if cfg.resource_mode==2u {injection=source_at(vec2<f32>(f32(x)+0.5,f32(y)+0.5));}
+                else {
+                    let tile=max(1u,cfg.grid/8u);
+                    let resource_patch=hash32(u32(x)/tile+131u*(u32(y)/tile)+cfg.seed)%9u;
+                    let source_units=select(3+i32(resource_patch),0,cfg.resource_mode==1u && resource_patch<6u);
+                    injection=source_units*i32(cfg.supply)/100;
+                }
+            }
             if cfg.resource_decay>1u {let life=i32(cfg.resource_decay);z=max(0,z-(z+life-1)/life);}
-            z=min(ECAP,z+injection+i32(cfg.ambient));
-        } else if c==15u { z=z-z/i32(cfg.reserve_decay); } else if is_polar_channel(c) {
+            if RESOURCE_THERMOSTAT==1u {
+                // Scale the integer injection; rounding is intentionally part of this ecology.
+                z=min(ECAP,z+i32(round(f32(injection+i32(cfg.ambient))*feedback_scale())));
+            } else {z=min(ECAP,z+injection+i32(cfg.ambient));}
+        } else if c==15u {
+            if CORPSE_FIELD==1u {z=max(0,z-(max(z,0)+32)/33);}
+            else {z=z-z/i32(cfg.reserve_decay);}
+        } else if is_polar_channel(c) {
             let life=i32(cfg.polar_decay);let loss=(abs(z)+life-1)/life;z-=select(-loss,loss,z>=0);
         } else {
             if cfg.native_fields==0u && cfg.morphogen_scale==0u {z=z-z/i32(cfg.signal_decay);}
-            else {let lifetime=i32(cfg.signal_decay)*select(select(8,3,c<=10u),1,c<=5u);
+            else {let derived=cfg.signal_decay*select(select(8u,3u,c<=10u),1u,c<=5u);let custom_lifetime=select(select(LONG_LIFETIME,MEDIUM_LIFETIME,c<=10u),0u,c<=5u);let lifetime=i32(select(derived,custom_lifetime,custom_lifetime>0u));
                 // Round decay away from zero to avoid immortal low-amplitude residue.
                 let loss=(abs(z)+lifetime-1)/lifetime;
                 z-=select(-loss,loss,z>=0);
@@ -369,9 +433,37 @@ fn blur_vertical(@builtin(global_invocation_id) gid:vec3<u32>) {
         mid_field[j].v[c]=z;
     }
 }
+// Appended controller parameters: per-neuron leak, identity input matrix,
+// 4 independent emissions + 4 contour motors + 16 identity drives, 26x16 gain and bias maps.
+fn base_parameters()->u32{return H*(I+H+1u)+O*(H+1u);}
+fn identity_out_offset()->u32{return base_parameters()+17u*H;}
+fn identity_gain_offset()->u32{return identity_out_offset()+24u*(H+1u);}
+fn cell_extra(j:u32,k:u32)->f32{return cells[j].h[H+k];}
+fn set_extra(j:u32,k:u32,v:f32){cells[j].h[H+k]=v;}
+fn identity_tune(j:u32,base:u32,k:u32,y:f32)->f32 {
+    if IDENTITY_ENABLED==0u {return y;}
+    let at=base+identity_gain_offset()+16u*k;var gain=0.0;var bias=0.0;
+    for(var q=0u;q<16u;q++){
+        let z=cell_extra(j,q);gain+=weight_at(at+q)*z;bias+=weight_at(at+416u+q)*z;
+    }
+    return (1.0+gain)*y+bias;
+}
+fn developmental_weight(k:u32,r:u32)->f32 {
+    let b=base_parameters();let extra=identity_out_offset();
+    if k>=b && k<b+H {return -1.2+2.4*f32(r>>8u)/16777216.0;}
+    var scale=0.35;
+    if k<H*(I+H) {scale=0.28;}
+    else if k<H*(I+H+1u) {scale=0.14;}
+    else if k<b-O {scale=0.28;}
+    else if k<b {scale=0.14;}
+    else if k<extra {scale=0.28;}
+    else if k<extra+24u*(H+1u) {scale=select(0.28,0.14,(k-extra)%(H+1u)==H);}
+    return (f32((r&65535u)+(r>>16u))/65535.0-1.0)*2.4494897*scale;
+}
 @compute @workgroup_size(64)
 fn propose(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j=gid.x; if j>=cfg.cap || cells[j].alive==0u {return;}
+    if TURNOVER_RATE>0.0 {atomicAdd(&birth[cfg.cap].winner,1u);}
     let p=vec2<f32>(cells[j].x,cells[j].y);
     var dir=vec2<f32>(1.0,0.0);
     let vel=vec2<f32>(cells[j].vx,cells[j].vy);
@@ -381,9 +473,11 @@ fn propose(@builtin(global_invocation_id) gid: vec3<u32>) {
     // demand arbitration still run every tick. K=1 is the original schedule.
     if (cfg.tick%cfg.brain_period)==(j%cfg.brain_period) {
     var obs: array<f32,51>;
+    let sensor_axis=polar_axis(j);
+    let sensor_side=vec2<f32>(-sensor_axis.y,sensor_axis.x);
     for(var c=0u;c<F;c++) {
         if cfg.sensor_frame>=2u {let v=sample_gradient(p,c);obs[c]=v.x;
-            if cfg.sensor_frame==3u {let axis=polar_axis(j);let g=v.yz;obs[F+c]=clamp(dot(g,axis)*4.0,-1.0,1.0);obs[2u*F+c]=clamp(dot(g,vec2<f32>(-axis.y,axis.x))*4.0,-1.0,1.0);}
+            if cfg.sensor_frame==3u {let features=body_gradient_features(v.yz,sensor_axis,sensor_side);obs[F+c]=features.x;obs[2u*F+c]=features.y;}
             else {obs[F+c]=clamp(v.y,-1.0,1.0);obs[2u*F+c]=clamp(v.z,-1.0,1.0);}}
 
         else {obs[c]=sample_field(p,c);
@@ -391,24 +485,56 @@ fn propose(@builtin(global_invocation_id) gid: vec3<u32>) {
         obs[2u*F+c]=sample_field(p+0.70710678*(dir-side),c);}
     }
     obs[48]=f32(cells[j].energy)/8192.0;obs[49]=vel.x/0.5;obs[50]=vel.y/0.5;
-    if cfg.sensor_frame==3u {let axis=polar_axis(j);obs[49]=dot(vel,axis)/0.5;obs[50]=dot(vel,vec2<f32>(-axis.y,axis.x))/0.5;}
+    if cfg.sensor_frame==3u {let axis=polar_axis(j);if BILATERAL_SENSING==1u {obs[49]=length(vel)/0.5;obs[50]=dot(vel,axis)/0.5;}else{obs[49]=dot(vel,axis)/0.5;obs[50]=dot(vel,vec2<f32>(-axis.y,axis.x))/0.5;}}
     let base=genome_index(j)*GENE_STRIDE; var nh: array<f32,64>;
     for(var k=0u;k<H;k++) {
         var z=weight_at(base+H*(I+H)+k);
         for(var q=0u;q<I;q++){z+=weight_at(base+k*I+q)*obs[q];}
         for(var q=0u;q<H;q++){z+=weight_at(base+H*I+k*H+q)*cells[j].h[q];}
-        nh[k]=select(mix(cells[j].h[k],squash(z),f32(cfg.memory_percent)/100.0),squash(z),cfg.memory_percent==100u);
+        var leak=f32(cfg.memory_percent)/100.0;
+        if DEV_CONTROLLER==1u {
+            let idbase=base+base_parameters()+H+k*16u;
+            for(var q=0u;q<16u;q++){z+=weight_at(idbase+q)*cell_extra(j,q);}
+            // The genome supplies distinct memory time constants. Existing global memory controls their scale.
+            leak=clamp(2.0*leak/(1.0+exp(-weight_at(base+base_parameters()+k))),0.0,1.0);
+        }
+        let candidate=neural_activation(z);
+        nh[k]=select(mix(cells[j].h[k],candidate,leak),candidate,leak==1.0);
     }
     let outbase=base+H*(I+H+1u);
     for(var k=0u;k<O;k++){
         var z=weight_at(outbase+O*H+k);
         for(var q=0u;q<H;q++){z+=weight_at(outbase+k*H+q)*nh[q];}
-        cells[j].a[k]=squash(z);
+        let y=neural_activation(z);
+        if DEV_CONTROLLER==1u {cells[j].a[k]=neural_activation(identity_tune(j,base,k,z));}else{cells[j].a[k]=y;}
+    }
+    if DEV_CONTROLLER==1u {
+        let ext=base+identity_out_offset();
+        for(var k=0u;k<24u;k++){
+            let row=ext+k*(H+1u);var z=weight_at(row+H);
+            for(var q=0u;q<H;q++){z+=weight_at(row+q)*nh[q];}
+            let y=neural_activation(z);
+            if k<8u {nh[H+16u+k]=neural_activation(identity_tune(j,base,18u+k,z));}
+            else {
+                // Persistent, bounded identity. Dead zone prevents weak signals from erasing history.
+                let push=sign(y)*max(0.0,abs(y)-0.4)/0.6;
+                nh[H+k-8u]=select(0.0,clamp(cell_extra(j,k-8u)+0.03*push*f32(cfg.brain_period),-1.0,1.0),IDENTITY_ENABLED==1u);
+            }
+        }
     }
     cells[j].h=nh;
     }
     let fp=footprint(p);
-    let demand=u32(clamp((cells[j].a[2]+1.0)*f32(cfg.uptake)*0.5,0.0,f32(cfg.uptake)));
+    var demand=u32(clamp((cells[j].a[2]+1.0)*f32(cfg.uptake)*0.5,0.0,f32(cfg.uptake)));
+    if DEV_LIFECYCLE==1u {
+        // Nutrient-limited uptake, independent of controller. Same exact integer footprint
+        // is used to apportion demand and contested grants. K_m=0.30 nominal energy units.
+        var e=0.0;
+        for(var k=0u;k<select(1u,4u,cfg.cic==1u);k++){
+            e+=f32(max(0,mid_field[fp.ids[k]].v[0]))*f32(portion(256u,fp,k))/256.0;
+        }
+        demand=u32(f32(cfg.uptake)*e/(e+307.2));
+    }
     cells[j].demand=demand;
     let request=u32(max(0.0,cells[j].a[17])*f32(cfg.uptake));
     for(var k=0u;k<select(1u,4u,cfg.cic==1u);k++){
@@ -416,9 +542,37 @@ fn propose(@builtin(global_invocation_id) gid: vec3<u32>) {
         if cfg.donation==1u {atomicAdd(&acc[b].reserve_demand,portion(request,fp,k));}
     }
 }
+fn medium_gradient(pos:vec2<f32>)->vec2<f32> {
+    if cfg.native_fields==0u {return sample_gradient(pos,1u).yz;}
+    let p=pos*0.5;let q=fract(p);let i=vec2<i32>(floor(p));
+    let a=f32(mid_field[level_index(i.x,i.y,2u)].v[1]);
+    let b=f32(mid_field[level_index(i.x+1,i.y,2u)].v[1]);
+    let c=f32(mid_field[level_index(i.x,i.y+1,2u)].v[1]);
+    let d=f32(mid_field[level_index(i.x+1,i.y+1,2u)].v[1]);
+    let norm=8.0*f32(density_units())*select(1.0,7.0,MEDIUM_FLOW>0u);
+    let g=vec2<f32>(mix(b-a,d-c,q.y),mix(c-a,d-b,q.x))/norm;
+    return g/(0.08+medium_density(pos)+length(g));
+}
+fn contour_tangent(g:vec2<f32>,axis:vec2<f32>)->vec2<f32> {
+    let n=vec2<f32>(-g.y,g.x);
+    return n*dot(n,axis)/(0.02+dot(n,n));
+}
 fn relative_gradient(pos:vec2<f32>,c:u32)->vec2<f32> {
     let v=sample_gradient(pos,c);let g=v.yz/(0.08+abs(v.x));return g/(1.0+length(g));
 }
+fn turnover_birth_probability(j:u32,en:u32)->f32 {
+    let n=f32(atomicLoad(&birth[cfg.cap].winner));
+    let population_bias=population_bias_for(n);
+    var score=cells[j].a[3]+0.5*tanh(f32(en)/4096.0-0.5)-population_bias;
+    var beta=2.0;
+    if DEV_LIFECYCLE==1u {
+        // Local contact inhibition and soft nutrition, not a morphology reward.
+        score=cells[j].a[3]+0.25*tanh(f32(en)/2406.0-0.5)-1.2*max(local_density(vec2<f32>(cells[j].x,cells[j].y))-1.05,0.0)-population_bias;
+        beta=2.5;
+    }
+    return TURNOVER_RATE/(1.0+exp(-clamp(beta*score,-12.0,12.0)));
+}
+fn turnover_draw(j:u32)->f32{return rand01(hash32(cfg.seed^0xb54cda56u)^hash32(cfg.tick)^hash32(j)^hash32(cells[j].born));}
 @compute @workgroup_size(64)
 fn settle(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j=gid.x; if j>=cfg.cap || cells[j].alive==0u {return;}
@@ -435,12 +589,25 @@ fn settle(@builtin(global_invocation_id) gid: vec3<u32>) {
             if requested>0u {let grant=portion(request,fp,k)*min(pool,requested)/requested;en+=grant;atomicAdd(&acc[loc].reserve_used,grant);}
         }
     }
-    if cfg.chemistry_strength>0u {en+=min(nutrient_gain,u32(f32(nutrient_gain)*metabolic_efficiency(pos,traits(j).xyz)));}else{en+=nutrient_gain;}
+    if QUORUM_METABOLISM==1u {
+        let eta=quorum_conversion(pos,j);
+        en+=u32(f32(nutrient_gain)*eta.x);
+        en-=min(en,u32(f32(nutrient_gain)*eta.y));
+    } else if cfg.chemistry_strength>0u {en+=min(nutrient_gain,u32(f32(nutrient_gain)*metabolic_efficiency(pos,traits(j).xyz)));}else{en+=nutrient_gain;}
     var velocity=vec2<f32>(cells[j].vx,cells[j].vy)*0.75+0.125*vec2<f32>(cells[j].a[0],cells[j].a[1]);
     if cfg.sensor_frame==3u {
         let axis=polar_axis(j);
-        let motor=cells[j].a[0]*axis+cells[j].a[1]*relative_gradient(pos,0u)+cells[j].a[7]*relative_gradient(pos,1u)+cells[j].a[8]*relative_gradient(pos,2u)+cells[j].a[9]*relative_gradient(pos,7u)+cells[j].a[10]*relative_gradient(pos,11u);
-        velocity=vec2<f32>(cells[j].vx,cells[j].vy)*0.68+0.19*motor/(max(1.0,length(motor)));
+        var motor=cells[j].a[0]*axis+cells[j].a[1]*relative_gradient(pos,0u)+cells[j].a[7]*relative_gradient(pos,1u)+cells[j].a[8]*relative_gradient(pos,2u)+cells[j].a[9]*relative_gradient(pos,7u)+cells[j].a[10]*relative_gradient(pos,11u);
+        if INDEPENDENT_STEERING==1u {
+            // Dedicated motor lanes 0,1,7..10. Chemical outputs never double as motor coefficients.
+            motor=0.45*cells[j].a[0]*axis+cells[j].a[1]*relative_gradient(pos,0u)+cells[j].a[7]*relative_gradient(pos,1u)+cells[j].a[8]*relative_gradient(pos,2u)+cells[j].a[9]*relative_gradient(pos,9u)+cells[j].a[10]*relative_gradient(pos,11u);
+        }
+        if DEV_CONTROLLER==1u && INDEPENDENT_STEERING==1u {
+            let gd=medium_gradient(pos);let gm=relative_gradient(pos,7u);let gl=relative_gradient(pos,11u);let gh=relative_gradient(pos,12u);
+            motor+=cells[j].a[7]*(gd-relative_gradient(pos,1u));
+            motor+=0.45*(cell_extra(j,20u)*contour_tangent(gd,axis)+cell_extra(j,21u)*contour_tangent(gm,axis)+cell_extra(j,22u)*contour_tangent(gl,axis)+cell_extra(j,23u)*contour_tangent(gh,axis));
+            velocity=vec2<f32>(cells[j].vx,cells[j].vy)*0.25+0.154*motor;
+        }else{velocity=vec2<f32>(cells[j].vx,cells[j].vy)*0.68+0.19*motor/(max(1.0,length(motor)));}
     }
     // Opt-in field mechanics: short-range density pressure, signed long-range density
     // affinity (output 7), and signed chemotaxis toward signal 1 (output 8).
@@ -448,8 +615,17 @@ fn settle(@builtin(global_invocation_id) gid: vec3<u32>) {
     if cfg.pressure>0u || cfg.affinity>0u || cfg.chemotaxis>0u {
         let pos=vec2<f32>(cells[j].x,cells[j].y);
         if cfg.pressure>0u {
-            let grad=field_slope(pos,1u,1.0)*8.0;
-            velocity-=0.00125*f32(cfg.pressure)*vec2<f32>(squash(grad.x),squash(grad.y));
+            if DEV_LIFECYCLE==1u {
+                // Peer-style steric crowding threshold, analytic local gradient. No attractive term.
+                let density_obs=sample_gradient(pos,1u)*8.0;
+                let soft=max(density_obs.x-0.735,0.0);let hard=max(density_obs.x-1.05,0.0);
+                let repulse=0.01*f32(cfg.pressure)*(0.4*min(soft,2.0)+min(hard,6.0));
+                let g=density_obs.yz*3.0;
+                velocity-=repulse*g/(1.0+length(g));
+            }else{
+                let grad=field_slope(pos,1u,1.0)*8.0;
+                velocity-=0.00125*f32(cfg.pressure)*vec2<f32>(squash(grad.x),squash(grad.y));
+            }
         }
         if cfg.affinity>0u {
             let grad=field_slope(pos,1u,f32(cfg.reach))*8.0;
@@ -469,15 +645,23 @@ fn settle(@builtin(global_invocation_id) gid: vec3<u32>) {
         if MEDIUM_FLOW==2u {polar=sample_flow(pos);}
         velocity=clamp(velocity+0.0025*f32(cfg.alignment_strength)*cells[j].a[16]*polar/(1.0+length(polar)),vec2<f32>(-0.5),vec2<f32>(0.5));
     }
-    if cfg.sensor_frame==3u {velocity=velocity/max(1.0,length(velocity)/0.5);}
+    if cfg.sensor_frame==3u {velocity=velocity/max(1.0,length(velocity)/select(0.5,0.55,DEV_LIFECYCLE==1u));}
     let local_count=max(0.0,local_density(pos)-1.0);
     let age_fee=cfg.basal*min(4000u,min(cells[j].age,100000u)*cfg.age_cost/1000u)/1000u;
     let cost=cfg.basal+age_fee+u32(f32(cfg.move_cost)*(abs(velocity.x)+abs(velocity.y)))+u32(f32(cfg.crowd)*min(32.0,local_count));
-    if en<=cost {cells[j].energy=0u;cells[j].alive=0u;cells[j].deaths+=1u;return;}
-    en-=cost;
-    if cfg.max_age>0u && cells[j].age+1u>=cfg.max_age {recycle_energy(en,fp);cells[j].energy=0u;cells[j].alive=0u;cells[j].deaths+=1u;return;}
+    if en<=cost && TURNOVER_RATE==0.0 {deposit_corpse(fp);cells[j].energy=0u;cells[j].alive=0u;cells[j].deaths+=1u;return;}
+    en-=min(en,cost);
+    if TURNOVER_RATE>0.0 {
+        let probability=turnover_birth_probability(j,en);let draw=turnover_draw(j);
+        if draw<TURNOVER_RATE-probability {
+            recycle_energy(select(en,en*65u/100u,DEV_LIFECYCLE==1u),fp);deposit_corpse(fp);cells[j].energy=0u;cells[j].alive=0u;cells[j].deaths+=1u;return;
+        }
+        if DEV_LIFECYCLE==1u {cells[j].demand=select(0u,1u,draw>=1.0-probability);}
+    }
+    if cfg.max_age>0u && cells[j].age+1u>=cfg.max_age {recycle_energy(select(en,en*65u/100u,DEV_LIFECYCLE==1u),fp);deposit_corpse(fp);cells[j].energy=0u;cells[j].alive=0u;cells[j].deaths+=1u;return;}
     // Excess cell energy goes back into the field; motion and maintenance dissipate energy.
-    if en>8192u {recycle_energy(en-8192u,fp);en=8192u;}
+    let energy_cap=select(8192u,5120u,DEV_LIFECYCLE==1u);
+    if en>energy_cap {recycle_energy(en-energy_cap,fp);en=energy_cap;}
     if cfg.polar_signals==1u {
         let previous=polar_axis(j);
         let heading_goal=unit_or(velocity,previous);
@@ -495,7 +679,7 @@ fn settle(@builtin(global_invocation_id) gid: vec3<u32>) {
         let vector_units=polar_axis(j)*cells[j].a[15]*32.0;
         let sx=i32(vector_units.x);let sy=i32(vector_units.y);
         let fee=u32(ceil(length(vec2<f32>(f32(sx),f32(sy)))/8.0));
-        if en>fee {en-=fee;
+        if en>fee || (DEV_LIFECYCLE==1u && TURNOVER_RATE>0.0) {en-=min(en,fee);
             for(var k=0u;k<select(1u,4u,cfg.cic==1u);k++){
                 let ax=signed_portion(sx,dest,k);let ay=signed_portion(sy,dest,k);
                 if ax!=0 {atomicAdd(&acc[dest.ids[k]].signal[11],ax);}
@@ -504,9 +688,14 @@ fn settle(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     for(var c=0u;c<select(13u,11u,cfg.polar_signals==1u);c++){
-        let amount=i32(cells[j].a[4u+c]*32.0);let fee=select(u32(abs(amount))/8u,(u32(abs(amount))+7u)/8u,cfg.signal_cost==1u);
-        if en>fee {
-            en-=fee;
+        var emission=cells[j].a[4u+c];
+        if INDEPENDENT_STEERING==1u && c>=3u && c<=6u {
+            if DEV_CONTROLLER==0u {continue;}
+            emission=cell_extra(j,16u+c-3u);
+        }
+        let amount=i32(emission*32.0);let fee=select(u32(abs(amount))/8u,(u32(abs(amount))+7u)/8u,cfg.signal_cost==1u);
+        if en>fee || (DEV_LIFECYCLE==1u && TURNOVER_RATE>0.0) {
+            en-=min(en,fee);
             if amount!=0 {
                 var port_pos=vec2<f32>(cells[j].x,cells[j].y);
                 if cfg.directional_signals==1u {
@@ -528,18 +717,30 @@ fn settle(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     if cfg.donation==1u {
-        let gift=min(en-1u,u32(max(0.0,-cells[j].a[17])*f32(cfg.uptake)));
+        let gift=min(en-min(en,1u),u32(max(0.0,-cells[j].a[17])*f32(cfg.uptake)));
         en-=gift;for(var k=0u;k<select(1u,4u,cfg.cic==1u);k++){atomicAdd(&acc[dest.ids[k]].reserve_gift,portion(gift,dest,k));}
     }
     cells[j].energy=en;cells[j].age+=1u;
 }
 @compute @workgroup_size(64)
 fn claim_birth(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let j=gid.x; if j>=cfg.cap || cells[j].alive==0u || cells[j].energy<4096u+cfg.division_cost || cells[j].a[3]<-0.1 {return;}
+    let j=gid.x; if j>=cfg.cap || cells[j].alive==0u {return;}
+    if TURNOVER_RATE>0.0 {
+        if DEV_LIFECYCLE==1u {if cells[j].demand==0u {return;}}
+        else if cells[j].energy<cfg.division_cost+2u || turnover_draw(j)<1.0-turnover_birth_probability(j,cells[j].energy){return;}
+    } else if cells[j].energy<4096u+cfg.division_cost || cells[j].a[3]<-0.1 {return;}
     if cfg.birth_density>0u && local_density(vec2<f32>(cells[j].x,cells[j].y))>=f32(cfg.birth_density) {return;}
     let key=hash32(cfg.seed ^ hash32(cfg.tick) ^ hash32(j) ^ hash32(cells[j].born));
     // One deterministic proposal per eligible parent; no spinlocks, no first-writer wins.
-    let target_slot=key%cfg.cap;
+    var target_slot=key%cfg.cap;
+    // Bounded deterministic vacant-slot probing; no race-dependent allocation.
+    // This changes ecology, not just performance: fewer rejected births at high occupancy.
+    if DEV_LIFECYCLE==1u && TURNOVER_RATE>0.0 {
+        for(var k=1u;k<8u;k++){
+            if cells[target_slot].alive==0u {break;}
+            target_slot=hash32(key^hash32(k))%cfg.cap;
+        }
+    }
     if cells[target_slot].alive==0u {
         birth[j].target_slot=target_slot;atomicMin(&birth[target_slot].winner,j);
     }
@@ -550,7 +751,7 @@ fn spawn(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dst=birth[j].target_slot;if dst==NONE {return;}
     if atomicLoad(&birth[dst].winner)!=j {return;}
     // All winners were alive, all targets dead after settle. No overlap between parents/targets.
-    var child=cells[j];cells[j].births+=1u;child.births=cells[dst].births;child.deaths=cells[dst].deaths;if BANK_SIZE==0u {child.immigrants=cells[dst].immigrants;}let half=(child.energy-cfg.division_cost)/2u;cells[j].energy-=half+cfg.division_cost;child.energy=half;
+    var child=cells[j];cells[j].births+=1u;child.births=cells[dst].births;child.deaths=cells[dst].deaths;if BANK_SIZE==0u {child.immigrants=cells[dst].immigrants;}let fee=select(cfg.division_cost,0u,DEV_LIFECYCLE==1u && TURNOVER_RATE>0.0);let half=(child.energy-fee)/2u;cells[j].energy-=half+fee;child.energy=half;
     let key=hash32(cfg.seed ^ hash32(cfg.tick) ^ hash32(j) ^ hash32(child.born));
     child.x=wrap_pos(child.x+(rand01(key^91u)-0.5)*1.0);
     child.y=wrap_pos(child.y+(rand01(key^173u)-0.5)*1.0);
@@ -564,6 +765,13 @@ fn spawn(@builtin(global_invocation_id) gid: vec3<u32>) {
             child.h[k]=clamp(child.h[k]+noise*f32(DAUGHTER_NOISE)*0.01,-1.0,1.0);
         }
     }
+    if DEV_CONTROLLER==1u {
+        for(var k=0u;k<16u;k++){
+            let noise=(2.0*rand01(key^hash32(0x1d330000u+k))-1.0)*0.01;
+            child.h[H+k]=select(0.0,clamp(child.h[H+k]+noise,-1.0,1.0),IDENTITY_ENABLED==1u);
+        }
+        for(var k=16u;k<24u;k++){child.h[H+k]=0.0;}
+    }
     for(var k=0u;k<O;k++){child.a[k]=0.0;}
     cells[dst]=child;
     if BANK_SIZE > 0u {return;}
@@ -576,6 +784,7 @@ fn spawn(@builtin(global_invocation_id) gid: vec3<u32>) {
             else if k<H*(I+H) {scale=0.5*inverseSqrt(f32(H));}
             else if k>=H*(I+H+1u) && k<H*(I+H+1u)+O*H {scale=inverseSqrt(f32(H));}
             w=(2.0*rand01(r)-1.0)*scale;
+            if DEV_CONTROLLER==1u {w=developmental_weight(k,r);}
         } else if cfg.controller_mode==0u && rand01(r)<cfg.mutation_rate {w=clamp(w+(rand01(r^0xa531u)-0.5)*cfg.mutation_step,-2.0,2.0);}
         weight_store(dst*GENE_STRIDE+k,w);
     }
@@ -601,13 +810,17 @@ fn immigrate(@builtin(global_invocation_id) gid:vec3<u32>) {
         if k<H*I {scale=inverseSqrt(f32(I));}
         else if k<H*(I+H) {scale=0.5*inverseSqrt(f32(H));}
         else if k>=H*(I+H+1u) && k<H*(I+H+1u)+O*H {scale=inverseSqrt(f32(H));}
-        weight_store(dst*GENE_STRIDE+k,(2.0*rand01(rv)-1.0)*scale);
+        var w=(2.0*rand01(rv)-1.0)*scale;
+        if DEV_CONTROLLER==1u {w=developmental_weight(k,rv);}
+        weight_store(dst*GENE_STRIDE+k,w);
     }
     for(var k=0u;k<4u;k++){weight_store(dst*GENE_STRIDE+P+k,2.0*rand01(key^hash32(0x5e71u+k))-1.0);}
 }
 @compute @workgroup_size(64)
 fn deposit(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j=gid.x;if j>=cfg.cap || cells[j].alive==0u {return;}
+    // Exact post-lifecycle population, in a spare medium accumulator lane.
+    if RESOURCE_THERMOSTAT==1u || POPULATION_PI==1u {atomicAdd(&acc[cfg.grid*cfg.grid].reserve_used,1u);}
     let fp=footprint(vec2<f32>(cells[j].x,cells[j].y));
     for(var k=0u;k<select(1u,4u,cfg.cic==1u);k++){
         let mass=portion(density_units(),fp,k);
@@ -630,6 +843,12 @@ fn finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
     if j>=cfg.grid*cfg.grid {
         let loc=native_location(j);
         let stride=loc.z;let limit=i32(8192u*stride*stride);
+        if j==cfg.grid*cfg.grid && (RESOURCE_THERMOSTAT==1u || POPULATION_PI==1u) {
+            let prior=vec3<i32>(old_field[j].v[0],old_field[j].v[4],old_field[j].v[5]);
+            let next=feedback_next(prior,atomicLoad(&acc[j].reserve_used));
+            old_field[j].v[0]=next.x;old_field[j].v[4]=next.y;old_field[j].v[5]=next.z;
+            if RESOURCE_THERMOSTAT==1u {old_field[j].v[15]=thermostat_q16(next.x);}
+        }
         if stride==2u && MEDIUM_FLOW>0u {
             old_field[j].v[1]=mid_field[j].v[1]+i32(atomicLoad(&acc[j].density));
             if MEDIUM_FLOW==2u {
@@ -643,7 +862,7 @@ fn finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
     old_field[j].v[0]=clamp(mid_field[j].v[0]-i32(atomicLoad(&acc[j].used))+i32(atomicLoad(&acc[j].recycle)),0,ECAP);
     old_field[j].v[1]=i32(atomicLoad(&acc[j].density));
     for(var c=0u;c<13u;c++) {if signal_stride(c+2u)==1u {old_field[j].v[c+2u]=clamp(mid_field[j].v[c+2u]+atomicLoad(&acc[j].signal[c]),-8192,8192);}}
-    old_field[j].v[15]=clamp(mid_field[j].v[15]-i32(atomicLoad(&acc[j].reserve_used))+i32(atomicLoad(&acc[j].reserve_gift)),0,ECAP);
+    old_field[j].v[15]=clamp(mid_field[j].v[15]-i32(atomicLoad(&acc[j].reserve_used))+i32(atomicLoad(&acc[j].reserve_gift)),0,select(ECAP,8192,CORPSE_FIELD==1u));
 }
 
 // Only used after a position intervention. Does not touch the other committed fields.

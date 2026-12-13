@@ -2,9 +2,10 @@ import { fetchArchive } from "./api";
 import { AtlasPanel, fmtTime, picture, statusTag, type PanelActions } from "./atlas-panel";
 import type { LinkState } from "./connection";
 import { Segmented, Toggle } from "./controls";
-import { ColorScale, METRICS, isActive, type MetricKey } from "./metrics";
+import { ColorScale, METRICS, isActive, leadMetric, usableMetric, type MetricKey } from "./metrics";
 import type { ArchiveEntry, ArchiveResponse, CheckpointInfo, GpuInfo } from "./protocol";
 import { Scatter } from "./scatter";
+import { SweepPanel } from "./sweep-panel";
 import { clamp, fmtCompact, fmtFixed, fmtInt, fmtSigned, h, loadPref, savePref, setText } from "./util";
 import { parseVlmVerdict, vlmPills } from "./vlm";
 
@@ -21,6 +22,7 @@ export interface AtlasActions extends Omit<PanelActions, "select" | "highlight">
   /** New archive contents arrived. */
   onArchive(activeCount: number): void;
   onError(message: string): void;
+  onInfo(message: string): void;
 }
 
 /** The Discovery Atlas view: scatter plot, its controls, hover card and side panel. */
@@ -31,7 +33,7 @@ export class Atlas {
   private readonly tooltip = h("div", { class: "atlas-tip", role: "tooltip", hidden: true });
   private readonly empty = h("div", { class: "atlas-empty", hidden: true });
   private readonly sweepCommand = h("code");
-  private readonly legend = { title: h("strong"), bar: h("span"), lo: h("span"), hi: h("span") };
+  private readonly legend = { title: h("strong"), bar: h("span"), lo: h("span"), hi: h("span"), note: h("p") };
   private readonly status = h("p", { class: "atlas-status", role: "status" });
   private readonly search = h("input", {
     type: "text",
@@ -69,16 +71,17 @@ export class Atlas {
       onSelect: (entry) => this.select(entry?.exp_id ?? null),
     });
 
-    const savedColor = loadPref<MetricKey>("atlas.color", "butterfly_score");
+    const savedColor = loadPref<MetricKey>("atlas.color", "lifeform_score");
     this.colorBy = new Segmented<MetricKey>(
       "Color by",
       [
+        ["lifeform_score", "Lifeform"],
         ["butterfly_score", "Butterfly"],
         ["oe_score", "OE"],
         ["symmetry_score", "Symmetry"],
         ["generation", "Generation"],
       ],
-      savedColor in METRICS ? savedColor : "butterfly_score",
+      savedColor in METRICS ? savedColor : "lifeform_score",
       (key) => {
         savePref("atlas.color", key);
         this.repaint();
@@ -134,7 +137,7 @@ export class Atlas {
         this.legend.lo,
         this.legend.bar,
         this.legend.hi,
-        h("p", {}, "Larger: more organisms, better Butterfly score. Glow: best Butterfly scores."),
+        this.legend.note,
       ),
       h("div", { class: "atlas-zoom" }, zoomOut, zoomIn, button("Fit All", "Fit all (F)", () => this.fit())),
     );
@@ -144,14 +147,24 @@ export class Atlas {
       this.status,
       h("div", { class: "atlas-sync" }, this.auto.el, this.refreshButton),
     );
-    this.panel = new AtlasPanel(side, {
-      ...actions,
-      select: (id) => this.select(id),
-      highlight: (id) => this.scatter.setHovered(id),
+    const sweep = new SweepPanel({
+      onError: (message) => actions.onError(message),
+      onInfo: (message) => actions.onInfo(message),
+      // The first report can only arrive after this constructor, once the panel exists.
+      onSteer: () => this.panel.refreshSteering(),
     });
+    this.panel = new AtlasPanel(
+      side,
+      {
+        ...actions,
+        select: (id) => this.select(id),
+        highlight: (id) => this.scatter.setHovered(id),
+      },
+      sweep,
+    );
     this.empty.append(
       h("h2", {}, "No discoveries yet"),
-      h("p", {}, "Start a sweep on the GPU host, from the evaluator folder. Worlds appear here as the archive admits them."),
+      h("p", {}, "Start a sweep in the Sweep tab, or on the GPU host from the evaluator folder. Worlds appear here as the archive admits them."),
       this.sweepCommand,
     );
     this.setGpu([], null, "idle");
@@ -174,6 +187,7 @@ export class Atlas {
     this.hover(null, 0, 0);
     this.layout();
     this.scatter.setActive(visible);
+    this.panel.setVisible(visible);
     if (visible && this.auto.current) void this.poll();
   }
 
@@ -292,8 +306,10 @@ export class Atlas {
   /** Everything that depends on the archive or the colour metric. */
   private repaint(): void {
     const entries = this.archive?.entries ?? [];
-    this.scale = new ColorScale(METRICS[this.colorBy.current], entries);
+    this.scale = new ColorScale(METRICS[usableMetric(this.colorBy.current, entries)], entries);
     const { metric, empty, lo, hi, gradient } = this.scale;
+    const lead = leadMetric(entries).label;
+    setText(this.legend.note, `Larger: more organisms, better ${lead} score. Glow: best ${lead} scores.`);
     setText(this.legend.title, metric.label);
     this.legend.bar.style.background = gradient;
     setText(this.legend.lo, empty ? "–" : metric.format(lo));
@@ -368,6 +384,7 @@ function tipContent(e: ArchiveEntry): HTMLElement[] {
     h(
       "dl",
       {},
+      ...(e.lifeform_score !== undefined ? row("Lifeform", fmtFixed(e.lifeform_score, 2)) : []),
       ...row(
         "Butterfly",
         fmtSigned(e.butterfly_score, 2),

@@ -1,13 +1,18 @@
 use bytemuck::{Pod, Zeroable};
 
-use crate::config::{CameraState, RenderConfig, SimConfig};
+use crate::config::{CameraState, FoodSpawn, RenderConfig, SimConfig};
 
 // ============================================================================
 // Core Architectural Constants (must match WGSL shaders bit-for-bit)
 // ============================================================================
 
+/// Inputs and outputs of the core network. Their weights come first in every genome, laid out as
+/// they always were, so genomes from before contact adhesion are a prefix of today's.
 pub const RNN_INPUTS: u32 = 24;
 pub const RNN_OUTPUTS: u32 = 16;
+/// Contact senses and adhesion readouts; their weights follow the core block (see `rnn::Offsets`).
+pub const RNN_CONTACT_INPUTS: u32 = 8;
+pub const RNN_ADHESION_OUTPUTS: u32 = 4;
 /// Hidden activations stored inside `Cell`, which is also the smallest network. Larger networks
 /// keep the rest in a separate buffer; see `rnn::RnnShape` for the sizes that follow from it.
 pub const CELL_HIDDEN: u32 = 8;
@@ -100,11 +105,21 @@ pub struct SimStats {
     pub oasis_power_eff: f32,
     /// GPU-resident effective ambient energy after thermostat scaling.
     pub ambient_energy_eff: f32,
-    /// Padding to 16-byte alignment.
-    pub _pad1: u32,
+    /// Deaths caused by predation this tick.
+    pub kills_this_tick: u32,
+    /// Pellets eaten on this tick. Only particle checkpoints store this final word.
+    pub pellets_eaten: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<SimStats>() == 48);
+const _: () = assert!(std::mem::size_of::<SimStats>() == 52);
+
+impl SimStats {
+    /// Preserve the v1–v3 layout and reference hashes when particles are off.
+    pub(crate) fn checkpoint_bytes(&self, particles: bool) -> &[u8] {
+        let bytes = bytemuck::bytes_of(self);
+        if particles { bytes } else { &bytes[..std::mem::offset_of!(Self, pellets_eaten)] }
+    }
+}
 
 impl SimStats {
     /// Divisions that failed this tick because every slot was taken.
@@ -231,14 +246,74 @@ pub struct SimUniforms {
     pub num_scan_blocks: u32,
     pub num_super_blocks: u32,
 
-    // vec4 #17: quorum & reserved padding
+    // vec4 #17: quorum and feeding (negative spawn rate or zero ratio disables the mechanic)
     pub quorum_km: f32,
-    pub _pad_u0: f32,
-    pub _pad_u1: f32,
-    pub _pad_u2: f32,
+    pub food_spawn_rate: f32,
+    pub predation_ratio: f32,
+    pub predation_efficiency: f32,
+
+    pub food_energy_tenths: u32,
+    pub replace_energy: u32,
+    pub food_oasis_count: u32,
+    pub food_background_rate: f32,
+
+    // vec4 #19: contact adhesion (`adhesion` = 0 skips the contact pass)
+    pub adhesion: u32,
+    pub adhesion_strength: f32,
+    pub adhesion_base: f32,
+    pub adhesion_range: f32,
+
+    // vec4 #20: contact adhesion
+    pub adhesion_repulsion: f32,
+    pub adhesion_polarity: f32,
+    pub cost_adhesion: f32,
+    pub contact_inhibition: f32,
+
+    /// Centre xy, inverse radius squared, and peak probability per empty texel.
+    pub food_oases: [[f32; 4]; 8],
 }
 
-const _: () = assert!(std::mem::size_of::<SimUniforms>() == 18 * 16);
+const _: () = assert!(std::mem::size_of::<SimUniforms>() == 29 * 16);
+
+// Compute once per tick, independent of submission batches, rewind and GPU scheduling.
+// The compact quadratic profile integrates to pi*r²/3. Normalize to the uniform budget
+// before clipping, occupancy and fading, so changing radius also changes concentration.
+fn food_oases(cfg: &SimConfig, tick: u32) -> (u32, [[f32; 4]; 8]) {
+    let mut spots = [[0.0; 4]; 8];
+    if !cfg.food_particles || cfg.food_spawn == FoodSpawn::Uniform {
+        return (0, spots);
+    }
+    let count = cfg.food_oasis_count;
+    let width = f64::from(cfg.grid_size);
+    let radius = cfg.food_oasis_radius * 0.01;
+    let peak = 3.0 * cfg.food_spawn_rate / (std::f32::consts::PI * radius * radius * count as f32);
+    let inv_r2 = (radius * width as f32).powi(2).recip();
+    for i in 0..count {
+        let mut epoch = 0;
+        let mut strength = 1.0;
+        if cfg.food_spawn == FoodSpawn::Relocating {
+            // Stagger the clocks so other patches remain active while one fades.
+            let period = u64::from(cfg.food_oasis_lifetime);
+            let age = u64::from(tick) + period * u64::from(i) / u64::from(count);
+            epoch = (age / period) as u32;
+            let phase = (age % period) as f32 / period as f32;
+            let t = (3.0 * (1.0 - phase)).min(1.0);
+            strength = t * t * (3.0 - 2.0 * t);
+        }
+        let random = pcg4d([cfg.seed as u32, (cfg.seed >> 32) as u32, 0xF00D0000 | i, epoch])
+            .map(|v| f64::from(v) / 4294967296.0);
+        let mut x = random[0] * width;
+        let mut y = random[1] * width;
+        if cfg.food_spawn == FoodSpawn::Moving {
+            let (dy, dx) = (std::f64::consts::TAU * random[2]).sin_cos();
+            let distance = f64::from(tick) * f64::from(cfg.food_oasis_speed);
+            x = (x + dx * distance).rem_euclid(width);
+            y = (y + dy * distance).rem_euclid(width);
+        }
+        spots[i as usize] = [x as f32, y as f32, inv_r2, peak * strength];
+    }
+    (count, spots)
+}
 
 impl SimUniforms {
     pub fn from_config(cfg: &SimConfig, tick: u32) -> Self {
@@ -247,6 +322,7 @@ impl SimUniforms {
         let rot = pcg4d([seed_lo, seed_hi, tick, 0x9E37_79B9])[0] % cfg.max_cells.max(1);
         let num_scan_blocks = cfg.max_cells.div_ceil(SCAN_BLOCK_SIZE);
         let num_super_blocks = num_scan_blocks.div_ceil(SCAN_BLOCK_SIZE);
+        let (food_oasis_count, food_oases) = food_oases(cfg, tick);
 
         Self {
             grid_size: cfg.grid_size,
@@ -285,11 +361,11 @@ impl SimUniforms {
             decay_m6: cfg.decay_morphogens[6],
 
             decay_m7: cfg.decay_morphogens[7],
-            oasis_power: cfg.oasis_power,
+            oasis_power: if cfg.replace_energy { 0.0 } else { cfg.oasis_power },
             oasis_radius: cfg.oasis_radius,
             oasis_drift_speed: cfg.oasis_drift_speed,
 
-            ambient_energy: cfg.ambient_energy,
+            ambient_energy: if cfg.replace_energy { 0.0 } else { cfg.ambient_energy },
             thermostat_gamma: cfg.thermostat_gamma,
             thermostat_ema_alpha: cfg.thermostat_ema_alpha,
             uptake_max: cfg.uptake_max,
@@ -335,9 +411,25 @@ impl SimUniforms {
             num_super_blocks,
 
             quorum_km: cfg.quorum_km,
-            _pad_u0: 0.0,
-            _pad_u1: 0.0,
-            _pad_u2: 0.0,
+            food_spawn_rate: if cfg.food_particles { cfg.food_spawn_rate } else { -1.0 },
+            predation_ratio: if cfg.predation { cfg.predation_ratio } else { 0.0 },
+            predation_efficiency: cfg.predation_efficiency,
+            food_energy_tenths: (cfg.food_energy * 10.0).round() as u32,
+            replace_energy: u32::from(cfg.replace_energy),
+            food_oasis_count,
+            food_background_rate: cfg.food_background_rate,
+
+            adhesion: u32::from(cfg.adhesion),
+            adhesion_strength: cfg.adhesion_strength,
+            adhesion_base: cfg.adhesion_base,
+            adhesion_range: cfg.adhesion_range,
+
+            adhesion_repulsion: cfg.adhesion_repulsion,
+            adhesion_polarity: cfg.adhesion_polarity,
+            cost_adhesion: cfg.cost_adhesion,
+            contact_inhibition: cfg.contact_inhibition,
+
+            food_oases,
         }
     }
 }

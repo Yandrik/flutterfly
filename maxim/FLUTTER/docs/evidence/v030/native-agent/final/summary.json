@@ -1,0 +1,134 @@
+{
+  "all_complete": true,
+  "all_sample_hashes_match": true,
+  "groups": {
+    "baseline/headless": {
+      "completed": 3,
+      "planned": 3,
+      "exact_sample_match": true,
+      "median_ticks_per_second": 167.0939293250744,
+      "min_ticks_per_second": 167.0122097094239,
+      "max_ticks_per_second": 169.11405532809422,
+      "gpu_buffer_bytes": 318252560,
+      "profile_status": [
+        "not requested",
+        "not requested",
+        "not requested"
+      ],
+      "median_live_samples_per_second": 0.0,
+      "median_live_publish_age_p95": null,
+      "median_live_skipped_busy": 0,
+      "median_analysis_stream_bytes": 0,
+      "median_live_stream_bytes": 0,
+      "median_propose_mean_ms": null,
+      "median_kernel_mean_ms": null,
+      "observation_report_versions": [
+        2
+      ],
+      "relative_to_same_mode_baseline": 1.0,
+      "eligible_for_further_validation": true
+    },
+    "baseline/packed-stream": {
+      "completed": 3,
+      "planned": 3,
+      "exact_sample_match": true,
+      "median_ticks_per_second": 157.95671770718795,
+      "min_ticks_per_second": 146.55327937143886,
+      "max_ticks_per_second": 159.15910040053484,
+      "gpu_buffer_bytes": 318252560,
+      "profile_status": [
+        "not requested",
+        "not requested",
+        "not requested"
+      ],
+      "median_live_samples_per_second": 14.117381645079924,
+      "median_live_publish_age_p95": 25.596,
+      "median_live_skipped_busy": 0,
+      "median_analysis_stream_bytes": 71341009,
+      "median_live_stream_bytes": 239010551,
+      "median_propose_mean_ms": null,
+      "median_kernel_mean_ms": null,
+      "observation_report_versions": [
+        2
+      ],
+      "relative_to_same_mode_baseline": 1.0,
+      "eligible_for_further_validation": true
+    },
+    "candidate-1/headless": {
+      "completed": 3,
+      "planned": 3,
+      "exact_sample_match": true,
+      "median_ticks_per_second": 208.21466182060922,
+      "min_ticks_per_second": 207.3057124384723,
+      "max_ticks_per_second": 216.84790588757514,
+      "gpu_buffer_bytes": 318252560,
+      "profile_status": [
+        "not requested",
+        "not requested",
+        "not requested"
+      ],
+      "median_live_samples_per_second": 0.0,
+      "median_live_publish_age_p95": null,
+      "median_live_skipped_busy": 0,
+      "median_analysis_stream_bytes": 0,
+      "median_live_stream_bytes": 0,
+      "median_propose_mean_ms": null,
+      "median_kernel_mean_ms": null,
+      "observation_report_versions": [
+        2
+      ],
+      "relative_to_same_mode_baseline": 1.246093515555171,
+      "eligible_for_further_validation": true
+    },
+    "candidate-1/packed-stream": {
+      "completed": 3,
+      "planned": 3,
+      "exact_sample_match": true,
+      "median_ticks_per_second": 206.3384143179154,
+      "min_ticks_per_second": 201.46145427292757,
+      "max_ticks_per_second": 209.63194866365137,
+      "gpu_buffer_bytes": 318252560,
+      "profile_status": [
+        "not requested",
+        "not requested",
+        "not requested"
+      ],
+      "median_live_samples_per_second": 13.798881457510593,
+      "median_live_publish_age_p95": 17.3939,
+      "median_live_skipped_busy": 0,
+      "median_analysis_stream_bytes": 71341001,
+      "median_live_stream_bytes": 178561619,
+      "median_propose_mean_ms": null,
+      "median_kernel_mean_ms": null,
+      "observation_report_versions": [
+        2
+      ],
+      "relative_to_same_mode_baseline": 1.3062971762961988,
+      "eligible_for_further_validation": true
+    }
+  },
+  "notes": "Exact sampled canonical state hashes, lifecycle counts, final genome hash; not proof at every unsampled tick. Profile mode is diagnostic, not an unbiased speed comparison. Native timing includes analytical sampling and output; process wall includes startup. Separate warmup processes do not remove in-run warmup. No candidate is auto-promoted.",
+  "checkpoint_validation": {
+    "baseline": {
+      "status": "complete",
+      "payload": {
+        "tick": 1600,
+        "cells": "0ead0885a8fc1ed880c809038c4e04a052e957eb0bd99791d141dcaa1091a6c8",
+        "fields": "7f01118f5bb715cc0ac05e133993e04ec452772c92c5981888fb82009ab76156",
+        "genomes": "915b5233510d0e9038580f3b456e19903cb70df9dcb3fc9d6fddf47355a94f4b"
+      },
+      "match_baseline": true
+    },
+    "candidate-1": {
+      "status": "complete",
+      "payload": {
+        "tick": 1600,
+        "cells": "0ead0885a8fc1ed880c809038c4e04a052e957eb0bd99791d141dcaa1091a6c8",
+        "fields": "7f01118f5bb715cc0ac05e133993e04ec452772c92c5981888fb82009ab76156",
+        "genomes": "915b5233510d0e9038580f3b456e19903cb70df9dcb3fc9d6fddf47355a94f4b"
+      },
+      "match_baseline": true
+    }
+  },
+  "checkpoint_match": true
+}

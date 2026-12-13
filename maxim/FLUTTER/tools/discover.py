@@ -111,6 +111,15 @@ def mutate(base,rng):
     if not c.get('polar_signals'):
         for key in ('alignment_strength','polar_decay','polar_turn'):
             choices.pop(key,None)
+    if c.get('independent_steering'):
+        for k in ('directional_signals','sensor_frame','alignment_strength'):choices.pop(k,None)
+        choices.update(medium_lifetime=[32,96,192],long_lifetime=[128,256,512])
+    if c.get('turnover_rate'):choices.pop('immigration_period',None)
+    if c.get('corpse_field'):
+        for k in ('donation','reserve_diff','reserve_decay'):choices.pop(k,None)
+    if c.get('quorum_metabolism'):choices.pop('chemistry_strength',None)
+    if c.get('bilateral_sensing'):
+        for k in ('sensor_frame','directional_signals'):choices.pop(k,None)
     choices = {k:[v for v in values if v != c.get(k)] for k,values in choices.items()}
     choices = {k:v for k,v in choices.items() if v}
     for k in rng.sample(list(choices),rng.randint(2,5)):
@@ -168,6 +177,11 @@ def candidate(base,index,archive,rng,seen,seed_policy='vary',exploration='wide')
             c[name]=base[name]
     if c['controller_mode']==1 and not base.get('immigration_period'):
         c['immigration_period']=0
+    if base.get('independent_steering'):
+        c.update(sensor_frame=3,polar_signals=1,affinity=0,chemotaxis=0,alignment_strength=0,directional_signals=0)
+    if base.get('turnover_rate'):c['immigration_period']=0
+    if c.get('corpse_field'):c['donation']=0
+    if c.get('bilateral_sensing'):c.update(sensor_frame=3,polar_signals=1,directional_signals=0)
     def key(c):
         ignore={'adapters','record_snapshots','seed'}
         if c.get('native_fields'):ignore.update(('smooth_transport','morphogen_scale'))
@@ -175,6 +189,8 @@ def candidate(base,index,archive,rng,seen,seed_policy='vary',exploration='wide')
         if c.get('controller_mode')!=0:ignore.update(('mutation_budget','mutation_rate','mutation_step','trait_mutation'))
         if not c.get('polar_signals'):ignore.update(('alignment_strength','polar_turn','polar_decay'))
         if not c.get('donation'):ignore.update(('reserve_diff','reserve_decay'))
+        if c.get('quorum_metabolism'):ignore.add('chemistry_strength')
+        else:ignore.add('quorum_eta_percent')
         return tuple(sorted((k,tuple(v) if isinstance(v,list) else v) for k,v in c.items() if k not in ignore))
     # Guard against identical proposals, including fixed-seed searches.
     for _ in range(32):
@@ -344,7 +360,11 @@ def main():
     for i in ids:launch.choose_adapters(found,f'{i},{i},{i}')
     base=launch.REFERENCE_TEMPLATE.copy()
     if a.base:
-        obj=json.loads(a.base.read_text(encoding='utf-8'));base.update({k:v for k,v in obj.items() if k in launch.DEFAULT or k in ('genome_seed','spatial_seed','cohort_percent')})
+        obj=json.loads(a.base.read_text(encoding='utf-8'));
+        if isinstance(obj,dict) and obj.get('format')=='flutter-setup':
+            if obj.get('version')!=1 or not isinstance(obj.get('config'),dict):raise SystemExit('Unsupported named setup format')
+            obj=obj['config']
+        base.update({k:v for k,v in obj.items() if k in launch.DEFAULT or k in ('genome_seed','spatial_seed','cohort_percent')})
     base.update({k:getattr(a,k) for k in ('grid','initial','capacity') if getattr(a,k) is not None});base.update(ticks=a.ticks,every=a.every,seed=a.seed,perturb='none',intervention_tick=0,target_mode=0,slot=0,affinity=0,chemotaxis=0,adapters=f'{ids[0]},{ids[0]},{ids[0]}');launch.validate(base,found)
     folder=(a.resume_search or a.output or ROOT/'discovery'/datetime.now().strftime('%Y%m%d-%H%M%S-%f')).resolve();rng=random.Random(a.search_seed);archive={};rows=[];seen=set();cancel=threading.Event()
     import hashlib

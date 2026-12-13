@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sim_core::config::{CameraState, FieldView, RenderConfig, RenderMode, SensorFrame, SimConfig};
+use sim_core::config::{CameraState, FieldView, FoodSpawn, RenderConfig, RenderMode, SensorFrame, SimConfig};
 use sim_core::{CellInspectInfo, CheckpointMeta, read_checkpoint_meta};
 
 /// 4-byte little-endian magic `"FLFR"` (`0x52464C46`).
@@ -72,6 +72,16 @@ pub fn builtin_presets() -> Vec<PresetEntry> {
             config: SimConfig::clonal_butterfly_512(),
         },
         PresetEntry {
+            id: "adhesion_tissues".to_string(),
+            label: "Adhesion Tissues (512², Clonal)".to_string(),
+            config: SimConfig::adhesion_tissues_512(),
+        },
+        PresetEntry {
+            id: "adhesion_colonies".to_string(),
+            label: "Adhesion Colonies (512², Oases)".to_string(),
+            config: SimConfig::adhesion_colonies_512(),
+        },
+        PresetEntry {
             id: "hero_1m".to_string(),
             label: "Hero 1M (1024², Uniform)".to_string(),
             config: SimConfig::hero_1m(),
@@ -94,6 +104,8 @@ pub fn resolve_preset(name_or_path: &str, seed_override: Option<u64>) -> anyhow:
         "membrane" | "vesicles" | "membrane_vesicles_512" => SimConfig::membrane_vesicles_512(),
         "search" | "default" | "butterfly_search_512" => SimConfig::search_default(),
         "clonal" | "clonal_butterfly_512" => SimConfig::clonal_butterfly_512(),
+        "adhesion" | "adhesion_tissues" | "adhesion_tissues_512" => SimConfig::adhesion_tissues_512(),
+        "adhesion_colonies" | "adhesion_colonies_512" => SimConfig::adhesion_colonies_512(),
         "hero" | "hero_1m" | "hero_1m_1024" => SimConfig::hero_1m(),
         "dense" | "dense_2m" | "dense_hero_2m_1024" => SimConfig::dense_hero_2m(),
         "dense_3m" | "hero_3m" | "dense_hero_3m_1024" => SimConfig::dense_hero_3m(),
@@ -214,8 +226,64 @@ pub struct PhysicsSnapshot {
     pub chirality_scale: f32,
     pub lenia_strength: f32,
     pub oasis_power: f32,
+    pub food_particles: bool,
+    pub food_spawn_rate: f32,
+    pub food_background_rate: f32,
+    pub food_energy: f32,
+    pub replace_energy: bool,
+    pub food_spawn: FoodSpawn,
+    pub food_oasis_count: u32,
+    pub food_oasis_radius: f32,
+    pub food_oasis_speed: f32,
+    pub food_oasis_lifetime: u32,
+    pub predation: bool,
+    pub predation_ratio: f32,
+    pub predation_efficiency: f32,
+    pub adhesion: bool,
+    pub adhesion_strength: f32,
+    pub adhesion_base: f32,
+    pub adhesion_range: f32,
+    pub adhesion_repulsion: f32,
+    pub adhesion_polarity: f32,
+    pub cost_adhesion: f32,
+    pub contact_inhibition: f32,
     pub ambient_energy: f32,
     pub mutations_per_genome: f32,
+}
+
+impl PhysicsSnapshot {
+    /// Carries these live settings over to a freshly built config.
+    pub fn apply_to(&self, c: &mut SimConfig) {
+        c.sensor_frame = self.sensor_frame;
+        c.motor_strength = self.motor_strength;
+        c.chirality_scale = self.chirality_scale;
+        c.lenia_strength = self.lenia_strength;
+        c.oasis_power = self.oasis_power;
+        c.food_particles = self.food_particles;
+        c.food_spawn_rate = self.food_spawn_rate;
+        c.food_background_rate = self.food_background_rate;
+        c.food_energy = self.food_energy;
+        c.replace_energy = self.replace_energy;
+        c.food_spawn = self.food_spawn;
+        c.food_oasis_count = self.food_oasis_count;
+        c.food_oasis_radius = self.food_oasis_radius;
+        c.food_oasis_speed = self.food_oasis_speed;
+        c.food_oasis_lifetime = self.food_oasis_lifetime;
+        c.predation = self.predation;
+        c.predation_ratio = self.predation_ratio;
+        c.predation_efficiency = self.predation_efficiency;
+        // A preset that is about adhesion keeps it, whatever the last world had.
+        c.adhesion |= self.adhesion;
+        c.adhesion_strength = self.adhesion_strength;
+        c.adhesion_base = self.adhesion_base;
+        c.adhesion_range = self.adhesion_range;
+        c.adhesion_repulsion = self.adhesion_repulsion;
+        c.adhesion_polarity = self.adhesion_polarity;
+        c.cost_adhesion = self.cost_adhesion;
+        c.contact_inhibition = self.contact_inhibition;
+        c.ambient_energy = self.ambient_energy;
+        c.mutations_per_genome = self.mutations_per_genome;
+    }
 }
 
 impl From<&SimConfig> for PhysicsSnapshot {
@@ -226,6 +294,27 @@ impl From<&SimConfig> for PhysicsSnapshot {
             chirality_scale: c.chirality_scale,
             lenia_strength: c.lenia_strength,
             oasis_power: c.oasis_power,
+            food_particles: c.food_particles,
+            food_spawn_rate: c.food_spawn_rate,
+            food_background_rate: c.food_background_rate,
+            food_energy: c.food_energy,
+            replace_energy: c.replace_energy,
+            food_spawn: c.food_spawn,
+            food_oasis_count: c.food_oasis_count,
+            food_oasis_radius: c.food_oasis_radius,
+            food_oasis_speed: c.food_oasis_speed,
+            food_oasis_lifetime: c.food_oasis_lifetime,
+            predation: c.predation,
+            predation_ratio: c.predation_ratio,
+            predation_efficiency: c.predation_efficiency,
+            adhesion: c.adhesion,
+            adhesion_strength: c.adhesion_strength,
+            adhesion_base: c.adhesion_base,
+            adhesion_range: c.adhesion_range,
+            adhesion_repulsion: c.adhesion_repulsion,
+            adhesion_polarity: c.adhesion_polarity,
+            cost_adhesion: c.cost_adhesion,
+            contact_inhibition: c.contact_inhibition,
             ambient_energy: c.ambient_energy,
             mutations_per_genome: c.mutations_per_genome,
         }
@@ -249,6 +338,8 @@ pub enum ServerMessage {
         pop: u32,
         target_pop: u32,
         births: u32,
+        kills: u32,
+        pellets_eaten: u32,
         deaths: u32,
         steps_per_sec: f32,
         target_steps_per_sec: f32,
@@ -260,6 +351,7 @@ pub enum ServerMessage {
         mean_energy: f32,
         non_finite_count: u32,
         paused: bool,
+        rewind_tick: Option<u32>,
         camera: CameraState,
         render_style: RenderStyleSnapshot,
         physics: PhysicsSnapshot,
@@ -319,6 +411,7 @@ pub enum ClientMessage {
         target_fps: Option<u8>,
         quality: Option<u8>,
     },
+    Rewind,
     SimControl {
         paused: Option<bool>,
         target_steps_per_sec: Option<f32>,
@@ -346,6 +439,27 @@ pub enum ClientMessage {
         chirality_scale: Option<f32>,
         lenia_strength: Option<f32>,
         oasis_power: Option<f32>,
+        food_particles: Option<bool>,
+        food_spawn_rate: Option<f32>,
+        food_background_rate: Option<f32>,
+        food_energy: Option<f32>,
+        replace_energy: Option<bool>,
+        food_spawn: Option<FoodSpawn>,
+        food_oasis_count: Option<u32>,
+        food_oasis_radius: Option<f32>,
+        food_oasis_speed: Option<f32>,
+        food_oasis_lifetime: Option<u32>,
+        predation: Option<bool>,
+        predation_ratio: Option<f32>,
+        predation_efficiency: Option<f32>,
+        adhesion: Option<bool>,
+        adhesion_strength: Option<f32>,
+        adhesion_base: Option<f32>,
+        adhesion_range: Option<f32>,
+        adhesion_repulsion: Option<f32>,
+        adhesion_polarity: Option<f32>,
+        cost_adhesion: Option<f32>,
+        contact_inhibition: Option<f32>,
         ambient_energy: Option<f32>,
         mutations_per_genome: Option<f32>,
     },
@@ -355,8 +469,11 @@ pub enum ClientMessage {
         checkpoint_id: Option<String>,
         config: Option<SimConfig>,
         genome_bank_id: Option<String>,
+        initial_state_hash: Option<String>,
         /// Neurons per cell of a `preset` world; defaults to the size the server was started with.
         rnn_hidden: Option<u32>,
+        /// Physics of a `preset` world, so live tweaks survive a relaunch; preset values otherwise.
+        physics: Option<PhysicsSnapshot>,
     },
     BreedSpecimen {
         checkpoint_id: String,

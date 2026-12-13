@@ -6,12 +6,17 @@ import json
 import os
 import struct
 import subprocess
+import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
 _REPO = Path(__file__).resolve().parents[3]
 DEFAULT_SIM_SERVER = _REPO / "target" / "release" / "sim-server"
+
+
+#: Names of the "write checkpoints only in the final window" flag, newest first.
+TAIL_CHECKPOINT_FLAGS = ("--tail-checkpoints", "--final-window-only")
 
 
 class SimError(RuntimeError):
@@ -35,6 +40,11 @@ class SimServer:
             raise SimError(
                 f"{self.binary} is not an executable; run `cargo build --release -p sim-server`"
             )
+        # The flag that limits checkpoints to the final window was renamed between simulator
+        # builds. The name that this binary accepts is learnt from the first trial (see
+        # `run_trial`); the lock keeps concurrent GPU workers from learning it twice.
+        self._tail_flags: tuple[str, ...] = TAIL_CHECKPOINT_FLAGS
+        self._tail_lock = threading.Lock()
 
     def _call(self, *args: object, timeout: float = 300.0) -> None:
         command = [str(self.binary), *map(str, args)]
@@ -178,22 +188,57 @@ class SimServer:
         keep_checkpoints: int = 4,
         genome_bank: Path | None = None,
         export_genome_bank: Path | None = None,
+        keep_checkpoint_at: int | None = None,
+        final_image_size: int = 0,
         should_stop: Callable[[], bool] = lambda: False,
         poll_seconds: float = 0.25,
         timeout: float = 1800.0,
     ) -> bool:
         """Runs one headless trial. `should_stop` is polled; returns False if it ended the run."""
-        command = [
+        base: list[object] = [
             self.binary, "run", "--preset", config_path, "--out-dir", out_dir, "--gpu", gpu,
             "--ticks", ticks, "--eval-interval", eval_interval, "--macro-interval", macro_interval,
-            "--keep-last-checkpoints", keep_checkpoints, "--tail-checkpoints",
+            "--keep-last-checkpoints", keep_checkpoints,
         ]  # fmt: skip
         if genome_bank:
-            command += ["--genome-bank", genome_bank]
+            base += ["--genome-bank", genome_bank]
         if export_genome_bank:
-            command += ["--export-genome-bank", export_genome_bank]
+            base += ["--export-genome-bank", export_genome_bank]
+        if keep_checkpoint_at:
+            base += ["--keep-checkpoint-at", keep_checkpoint_at]
+        if final_image_size:
+            base += ["--final-image-size", final_image_size]
         out_dir.mkdir(parents=True, exist_ok=True)
         log_path = out_dir / "run.log"
+        while True:
+            with self._tail_lock:
+                flags = self._tail_flags
+            command = [*base, *flags[:1]]
+            code = self._run_process(command, log_path, should_stop, poll_seconds, timeout)
+            if code is None:
+                return False
+            if code == 0:
+                return True
+            tail = log_path.read_text(errors="replace").strip()[-2000:]
+            # An argument parser that does not know the flag exits at once, before any output
+            # exists, so the same trial is started again with the other name. No separate
+            # `--help` probe: every started process is a trial that `should_stop` can end.
+            if flags and f"unexpected argument '{flags[0]}'" in tail:
+                with self._tail_lock:
+                    if self._tail_flags == flags:
+                        self._tail_flags = flags[1:]
+                continue
+            raise SimError(f"sim-server run exited with {code}:\n{tail}")
+
+    @staticmethod
+    def _run_process(
+        command: list[object],
+        log_path: Path,
+        should_stop: Callable[[], bool],
+        poll_seconds: float,
+        timeout: float,
+    ) -> int | None:
+        """Exit code of the trial process, or None if `should_stop` ended it."""
         with log_path.open("wb") as log_file:
             # In its own session, so Ctrl-C reaches only us and the trial ends through `finally`.
             process = subprocess.Popen(
@@ -211,7 +256,7 @@ class SimServer:
                     except subprocess.TimeoutExpired:
                         waited += poll_seconds
                     if should_stop():
-                        return False
+                        return None
                     if waited > timeout:
                         raise SimError(f"sim-server run timed out after {timeout:.0f} s")
             finally:
@@ -222,10 +267,7 @@ class SimServer:
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
-        if process.returncode != 0:
-            tail = log_path.read_text(errors="replace").strip()[-2000:]
-            raise SimError(f"sim-server run exited with {process.returncode}:\n{tail}")
-        return True
+        return process.returncode
 
 
 def read_container_meta(path: Path) -> dict:

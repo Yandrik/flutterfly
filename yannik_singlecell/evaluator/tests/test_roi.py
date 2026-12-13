@@ -4,6 +4,8 @@ import numpy as np
 import pytest
 from conftest import blob, world
 
+from flutterfly_eval.archive import LIFEFORM_PASS
+
 from flutterfly_eval.roi import (
     FRAME_MARGIN,
     OVERSCAN,
@@ -97,17 +99,22 @@ def test_moving_organism_outranks_a_stationary_one():
 
 
 def test_coherence_gate_rejects():
+    # A one-colored disc is listed, but far below the same disc with two organs and below the
+    # line that makes a lifeform. `min_color_regions=2` hides it altogether.
     uniform = swim(150, 150, 0.1, 0.1, colors=((255, 0, 0),))
-    assert track_rois(frames(uniform)) == []
-    assert track_rois(frames(uniform), RoiConfig(min_color_regions=1))
-
     good = swim(150, 150, 0.1, 0.1)
+    (plain,), (organs,) = track_rois(frames(uniform)), track_rois(frames(good))
+    assert plain.lifeform_score < LIFEFORM_PASS < 0.5 < organs.lifeform_score
+    assert track_rois(frames(uniform), RoiConfig(min_color_regions=2)) == []
+
     mixed = [[c | {"lineage": 1 + i} for i, c in enumerate(cells)] for cells in good]
     assert track_rois(frames(mixed)) == []
 
     assert track_rois(frames(good)[:2]) == []  # two snapshots
     assert track_rois([*frames(good), world(blob(400, 400), 800)]) == []  # died out
-    assert track_rois(frames(swim(150, 150, 0.1, 0.1, radius=100, count=20_000))) == []
+    # Too large to be one body. Its one-colored density ripples are listed, near zero.
+    thin = track_rois(frames(swim(150, 150, 0.1, 0.1, radius=100, count=20_000)))
+    assert all(r.radius < 20 and r.lifeform_score < 0.3 * LIFEFORM_PASS for r in thin)
 
     handful = swim(150, 150, 0.1, 0.1, radius=5, count=40)
     assert track_rois(frames(handful)) == []
@@ -133,7 +140,7 @@ def test_void_margin_separates_islands_from_bumps_in_a_carpet():
 
 
 def test_dense_carpet_bump_is_rejected_by_track_rois():
-    """A moving dense peak embedded in a wall-to-wall cell carpet is not an isolated organism."""
+    """Strict void-only mode rejects carpet bumps, while lawn-aware mode requires distinct structure."""
     rng = np.random.default_rng(11)
     moving_bump = swim(200, 200, 0.12, 0.08, count=3500)
     carpet_frames = []
@@ -141,8 +148,17 @@ def test_dense_carpet_bump_is_rejected_by_track_rois():
         xy = rng.random((120_000, 2)) * 512
         carpet = [{"x": x, "y": y, "lineage": 7, "rgb": (200, 20, 20)} for x, y in xy]
         carpet_frames.append(world(carpet + bump_cells, t))
-    # Isolate the empty-void gate by disabling max_void_margin_ratio.
-    assert track_rois(carpet_frames, RoiConfig(max_void_margin_ratio=1.0)) == []
+    # Strict void-only mode (`lawn_aware=False`) rejects embedded carpet bumps.
+    assert track_rois(carpet_frames, RoiConfig(lawn_aware=False, max_void_margin_ratio=1.0)) == []
+    # Even in lawn-aware mode, a uniform same-color/same-lineage ripple in a dense carpet is rejected.
+    same_bump = swim(200, 200, 0.12, 0.08, count=1200, colors=((200, 20, 20),), lineage=7)
+    same_frames = []
+    for t, bump_cells in zip(TICKS, same_bump, strict=True):
+        xy = rng.random((120_000, 2)) * 512
+        carpet = [{"x": x, "y": y, "lineage": 7, "rgb": (200, 20, 20)} for x, y in xy]
+        same_frames.append(world(carpet + bump_cells, t))
+    assert all(r.lifeform_score < LIFEFORM_PASS for r in track_rois(same_frames))
+    assert track_rois(same_frames, RoiConfig(min_color_regions=2)) == []
     # The exact same organism floating in empty void is tracked cleanly.
     rois = track_rois(frames(moving_bump))
     assert len(rois) == 1 and rois[0].void_empty_fraction > 0.95
@@ -195,3 +211,23 @@ def test_confetti_is_one_region():
     cells = [c | {"rgb": tuple(rng.integers(0, 256, 3))} for c in blob(200, 200, 20, 4000)]
     (part,) = segment(world(cells))
     assert part.color_regions == 1
+
+
+def test_a_one_colored_body_in_a_lawn_is_not_a_lifeform():
+    """The lawn's cells inside the mask used to count as a second organ."""
+    rng = np.random.default_rng(5)
+
+    def in_lawn(body):
+        maps = []
+        for t, cells in zip(TICKS, body, strict=True):
+            xy = rng.random((60_000, 2)) * 512
+            lawn = [{"x": x, "y": y, "lineage": 7, "rgb": (40, 210, 40)} for x, y in xy]
+            maps.append(world(lawn + cells, t))
+        return maps
+
+    for count in (800, 3000):  # as dense as the lawn's denser spots, and clearly denser
+        (plain,) = track_rois(in_lawn(swim(200, 200, 0.12, 0.08, count=count, colors=((230, 30, 200),))))
+        (organs,) = track_rois(in_lawn(swim(200, 200, 0.12, 0.08, count=count)))
+        assert plain.color_regions == 1 and organs.color_regions == 2
+        assert plain.lifeform_breakdown.multi_organ_score == 0.0
+        assert plain.lifeform_score < LIFEFORM_PASS < 0.5 < organs.lifeform_score

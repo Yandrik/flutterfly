@@ -9,7 +9,7 @@ fn metadata(o: &Opt, adapter: &str, weight_shard_floats: u32) -> Vec<u8> {
     let mut abi = Fnv::new();
     abi.add(include_bytes!("main.rs"));
     serde_json::to_vec(&serde_json::json!({
-        "model":"NPF-WGPU-15","bank":o.banked(),"entries":o.genome_slots(),"percent":o.cohort_percent,"genome_seed":o.genome_seed,"spatial_seed":o.spatial_seed, "medium_flow":o.medium_flow, "daughter_noise":o.daughter_noise, "precision":"f32/i32", "adapter":adapter,
+        "model":"NPF-WGPU-24","developmental_controller":o.developmental_controller,"identity_enabled":o.identity_enabled,"developmental_lifecycle":o.developmental_lifecycle,"cubic_sampling":o.cubic_sampling,"independent_steering":o.independent_steering,"neural_tanh":o.neural_tanh,"turnover_rate":o.turnover_rate,"turnover_target":o.turnover_target,"medium_lifetime":o.medium_lifetime,"long_lifetime":o.long_lifetime,"bank":o.banked(),"entries":o.genome_slots(),"percent":o.cohort_percent,"genome_seed":o.genome_seed,"spatial_seed":o.spatial_seed, "medium_flow":o.medium_flow, "daughter_noise":o.daughter_noise, "precision":"f32/i32", "adapter":adapter,
         "abi_source":abi.0, "shader":shader.0, "initial":o.initial,
         "cell_layout":if o.compact_cells(){format!("compact-H{}",o.hidden_size)}else{"full-H64".into()},
         "cell_stride_bytes":o.cell_stride(), "checkpoint_cell_record_bytes":CELL_CANONICAL_BYTES,

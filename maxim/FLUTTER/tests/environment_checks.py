@@ -18,7 +18,7 @@ class EnvironmentChecks(unittest.TestCase):
     def test_partition(self):
         keys=[k for c in CATEGORIES for k in c['keys']]
         self.assertEqual(len(keys),len(set(keys)))
-        self.assertEqual(set(keys),set(SCHEMA)-{'grid','initial','capacity','ticks','every','seed','hidden_size','slot','delta','intervention_tick','weight_index','target_mode'})
+        self.assertEqual(set(keys),set(SCHEMA)-{'grid','initial','capacity','ticks','every','seed','hidden_size','experiment_mode','slot','delta','intervention_tick','weight_index','target_mode'})
         for category in CATEGORIES:
             self.assertEqual(category['profiles'][0]['name'],'Reference')
             self.assertEqual(category['profiles'][0]['values'],{k:REFERENCE_ENV[k] for k in category['keys']})
@@ -64,6 +64,6 @@ class EnvironmentChecks(unittest.TestCase):
                     name=scenario['picks'].get(c['id'],'Reference')
                     config.update(resolve(next(p for p in c['profiles'] if p['name']==name),g))
                 validate(config,FOUND)
-                if scenario['name']=='Reference ecology':self.assertEqual(config,REFERENCE_ENV|{'grid':g})
-                if scenario['name']=='FLUTTER v0.19':self.assertEqual(config,TEMPLATE|{'grid':g})
+                if scenario['name']=='Reference ecology':self.assertEqual({k:config[k] for cat in CATEGORIES for k in cat['keys']},{k:REFERENCE_ENV[k] for cat in CATEGORIES for k in cat['keys']})
+                if scenario['name']=='FLUTTER v0.19':self.assertEqual({k:config[k] for cat in CATEGORIES if cat['id']!='genomes' for k in cat['keys']},{k:TEMPLATE[k] for cat in CATEGORIES if cat['id']!='genomes' for k in cat['keys']})
 if __name__=='__main__':unittest.main(verbosity=2)

@@ -41,7 +41,8 @@ export class Stage {
   ) {
     this.ctx = context2d(canvas);
     this.frameCtx = context2d(this.frame);
-    this.frame.width = this.frame.height = 1024;
+    this.frame.width = 1920;
+    this.frame.height = 1080;
     window.addEventListener("resize", () => this.layout());
     this.bindInput();
     this.layout();
@@ -161,12 +162,15 @@ export class Stage {
     const left = rect.x + (rect.w - w) / 2 + wrapDelta(from.cx - cam.cx, grid) * pxPerWorld;
     const top = rect.y + (rect.h - hgt) / 2 + wrapDelta(from.cy - cam.cy, grid) * pxPerWorld;
 
-    // A frame that shows at least one whole world period tiles seamlessly, so panning never
-    // uncovers an empty edge. Closer in, the edge stays dark until the next frame lands.
+    // Along an axis where the frame shows at least one whole world period it tiles seamlessly, so
+    // panning never uncovers an empty edge. Otherwise the edge stays dark until the next frame.
     const period = grid * pxPerWorld;
-    const reach = from.zoom <= 1.0001 ? Math.min(3, Math.ceil((rect.w + w) / (2 * period))) : 0;
-    for (let j = -reach; j <= reach; j++) {
-      for (let i = -reach; i <= reach; i++) {
+    const reach = (view: number, size: number) =>
+      size >= period * 0.999 ? Math.min(4, Math.ceil((view + size) / (2 * period))) : 0;
+    const reachX = reach(rect.w, w);
+    const reachY = reach(rect.h, hgt);
+    for (let j = -reachY; j <= reachY; j++) {
+      for (let i = -reachX; i <= reachX; i++) {
         const x = left + i * period;
         const y = top + j * period;
         const visible =

@@ -1,7 +1,21 @@
-/* Optional Node regression for the actual browser shuffle algorithm. */
-const assert=require('node:assert/strict'), E=require('../web/environments.js');
+// v0.29 uses independent entropy. Repeatability is tested with injected draws.
+const assert=require('node:assert/strict'),E=require('../web/environments.js');
 const {catalog,config,schema}=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
-function sequence(seed,variable){let c={...config},h={},rows=[];for(let d=0;d<80;d++){const r=E.shuffle(c,catalog,seed,null,d,h,variable,schema);c=r.config;h=r.history;rows.push({c,p:r.picks});assert.equal(c.genome_groups,config.genome_groups);assert.equal(c.seed,config.seed);assert.equal(c.grid,config.grid);}return rows;}
-for(const variable of [false,true]){let a=sequence(701,variable);assert.deepEqual(a,sequence(701,variable));assert.notDeepEqual(a,sequence(702,variable));for(const cat of catalog.categories.filter(k=>!k.independent)){const n=cat.profiles.filter(p=>p.randomizable).length;for(let i=0;i+n<=a.length;i+=n)assert.equal(new Set(a.slice(i,i+n).map(r=>r.p[cat.id])).size,n);for(let i=1;i<a.length;i++)assert.notEqual(a[i].p[cat.id],a[i-1].p[cat.id]);}}
-const genome=catalog.categories.find(k=>k.id==='genomes');let c=E.patch(config,genome,'Single genome');c.controller_mode=1;c.immigration_period=0;let h={};for(let d=0;d<30;d++){let r=E.shuffle(c,catalog,701,null,d,h,true,schema);c=r.config;h=r.history;assert.equal(c.genome_groups,1);assert.equal(c.controller_mode,1);assert.equal(c.immigration_period,0);}
-console.log('PASS: seeded shuffle cycles, no consecutive repeats, independent genome allocation, frozen policy, deterministic numeric variation.');
+function sequence(seed,base){
+  const next=()=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)/4294967296);
+  let c={...base};
+  return Array.from({length:80},()=>{
+    const r=E.randomize(c,catalog,null,schema,next);
+    c=r.config;
+    for(const key of ['genome_groups','controller_mode','grid','seed','cohort_percent'])
+      assert.deepEqual(c[key],base[key],key);
+    assert.ok(!Object.hasOwn(r.picks,'genomes'));
+    return r;
+  });
+}
+for(const base of [config,{...config,genome_groups:1,controller_mode:1,immigration_period:0}]){
+  const run=sequence(701,base);
+  assert.deepEqual(run,sequence(701,base));
+  assert.notDeepEqual(run,sequence(702,base));
+}
+console.log('PASS: injected draws reproduce current entropy randomization and preserve frozen allocation.');

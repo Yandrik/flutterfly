@@ -19,6 +19,7 @@ from flutterfly_eval import search_space as P
 from flutterfly_eval.archive import ArchiveEntry
 from flutterfly_eval.embedder import MockEmbedder
 from flutterfly_eval.sim import SimError, SimServer, read_container_meta
+from flutterfly_eval.steering import STEER_FILE
 from flutterfly_eval.sweep import OnlineGate, Sweep, SweepConfig
 
 
@@ -79,6 +80,7 @@ class FakeSim:
 
     def __init__(self, max_per_gpu: int = 1):
         self.max_per_gpu = max_per_gpu
+        self.mid_ticks: list[int | None] = []
         self.running: Counter[int] = Counter()
         self.max_parallel = 0
         self.max_parallel_per_gpu: Counter[int] = Counter()
@@ -96,8 +98,10 @@ class FakeSim:
             draw_butterfly(crop.size).save(crop.out)
 
     def run_trial(self, config_path, out_dir, *, gpu, ticks, eval_interval, macro_interval,
-                  genome_bank, export_genome_bank, should_stop):  # fmt: skip
+                  genome_bank, export_genome_bank, should_stop, keep_checkpoint_at=None,
+                  final_image_size=0, timeout=None):  # fmt: skip
         config = json.loads(config_path.read_text())
+        self.mid_ticks.append(keep_checkpoint_at)
         with self.lock:
             self.running[gpu] += 1
             assert self.running[gpu] <= self.max_per_gpu
@@ -116,8 +120,12 @@ class FakeSim:
             (out_dir / f"ckpt_t{tick:06}.flf").write_bytes(
                 b"FLF1" + struct.pack("<I", len(meta)) + meta
             )
+            if keep_checkpoint_at and tick - eval_interval < keep_checkpoint_at <= tick:
+                (out_dir / f"mid_t{keep_checkpoint_at:06}.flf").write_bytes(b"mid")
             color = tuple(int(v) for v in rng.integers(0, 256, 3))
             draw_butterfly(hue=color).save(out_dir / f"macro_t{tick:06}.png")
+        if final_image_size:
+            draw_butterfly(size=final_image_size).save(out_dir / "final_hires.jpg")
         export_genome_bank.write_bytes(b"bank")
         with self.lock:
             self.running[gpu] -= 1
@@ -134,6 +142,7 @@ def sweep_config(tmp_path, **changes):
         "ticks": 1000,
         "explore_trials": 6,
         "max_checkpoints": 2,
+        "final_image_size": 64,
     }
     return SweepConfig(**(defaults | changes))
 
@@ -147,9 +156,15 @@ def check_files(config):
             assert (config.archive_dir / e[key].removeprefix("/api/archive/media/")).is_file()
         runs.add(e["exp_id"])
     assert {p.name for p in (config.archive_dir / "runs").iterdir()} == runs
-    checkpoints = {e["checkpoint_id"] for e in data["entries"] if e["checkpoint_id"]}
-    assert {p.name for p in config.checkpoints_dir.iterdir()} == checkpoints
+    entries = data["entries"]
+    checkpoints = {e["checkpoint_id"] for e in entries if e["checkpoint_id"]}
+    mids = {e["mid_checkpoint_id"] for e in entries if e["mid_checkpoint_id"]}
+    assert {p.name for p in config.checkpoints_dir.iterdir()} == checkpoints | mids
     assert 1 <= len(checkpoints) <= config.max_checkpoints
+    for e in entries:
+        assert bool(e["mid_checkpoint_id"]) == bool(e["checkpoint_id"] and config.mid_tick)
+        if e["hires_url"]:
+            assert (config.archive_dir / e["hires_url"].removeprefix("/api/archive/media/")).is_file()
     assert not list(config.work_dir.iterdir())
     return data
 
@@ -166,6 +181,9 @@ def test_parallel_sweep_and_resume(tmp_path):
     assert first["adapter_name"] == "Fake" and first["shader_hash"] == "abc"
     assert first["best_roi"]["speed"] == pytest.approx(0.1, abs=0.01)
     assert (config.archive_dir / "genome_bank.flgb").read_bytes() == b"bank"
+
+    assert set(sim.mid_ticks) == {500}
+    assert any(e["hires_url"] for e in data["entries"])
 
     Sweep(sweep_config(tmp_path, trials=5), sim, MockEmbedder()).run()
     data = check_files(config)
@@ -340,11 +358,11 @@ def test_search_space_custom_range_and_explicit_caps():
         ({"max_cells": 5_000_000}, "max_cells"),
         ({"max_cells": 300_000, "initial_pop": 350_000}, "initial_pop"),
         ({"overrides": {"grid_size": 1024}}, "directly on SearchSpace"),
-        ({"overrides": {"unknown_knob": 1}}, "unknown SimConfig field"),
+        ({"overrides": {"unknown_knob": 1}, "strict_schema": True}, "unknown SimConfig field"),
         ({"overrides": {"seed": 123}}, "cannot be overridden"),
         ({"overrides": {"num_oases": 9}}, "num_oases"),
         ({"overrides": {"rnn_hidden": 12}}, "rnn_hidden"),
-        ({"overrides": {"rnn_hidden": 72}}, "rnn_hidden"),
+        ({"overrides": {"rnn_hidden": 264}}, "rnn_hidden"),
         ({"overrides": {"rnn_fan_in": 6}}, "rnn_fan_in"),
         ({"overrides": {"rnn_hidden": 16, "rnn_fan_in": 32}}, "cannot exceed"),
         ({"overrides": {"cell_diameter_texels": 0.0}}, "positive"),
@@ -533,3 +551,92 @@ def test_hero_and_vlm_rank_isolated_organism_above_zero_soup(tmp_path):
 
     assert pick_winner(tmp_path)["exp_id"] == "exp-00002"
     assert list(select_candidates(tmp_path, top=1)) == ["exp-00002"]
+
+
+def test_trial_log_records_every_trial(tmp_path):
+    """`trials.jsonl` also has the rejected and early-stopped trials that `archive.json` drops."""
+    config = sweep_config(tmp_path, trials=12, gpus=(0,))
+    Sweep(config, FakeSim(), MockEmbedder()).run()
+    rows = [json.loads(line) for line in (config.archive_dir / "trials.jsonl").read_text().splitlines()]
+    data = json.loads((config.archive_dir / "archive.json").read_text())
+    assert len(rows) == 12 == data["total_evaluated"]  # early stops count as evaluated
+    assert {r["exp_id"] for r in rows} > {e["exp_id"] for e in data["entries"]}
+    stopped = [r for r in rows if "lifeform_score" not in r]
+    assert len(stopped) == data["total_early_stopped"] and all(r["outcome"] == "frozen" for r in stopped)
+    assert all(r["dna_merge_op"] in {"none", "inherit", "hungarian_crossover", "symbiotic_merge"} for r in rows)
+
+
+def test_tail_checkpoint_flag_falls_back_to_the_older_name(tmp_path):
+    """Simulator builds differ in the flag's name; the wrapper learns it from the first trial."""
+    script = tmp_path / "sim-server"
+    script.write_text(
+        f"""#!/bin/sh
+echo "$@" >> {tmp_path}/calls
+for arg in "$@"; do
+    if [ "$arg" = --tail-checkpoints ]; then
+        echo "error: unexpected argument '--tail-checkpoints' found" >&2
+        exit 2
+    fi
+done
+exit 0
+"""
+    )
+    script.chmod(0o755)
+    sim = SimServer(script)
+    for i in range(2):
+        assert sim.run_trial(
+            tmp_path / "c.json", tmp_path / f"run{i}", gpu=0, ticks=1, eval_interval=1, macro_interval=1
+        )
+    calls = (tmp_path / "calls").read_text().splitlines()
+    # One rejected attempt, then the old name for that trial and every later one.
+    assert len(calls) == 3
+    assert "--tail-checkpoints" in calls[0]
+    assert all("--final-window-only" in c and "--tail-checkpoints" not in c for c in calls[1:])
+
+    # A simulator that knows neither name runs without the flag rather than failing.
+    neither = tmp_path / "old-sim"
+    neither.write_text(
+        f"""#!/bin/sh
+for arg in "$@"; do
+    case "$arg" in --tail-checkpoints|--final-window-only)
+        echo "error: unexpected argument '$arg' found" >&2; exit 2;;
+    esac
+done
+exit 0
+"""
+    )
+    neither.chmod(0o755)
+    assert SimServer(neither).run_trial(
+        tmp_path / "c.json", tmp_path / "run9", gpu=0, ticks=1, eval_interval=1, macro_interval=1
+    )
+
+
+def test_kept_checkpoints_survive_and_retired_ones_go_last(tmp_path):
+    config, sim = sweep_config(tmp_path, trials=8, max_checkpoints=1, mid_checkpoint=0.0), FakeSim()
+    Sweep(config, sim, MockEmbedder()).run()
+    data = check_files(config)
+    assert sim.mid_ticks and set(sim.mid_ticks) == {None}
+    holder = next(e["exp_id"] for e in data["entries"] if e["checkpoint_id"])
+    # A kept entry holds on to its checkpoint while better ones come and take the free slot.
+    (config.archive_dir / STEER_FILE).write_text(json.dumps({"keep": [holder]}))
+    Sweep(sweep_config(tmp_path, trials=8, max_checkpoints=1), sim, MockEmbedder()).run()
+    data = json.loads((config.archive_dir / "archive.json").read_text())
+    by_id = {e["exp_id"]: e for e in data["entries"]}
+    assert by_id[holder]["checkpoint_id"]
+    assert sum(1 for e in data["entries"] if e["checkpoint_id"]) <= 2
+
+
+def test_parents_come_from_the_searched_network_size():
+    from flutterfly_eval.archive import ArchiveEntry
+    from flutterfly_eval.search_space import SearchSpace
+    from flutterfly_eval.sweep import _same_network
+
+    small = [ArchiveEntry(f"exp-{i:05d}", config={"rnn_hidden": 8}) for i in range(5)]
+    big = [ArchiveEntry(f"exp-{i:05d}", config={"rnn_hidden": 32}) for i in range(5, 8)]
+    active, embs = small + big, np.eye(8, dtype=np.float32)
+    space = SearchSpace(overrides={"rnn_hidden": 8})
+    picked, picked_embs = _same_network(active, embs, space)
+    assert picked == small and picked_embs.shape == (5, 8)
+    # Too few of its own size: every entry may still pass on its physics.
+    space = SearchSpace(overrides={"rnn_hidden": 32})
+    assert _same_network(active, embs, space)[0] == active

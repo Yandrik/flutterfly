@@ -14,8 +14,9 @@ import type {
   SensorFrame,
   Telemetry,
 } from "./protocol";
-import { FRAME_RATES, QUALITY_MAX, QUALITY_MIN, RESOLUTIONS, type StreamControl } from "./stream";
+import { FORMATS, FRAME_RATES, QUALITY_MAX, QUALITY_MIN, RESOLUTIONS, type StreamControl } from "./stream";
 import { clamp, fmtCompact, fmtFixed, fmtInt, h, setText, throttle } from "./util";
+import type { VideoPanel } from "./videos";
 
 export const MAX_STEPS = 512;
 
@@ -54,6 +55,16 @@ const PHYSICS_SPECS: Spec<NumericKey<Physics>>[] = [
   ["mutations_per_genome", "Mutations / genome", 0, 3, 0.05, 2],
 ];
 
+const ADHESION_KEYS = [
+  "adhesion_strength",
+  "adhesion_base",
+  "adhesion_range",
+  "adhesion_repulsion",
+  "adhesion_polarity",
+  "cost_adhesion",
+  "contact_inhibition",
+] as const;
+
 // Shown until the first telemetry arrives (RenderConfig / SimConfig defaults in sim-core).
 const DEFAULT_STYLE: RenderStyle = {
   mode: "stained_glass",
@@ -77,13 +88,34 @@ const DEFAULT_PHYSICS: Physics = {
   chirality_scale: 0,
   lenia_strength: 0.34,
   oasis_power: 0.08,
+  food_particles: false,
+  food_spawn_rate: 0.002,
+  food_background_rate: 0.00002,
+  food_energy: 1.5,
+  replace_energy: false,
+  food_spawn: "uniform",
+  food_oasis_count: 4,
+  food_oasis_radius: 12,
+  food_oasis_speed: 0.1,
+  food_oasis_lifetime: 1200,
+  predation: false,
+  predation_ratio: 1.5,
+  predation_efficiency: 0.7,
+  adhesion: false,
+  adhesion_strength: 0.3,
+  adhesion_base: 0.25,
+  adhesion_range: 1.5,
+  adhesion_repulsion: 2,
+  adhesion_polarity: 1,
+  cost_adhesion: 0.0005,
+  contact_inhibition: 2,
   ambient_energy: 0.0035,
   mutations_per_genome: 0.6,
 };
 
 /** Network sizes the engine accepts: multiples of 8 (crates/sim-core/src/rnn.rs). */
 const NEURON_STEP = 8;
-const MAX_NEURONS = 64;
+const MAX_NEURONS = 256;
 /** Other neurons each neuron listens to, unless the server runs with `--dense`. */
 const DEFAULT_FAN_IN = 32;
 /** Genomes live in two GPU buffers of at most 2 GiB each. */
@@ -113,10 +145,36 @@ export class Drawer {
 
   private readonly gpuPills = h("div", { class: "pills", role: "group", "aria-label": "GPU" });
   private readonly gpuDetail = h("p", { class: "note" }, "Waiting for the GPU list…");
+  private readonly rewindButton = h("button", { type: "button" }, "Rewind");
   private readonly playButton = h("button", { type: "button", class: "primary" }, "Pause");
   /** Everything that needs a live stream. */
   private readonly live: HTMLFieldSetElement[] = [];
   private readonly styleSliders = new Map<NumericKey<RenderStyle>, Slider>();
+  private readonly particles = new Toggle("Food particles", false, (food_particles) =>
+    this.setPhysics({ food_particles }));
+  private readonly replaceEnergy = new Toggle("Replace field energy", false, (replace_energy) => {
+    this.paintFeeding();
+    this.setPhysics({ replace_energy });
+  });
+  private readonly foodSpawn = new Select<Physics["food_spawn"]>(
+    "Pellet distribution",
+    [["uniform", "Uniform"], ["fixed", "Fixed oases"], ["moving", "Moving oases"],
+      ["relocating", "Fade and relocate"]],
+    "uniform",
+    (food_spawn) => {
+      this.paintFeeding();
+      this.setPhysics({ food_spawn });
+    },
+  );
+  private readonly energyNote = h("p", { class: "note" },
+    "Field uptake is off. Cells need pellets or prey to replenish energy.");
+
+  private readonly predation = new Toggle("Predation", false, (predation) =>
+    this.setPhysics({ predation }));
+  private readonly adhesion = new Toggle("Contact adhesion", false, (adhesion) => {
+    this.setPhysics({ adhesion });
+    this.paintAdhesion();
+  });
   private readonly physicsSliders = new Map<NumericKey<Physics>, Slider>();
   private readonly sensor: Segmented<SensorFrame>;
   private readonly quality: Slider;
@@ -156,6 +214,8 @@ export class Drawer {
 
   private stylePatch: Partial<RenderStyle> = {};
   private physicsPatch: Partial<Physics> = {};
+  /** Physics the server last reported, carried over when a new seed is launched. */
+  private livePhysics: Physics | null = null;
   private readonly pushStyle = throttle(() => {
     this.actions.send({ type: "render_style", ...this.stylePatch });
     this.stylePatch = {};
@@ -169,6 +229,7 @@ export class Drawer {
     private readonly root: HTMLElement,
     private readonly actions: DrawerActions,
     private readonly stream: StreamControl,
+    private readonly videos: VideoPanel,
   ) {
     const pushSteps = throttle((v: number) => {
       actions.send({ type: "sim_control", target_steps_per_sec: v });
@@ -256,22 +317,55 @@ export class Drawer {
       this.playback(),
       this.streamSection(),
       this.visualization(),
+      this.section("Video", true, ...videos.order),
+      videos.list,
       this.section(
         "Physics",
         true,
         this.sensor.el,
-        ...PHYSICS_SPECS.map((spec) => {
-          const [key] = spec;
-          const slider = makeSlider(spec, DEFAULT_PHYSICS[key], (v) => this.setPhysics({ [key]: v }));
-          this.physicsSliders.set(key, slider);
-          return slider.el;
-        }),
+        ...PHYSICS_SPECS.map((spec) => this.physicsSlider(spec)),
+      ),
+      this.section(
+        "Feeding",
+        true,
+        this.particles.el,
+        this.replaceEnergy.el,
+        this.energyNote,
+        this.foodSpawn.el,
+        this.physicsSlider(["food_background_rate", "Background / tick", 0, 0.002, 0.00001, 5]),
+        this.physicsSlider(["food_oasis_count", "Oases", 1, 8, 1, 0]),
+        this.physicsSlider(["food_oasis_radius", "Radius (% of width)", 2, 50, 1, 0]),
+        this.physicsSlider(["food_oasis_speed", "Speed (texels/tick)", 0, 2, 0.01, 2]),
+        this.physicsSlider(["food_oasis_lifetime", "Lifetime (ticks)", 50, 10000, 50, 0]),
+        this.physicsSlider(["food_spawn_rate", "Spawn chance / tick", 0, 0.01, 0.0001, 4]),
+        this.physicsSlider(["food_energy", "Energy per pellet", 0.1, 5, 0.1, 1]),
+        this.predation.el,
+        this.physicsSlider(["predation_ratio", "Required energy ratio", 1.01, 4, 0.01, 2]),
+        this.physicsSlider(["predation_efficiency", "Energy retained", 0, 1, 0.01, 2]),
+        h("p", { class: "note" }, "Energy applies to new pellets. Cells can eat other lineages on contact."),
+        this.resetButton(),
+      ),
+      this.section(
+        "Adhesion",
+        true,
+        this.adhesion.el,
+        this.physicsSlider(["adhesion_strength", "Strongest pull", 0, 2, 0.01, 2]),
+        this.physicsSlider(["adhesion_base", "Stickiness of every pair", -1, 1, 0.01, 2]),
+        this.physicsSlider(["adhesion_range", "Reach (cell diameters)", 1.1, 2, 0.01, 2]),
+        this.physicsSlider(["adhesion_repulsion", "Contact stiffness", 0.1, 8, 0.1, 1]),
+        this.physicsSlider(["adhesion_polarity", "Poles vs sides", 0, 1, 0.01, 2]),
+        this.physicsSlider(["cost_adhesion", "Energy cost", 0, 0.01, 0.0001, 4]),
+        this.physicsSlider(["contact_inhibition", "Contact inhibition", 0, 16, 0.1, 1]),
+        h("p", { class: "note" },
+          "Cells hold on to the neighbours they touch, as their networks decide. Takes the place of Lenia."),
       ),
       this.world(),
       this.checkpointSection(),
       cinema,
       shortcuts(),
     );
+    this.paintFeeding();
+    this.paintAdhesion();
     this.setLink("idle");
   }
 
@@ -323,6 +417,7 @@ export class Drawer {
 
   /** On a new stream or job, take its preset and seed as the starting point again. */
   adoptJob(): void {
+    this.rewindButton.disabled = true;
     this.jobTouched = false;
     this.runningPreset = "";
     this.neurons.release();
@@ -333,6 +428,11 @@ export class Drawer {
       this.paused = t.paused;
       this.paintPlay();
     }
+    this.rewindButton.disabled = t.rewind_tick == null;
+    this.rewindButton.title = t.rewind_tick == null
+      ? "No earlier snapshot"
+      : `Pause at tick ${t.rewind_tick} (,)`;
+    this.videos.setTelemetry(t);
     this.steps.sync(t.target_steps_per_sec);
     if (this.stream.settings.autoQuality) this.quality.sync(this.stream.settings.quality);
 
@@ -344,6 +444,14 @@ export class Drawer {
     this.fieldAuto.sync(t.render_style.field_auto_range);
     this.fieldRange.sync(t.render_style.field_range);
     this.paintField();
+    this.livePhysics = t.physics;
+    this.particles.sync(t.physics.food_particles);
+    this.replaceEnergy.sync(t.physics.replace_energy);
+    this.foodSpawn.sync(t.physics.food_spawn);
+    this.paintFeeding();
+    this.predation.sync(t.physics.predation);
+    this.adhesion.sync(t.physics.adhesion);
+    this.paintAdhesion();
     this.sensor.sync(t.physics.sensor_frame);
     for (const [key, slider] of this.physicsSliders) slider.sync(t.physics[key]);
 
@@ -402,6 +510,12 @@ export class Drawer {
     this.field.commit(this.field.current === "off" ? this.lastField : "off");
   }
 
+  rewind(): void {
+    if (this.rewindButton.disabled) return;
+    this.pausedHeldUntil = 0;
+    this.actions.send({ type: "rewind" });
+  }
+
   stepOnce(): void {
     this.actions.send({ type: "sim_control", step_once: true });
   }
@@ -415,11 +529,13 @@ export class Drawer {
   private playback(): HTMLElement {
     const step = h("button", { type: "button" }, "Step");
     this.playButton.addEventListener("click", () => this.togglePause());
+    this.rewindButton.disabled = true;
+    this.rewindButton.addEventListener("click", () => this.rewind());
     step.addEventListener("click", () => this.stepOnce());
     return this.section(
       "Playback",
       true,
-      h("div", { class: "row" }, this.playButton, step),
+      h("div", { class: "row" }, this.playButton, this.rewindButton, step),
       this.steps.el,
     );
   }
@@ -428,9 +544,12 @@ export class Drawer {
     const { settings } = this.stream;
     const resolution = new Segmented(
       "Resolution",
-      RESOLUTIONS.map((r) => [r, `${r}`] as const),
+      RESOLUTIONS,
       settings.resolution,
       (v) => this.stream.update({ resolution: v }),
+    );
+    const format = new Segmented("Format", FORMATS, settings.format, (v) =>
+      this.stream.update({ format: v }),
     );
     const fps = new Segmented(
       "Max FPS",
@@ -443,7 +562,7 @@ export class Drawer {
       this.stream.update({ autoQuality });
     });
     this.quality.disabled = settings.autoQuality;
-    return this.section("Stream", false, resolution.el, fps.el, auto.el, this.quality.el);
+    return this.section("Stream", false, format.el, resolution.el, fps.el, auto.el, this.quality.el);
   }
 
   private visualization(): HTMLElement {
@@ -483,6 +602,8 @@ export class Drawer {
         preset: this.preset.value || undefined,
         seed,
         rnn_hidden: this.neurons.current,
+        // Keep the current physics, including tweaks not yet echoed back by telemetry.
+        physics: this.livePhysics ? { ...this.livePhysics, ...this.physicsPatch } : undefined,
       });
     });
     this.preset.addEventListener("change", () => {
@@ -508,6 +629,26 @@ export class Drawer {
       ),
       launch,
     );
+  }
+
+  /** Puts Physics and Feeding back to the selected preset's values. Launching a seed keeps them. */
+  private resetButton(): HTMLElement {
+    const reset = h(
+      "button",
+      { type: "button", title: "Physics and Feeding back to the selected preset's values" },
+      "Reset Settings",
+    );
+    reset.addEventListener("click", () => {
+      const config = this.presets.find((p) => p.id === this.preset.value)?.config;
+      if (!config) return;
+      const patch: Record<string, unknown> = {};
+      for (const key of Object.keys(DEFAULT_PHYSICS)) {
+        if (key in config) patch[key] = config[key];
+      }
+      this.physicsPatch = {};
+      this.actions.send({ type: "update_physics", ...(patch as Partial<Physics>) });
+    });
+    return reset;
   }
 
   private checkpointSection(): HTMLElement {
@@ -545,6 +686,24 @@ export class Drawer {
 
   // --- Painting and sending ---------------------------------------------------------------------
 
+  private paintFeeding(): void {
+    const mode = this.foodSpawn.current;
+    this.physicsSliders.get("food_background_rate")!.el.hidden = mode === "uniform";
+    this.physicsSliders.get("food_oasis_count")!.el.hidden = mode === "uniform";
+    this.physicsSliders.get("food_oasis_radius")!.el.hidden = mode === "uniform";
+    this.physicsSliders.get("food_oasis_speed")!.el.hidden = mode !== "moving";
+    this.physicsSliders.get("food_oasis_lifetime")!.el.hidden = mode !== "relocating";
+    this.energyNote.hidden = !this.replaceEnergy.current;
+    this.physicsSliders.get("ambient_energy")!.disabled = this.replaceEnergy.current;
+    this.physicsSliders.get("oasis_power")!.disabled = this.replaceEnergy.current;
+  }
+
+  private paintAdhesion(): void {
+    const on = this.adhesion.current;
+    for (const key of ADHESION_KEYS) this.physicsSliders.get(key)!.el.hidden = !on;
+    this.physicsSliders.get("lenia_strength")!.disabled = on;
+  }
+
   private paintField(): void {
     const field = this.field.current;
     if (field !== "off") this.lastField = field;
@@ -555,6 +714,13 @@ export class Drawer {
   private setStyle(patch: Partial<RenderStyle>): void {
     Object.assign(this.stylePatch, patch);
     this.pushStyle();
+  }
+
+  private physicsSlider(spec: Spec<NumericKey<Physics>>): HTMLElement {
+    const [key] = spec;
+    const slider = makeSlider(spec, DEFAULT_PHYSICS[key], (v) => this.setPhysics({ [key]: v }));
+    this.physicsSliders.set(key, slider);
+    return slider.el;
   }
 
   private setPhysics(patch: Partial<Physics>): void {
@@ -617,6 +783,7 @@ function shortcuts(): HTMLElement {
     [["Right-click"], "Inspect cell"],
     [["R", "Double-click"], "Reset view"],
     [["Space"], "Play or pause"],
+    [[","], "Rewind to previous snapshot"],
     [["."], "Single step"],
     [["[", "]"], "Halve or double steps/s"],
     [["M"], "Next render mode"],

@@ -4,7 +4,7 @@
 // `step_fine_x` and `step_med_x` run [0] -> [1] (horizontal pass); `step_fine` and `step_med` run
 // [1] -> [0] (vertical pass + decay + oases); `step_coarse` runs [0] -> [1] in one 3x3 pass.
 
-// BEGIN COMMON (identical in all six compute shaders; enforced by a unit test in engine.rs)
+// BEGIN COMMON (identical in all simulation shaders; enforced by a unit test in engine.rs)
 // Field order mirrors `SimUniforms` in layout.rs.
 struct SimUniforms {
     grid_size: u32, med_size: u32, coarse_size: u32, max_cells: u32,
@@ -24,7 +24,11 @@ struct SimUniforms {
     lenia_strength: f32, lenia_sigma: f32, crowd_max: f32, crowd_repulsion: f32,
     emit_strength: f32, mutations_per_genome: f32, mutation_step_i8: f32, trait_mutation_sigma: f32,
     epigenetic_asym_sigma: f32, lineage_drift_prob: f32, num_scan_blocks: u32, num_super_blocks: u32,
-    quorum_km: f32, pad_u0: f32, pad_u1: f32, pad_u2: f32,
+    quorum_km: f32, food_spawn_rate: f32, predation_ratio: f32, predation_efficiency: f32,
+    food_energy_tenths: u32, replace_energy: u32, food_oasis_count: u32, food_background_rate: f32,
+    adhesion: u32, adhesion_strength: f32, adhesion_base: f32, adhesion_range: f32,
+    adhesion_repulsion: f32, adhesion_polarity: f32, cost_adhesion: f32, contact_inhibition: f32,
+    food_oases: array<vec4<f32>, 8>,
 }
 
 // 64-byte cell slot, mirrors `Cell` in layout.rs.
@@ -73,7 +77,8 @@ fn wrap1(i: i32, n: i32) -> i32 {
 struct StatsRO {
     live_count: u32, free_count: u32, birth_requests: u32, births_accepted: u32,
     deaths_this_tick: u32, non_finite_count: u32, speed_sum_fixed: u32, energy_sum_fixed: u32,
-    pop_ema: f32, oasis_power_eff: f32, ambient_energy_eff: f32, pad1: u32,
+    pop_ema: f32, oasis_power_eff: f32, ambient_energy_eff: f32, kills_this_tick: u32,
+    pellets_eaten: u32,
 }
 
 @group(0) @binding(0) var<uniform> u: SimUniforms;
@@ -177,7 +182,12 @@ fn step_fine(@builtin(global_invocation_id) gid: vec3<u32>) {
     var a = diffuse_y5(fine_a_in, c, n, u.diff_fine)
         * decay(vec4<f32>(u.decay_energy, u.decay_density, u.decay_momentum, u.decay_momentum));
     let p = vec2<f32>(gid.xy) + 0.5;
-    a.x = max(a.x + u.dt * (stats.ambient_energy_eff + stats.oasis_power_eff * oases(p)), 0.0);
+    if (u.replace_energy != 0u) {
+        // Clear stored nutrients before demand, including on the first live toggle.
+        a.x = 0.0;
+    } else {
+        a.x = max(a.x + u.dt * (stats.ambient_energy_eff + stats.oasis_power_eff * oases(p)), 0.0);
+    }
     textureStore(fine_a_out, c, a);
 
     // (M0, M1, M2, D_corpse)

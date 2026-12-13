@@ -1,3 +1,5 @@
+> Historical baseline documentation. For the 0.22 single-core source candidate and its separate validation status, see [UNIFIED_CONSOLIDATION.md](UNIFIED_CONSOLIDATION.md).
+
 # Reference fidelity and engineering decisions
 
 All peer paths below resolve at repository revision `cb3da3b3f79be24d49d949da92ba81cbe825b712`. D denotes `yannik/crates/sim-core`, S denotes `yannik_singlecell/crates/sim-core`, and F denotes `maxim/FLUTTER`. The original F checkout identifies itself as app 0.20 and Cargo package 0.16.0. The integration starts with the same private physics.

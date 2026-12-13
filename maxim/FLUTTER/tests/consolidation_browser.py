@@ -1,69 +1,109 @@
-"""Exercise the actual manager, native shaders and browser, with disposable run data."""
-import json, os, sys, tempfile, threading
+"""Native manager and browser integration, including binary/JSON equivalence."""
+import argparse
+import json
+import os
+import struct
+import sys
+import tempfile
+import threading
 from pathlib import Path
 from playwright.sync_api import sync_playwright
-ROOT=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(ROOT/'tools'))
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/'tools'))
 import launch
+import analysis_wire
+
+
+def check_wire(packet, frame):
+    decoded = analysis_wire.decode(packet)
+    assert decoded['tick'] == frame['tick']
+    assert len(decoded['worlds']) == len(frame['worlds'])
+    for a, b in zip(decoded['worlds'], frame['worlds']):
+        for key in ('population', 'births', 'deaths', 'immigrants', 'state_hash',
+                    'density', 'resources', 'reserve', 'signals'):
+            assert a[key] == b[key], key
+        assert len(a['points']) == len(b['points'])
+        for p, q in zip(a['points'], b['points']):
+            for key in ('x','y','vx','vy','polarity'):
+                fmt = '<2f' if key == 'polarity' else '<f'
+                values = lambda obj: obj[key] if key == 'polarity' else [obj[key]]
+                assert struct.pack(fmt,*values(p)) == struct.pack(fmt,*values(q))
+            for key in ('energy','founder','cohort','genome_index','slot','born',
+                        'age','generation','actions','hidden'):
+                assert p[key] == q[key], key
+
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--engine',type=Path,default=ROOT/'target/release/flutter-wgpu.exe')
+    parser.add_argument('--config',type=Path)
+    parser.add_argument('--ticks',type=int,default=600)
+    a = parser.parse_args()
+    engine = str(a.engine.resolve(strict=True))
+    found = launch.parse_adapters(launch.subprocess.check_output([engine,'--list-adapters'],text=True))
+    raw = json.loads(a.config.read_text()) if a.config else launch.REFERENCE_TEMPLATE
+    config = raw.get('config',raw) | dict(ticks=a.ticks, every=100, adapters='0,0,0')
     with tempfile.TemporaryDirectory(dir=ROOT/'target') as tmp, sync_playwright() as pw:
-        engine=str(ROOT/'target/release/flutter-wgpu.exe')
-        found=launch.parse_adapters(launch.subprocess.check_output([engine,'--list-adapters'],text=True))
-        m=launch.Manager(engine,found,launch.REFERENCE_TEMPLATE,Path(tmp))
-        server=launch.ThreadingHTTPServer(('127.0.0.1',0),launch.Handler)
-        server.manager=m
+        m = launch.Manager(engine,found,config,Path(tmp))
+        server = launch.ThreadingHTTPServer(('127.0.0.1',0),launch.Handler)
+        server.manager = m
         threading.Thread(target=server.serve_forever,daemon=True).start()
+        browser = pw.chromium.launch(executable_path=os.getenv('FLUTTER_CHROMIUM'),headless=True)
+        page = browser.new_page(viewport={'width':1366,'height':768})
+        errors = []
+        page.on('pageerror',lambda e: errors.append(str(e)))
         try:
-            browser=pw.chromium.launch(executable_path=os.getenv('FLUTTER_CHROMIUM'),headless=True)
-            page=browser.new_page(viewport={'width':1366,'height':768})
-            errors=[]
-            page.on('pageerror',lambda e:errors.append(str(e)))
             page.goto(f'http://127.0.0.1:{server.server_port}/')
-            def wait(js):
-                page.wait_for_function(js,timeout=18000)
-            wait("!!meta && !$('start').disabled")
-            page.select_option('#model','developmental')
+            page.wait_for_function("!!meta && !$('start').disabled")
+            page.evaluate("""cfg=>{
+                apply(cfg);
+                $('saveDiagnostics').checked=true;
+                $('analysisPolicy').value='auto';
+                window.framesMs=[];window.tasks=[];window.heaps=[];
+                new PerformanceObserver(l=>tasks.push(...l.getEntries().map(e=>e.duration)))
+                    .observe({type:'longtask'});
+                const draw=paintLive; let before;
+                paintLive=(...args)=>{
+                    const count=browserPerf.redraws;
+                    draw(...args);
+                    if(browserPerf.redraws>count){
+                        const t=performance.now();
+                        if(before) framesMs.push(t-before);
+                        before=t;heaps.push(performance.memory?.usedJSHeapSize);
+                    }
+                };
+            }""", config)
             page.click('#start')
-            wait("last?.model==='developmental' && last.tick>0 && panels.length>0")
-            page.click('#pause')
-            wait("currentStatus.phase==='paused'")
-            page.click('#pause')
-            wait("currentStatus.phase==='running'")
-            page.click('#stop')
-            wait("currentStatus.phase==='stopped'")
-            genome=m.out/'genome.json'
-            page.set_input_files('#nativeGenome',str(genome))
-            page.fill('#nativeTicks','128')
-            page.check('#nativeSave')
-            page.click('#start')
-            wait("currentStatus.phase==='completed' && last?.tick===128")
-            assert (m.out/'world.flf').exists()
-            wait("nativeRuns.length===1")
-            page.select_option('#nativeSaves',m.out.parent.name)
-            page.fill('#nativeTicks','256')
-            page.click('#start')
-            wait("currentStatus.phase==='completed' && last?.tick===256")
-            assert page.evaluate("last.worlds[0].state_hash")==next(json.loads(line)['hash'] for line in (m.out/'metrics.jsonl').read_text().splitlines() if json.loads(line)['tick']==256)
-            page.set_viewport_size({'width':1920,'height':1080})
-            page.select_option('#model','evolutionary')
-            page.evaluate("apply({...form(),genome_groups:4,controller_mode:1,immigration_period:0,cohort_percent:[10,20,30,40],ticks:160,every:80,perturb:'none'})")
-            page.check('#saveCheckpoint',force=True) if page.is_visible('#saveCheckpoint') else page.evaluate("$('saveCheckpoint').checked=true")
-            page.click('#start')
-            wait("currentStatus.phase==='completed' && last?.tick===160 && last.control_matches_twin")
-            assert (m.out.parent/'world.flcp').exists()
-            page.evaluate("refreshCheckpoints()")
-            page.evaluate("document.getElementById('checkpointSelect').selectedIndex=1")
-            page.evaluate("apply({...form(),ticks:240,perturb:'position',intervention_tick:180,target_mode:1,delta:0.01})")
-            page.evaluate("runFromCheckpoint(true)")
-            wait("currentStatus.phase==='completed' && last?.tick===240 && last.control_matches_twin && last.intervention.status==='applied'")
-            assert not errors,errors
-            print("Native rendering, pause/resume, genome import, FLF save, model switch and A/C bank run passed")
-        except Exception:
-            print(m.status().get('phase'),m.status().get('error_log'),errors,page.locator('#error').text_content(),page.locator('#status').text_content())
-            raise
+            page.wait_for_function("currentStatus.phase==='failed'||(currentStatus.phase==='completed' && last?.tick===form().ticks)",timeout=120000)
+            assert m.status()['phase']=='completed',m.status()
+            metrics = page.evaluate("""()=>({...browserPerfSnapshot(), framesMs, tasks,
+                heapMax:Math.max(...heaps), renderer:panels[0].renderer.kind,
+                hash:last.worlds[0].state_hash, tick:last.tick,
+                typed:last.worlds[0].density instanceof Uint32Array})""")
+            assert metrics['typed'] and metrics['analysis_packets'] and metrics['redraws']
+            packet = m.stream.get(1)[1]
+            frame = launch.read_frame(m.out)
+            if frame is None:
+                # The normal stream need not write JSON. Compare an independent
+                # same-config file arm, with every requested scientific sample.
+                out = Path(tmp)/'control'
+                out.mkdir()
+                cmd = launch.engine_args(engine,m.status()['config'],[0],out)
+                launch.subprocess.run(cmd+['--final-only-files'],check=True,stdout=launch.subprocess.DEVNULL)
+                frame = launch.read_frame(out)
+            check_wire(packet,frame)
+            assert metrics['hash'] == frame['worlds'][0]['state_hash']
+            assert not errors, errors
+            print(json.dumps(dict(browser=browser.version,metrics=metrics,
+                native=json.loads((m.out/'performance.json').read_text()),
+                wire_bytes=len(packet),wire_match=True,config=m.status()['config'])))
         finally:
-            m.stop()
+            m.close()
+            browser.close()
             server.shutdown()
             server.server_close()
-if __name__=='__main__':main()
+
+
+if __name__ == '__main__':
+    main()

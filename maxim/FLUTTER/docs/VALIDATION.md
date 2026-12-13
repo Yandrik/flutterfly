@@ -1,3 +1,5 @@
+> Historical baseline documentation. For the 0.22 single-core source candidate and its separate validation status, see [UNIFIED_CONSOLIDATION.md](UNIFIED_CONSOLIDATION.md).
+
 > **Historical GPU validation:** the checks below were performed by the local agent on the earlier integration. For v0.19 host/UI changes and the new tests see [GENOME_COHORTS.md](GENOME_COHORTS.md). No new GPU run is claimed.
 
 # Validation status — December 2026

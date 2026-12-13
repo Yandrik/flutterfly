@@ -1,14 +1,16 @@
 import { mediaUrl } from "./api";
 import type { LinkState } from "./connection";
 import { Segmented, Toggle } from "./controls";
-import { METRICS, isActive, rankValue, type ColorScale, type MetricKey } from "./metrics";
+import { METRICS, isActive, rankValue, usableMetric, type ColorScale, type MetricKey } from "./metrics";
 import type { ArchiveEntry, ArchiveRoiSummary, CheckpointInfo, GpuInfo } from "./protocol";
+import { BOOST_STEP, type SweepPanel } from "./sweep-panel";
 import { fmtCompact, fmtFixed, fmtInt, fmtSigned, h, loadPref, savePref, setText } from "./util";
 import { openViewer } from "./viewer";
 import { parseVlmVerdict, vlmPills, type VlmVerdict } from "./vlm";
 
 type SortKey = Exclude<MetricKey, "generation"> | "created_unix_ms";
-type Tab = "leaderboard" | "inspector";
+type Tab = "leaderboard" | "inspector" | "sweep";
+const TABS: readonly Tab[] = ["leaderboard", "inspector", "sweep"];
 
 export interface PanelActions {
   select(id: string): void;
@@ -45,6 +47,8 @@ export class AtlasPanel {
   private readonly gpuPills = h("div", { class: "segmented", role: "group", "aria-label": "GPU" });
   private readonly launchButton = h("button", { type: "button", class: "primary" });
   private readonly checkpointButton = h("button", { type: "button" }, "Load Checkpoint");
+  private readonly midButton = h("button", { type: "button", hidden: true });
+  private readonly keepButton = h("button", { type: "button" }, "Keep");
   private readonly breedButton = h("button", { type: "button", class: "accent" });
   private readonly breedScale = new Segmented<number>(
     "Hero population",
@@ -60,6 +64,12 @@ export class AtlasPanel {
     savePref("focusBest", on),
   );
   private readonly actionNote = h("p", { class: "panel-note" });
+  private readonly pinButton = h("button", { type: "button" }, "Breed From This");
+  private readonly boostDown = h("button", { type: "button", title: "Lower this world's merit in the sweep", "aria-label": "Lower boost" }, "−");
+  private readonly boostUp = h("button", { type: "button", title: "Raise this world's merit in the sweep", "aria-label": "Raise boost" }, "+");
+  private readonly boostValue = h("span", { class: "steer-boost" });
+  private readonly banButton = h("button", { type: "button" }, "Ban");
+  private banArmed: string | null = null;
   private readonly footer: HTMLElement;
 
   private entries: readonly ArchiveEntry[] = [];
@@ -75,6 +85,7 @@ export class AtlasPanel {
   constructor(
     root: HTMLElement,
     private readonly actions: PanelActions,
+    private readonly sweep: SweepPanel,
   ) {
     const tab = (name: Tab, ...label: (string | HTMLElement)[]) => {
       const button = h(
@@ -88,24 +99,27 @@ export class AtlasPanel {
     this.tabs = {
       leaderboard: tab("leaderboard", "Leaderboard", this.count),
       inspector: tab("inspector", "Inspector"),
+      sweep: tab("sweep", "Sweep", sweep.badge),
     };
     const order = Object.values(this.tabs);
     const tablist = h("div", { class: "tabs", role: "tablist", "aria-label": "Atlas panel" }, ...order);
     tablist.addEventListener("keydown", (e) => {
       if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-      this.show(this.tab === "leaderboard" ? "inspector" : "leaderboard");
+      const step = e.key === "ArrowRight" ? 1 : TABS.length - 1;
+      this.show(TABS[(TABS.indexOf(this.tab) + step) % TABS.length] ?? "leaderboard");
       this.tabs[this.tab].focus();
     });
 
     this.sort = new Segmented<SortKey>(
       "Sort by",
       [
+        ["lifeform_score", "Lifeform"],
         ["butterfly_score", "Butterfly"],
         ["oe_score", "OE"],
         ["symmetry_score", "Symmetry"],
         ["created_unix_ms", "Newest"],
       ],
-      "butterfly_score",
+      "lifeform_score",
       () => {
         this.paintList();
         this.board.scrollTop = 0;
@@ -128,19 +142,58 @@ export class AtlasPanel {
       const id = entry && this.checkpointId(entry);
       if (id) this.actions.loadCheckpoint(entry, id, this.focusBest.current && entry.best_roi !== null);
     });
+    this.midButton.addEventListener("click", () => {
+      const entry = this.selected;
+      const id = entry && this.checkpointId(entry, entry.mid_checkpoint_id ?? null);
+      // The best organism was found at the end of the run, so there is nothing to center on yet.
+      if (id) this.actions.loadCheckpoint(entry, id, false);
+    });
+    this.keepButton.addEventListener("click", () => {
+      if (this.selected) this.sweep.toggleKeep(this.selected.exp_id);
+    });
     this.breedButton.addEventListener("click", () => {
       const entry = this.selected;
       const id = entry && this.checkpointId(entry);
       if (id && entry.best_roi) this.actions.breed(entry, id, entry.best_roi, this.breedScale.current);
+    });
+    this.pinButton.addEventListener("click", () => {
+      if (this.selected) this.sweep.togglePin(this.selected.exp_id);
+    });
+    this.boostDown.addEventListener("click", () => {
+      if (this.selected) this.sweep.addBoost(this.selected.exp_id, -BOOST_STEP);
+    });
+    this.boostUp.addEventListener("click", () => {
+      if (this.selected) this.sweep.addBoost(this.selected.exp_id, BOOST_STEP);
+    });
+    this.banButton.addEventListener("click", () => {
+      const id = this.selected?.exp_id;
+      if (!id) return;
+      if (this.sweep.entry(id).banned) this.sweep.ban(id, false);
+      else if (this.banArmed === id) {
+        this.banArmed = null;
+        this.sweep.ban(id, true);
+      } else {
+        // Retiring cannot be undone, so it takes a second click.
+        this.banArmed = id;
+        this.paintActions();
+      }
     });
     this.footer = h(
       "footer",
       {},
       this.gpuPills,
       h("div", { class: "breed" }, this.breedButton, this.breedScale.el),
-      h("div", { class: "row" }, this.launchButton, this.checkpointButton),
+      h("div", { class: "row" }, this.launchButton, this.checkpointButton, this.midButton),
       this.focusBest.el,
       this.actionNote,
+      h(
+        "div",
+        { class: "steer-entry", role: "group", "aria-label": "Sweep steering for this world" },
+        this.pinButton,
+        h("span", { class: "steer-boost-box" }, this.boostDown, this.boostValue, this.boostUp),
+        this.keepButton,
+        this.banButton,
+      ),
     );
     root.append(
       tablist,
@@ -150,6 +203,7 @@ export class AtlasPanel {
         { id: "panel-inspector", class: "panel-body", role: "tabpanel", "aria-labelledby": "tab-inspector" },
         this.details,
       ),
+      sweep.el,
       this.footer,
     );
     this.show("leaderboard");
@@ -180,9 +234,19 @@ export class AtlasPanel {
     for (const id of this.rows.keys()) if (!known.has(id)) this.rows.delete(id);
   }
 
+  /** The sweep's steering changed. */
+  refreshSteering(): void {
+    this.paintActions();
+  }
+
+  setVisible(visible: boolean): void {
+    this.sweep.setShown(this.tab === "sweep", visible);
+  }
+
   setSelected(entry: ArchiveEntry | null): void {
     const previous = this.selected?.exp_id;
     this.selected = entry;
+    if (entry?.exp_id !== previous) this.banArmed = null;
     for (const [id, row] of this.rows) row.selected = id === entry?.exp_id;
     this.paintEntry();
     if (entry && entry.exp_id !== previous) {
@@ -213,13 +277,15 @@ export class AtlasPanel {
     this.board.hidden = tab !== "leaderboard";
     const inspector = this.details.parentElement;
     if (inspector) inspector.hidden = tab !== "inspector";
+    this.sweep.el.hidden = tab !== "sweep";
+    this.sweep.setShown(tab === "sweep");
     this.footer.hidden = tab !== "inspector" || !this.selected;
   }
 
   // --- Painting ---------------------------------------------------------------------------------
 
   private paintList(): void {
-    const key = this.sort.current;
+    const key = usableMetric(this.sort.current, this.entries);
     const focused = document.activeElement;
     const sorted = [...this.entries].sort((a, b) => {
       // Infinities subtract to NaN, hence no arithmetic here.
@@ -272,11 +338,19 @@ export class AtlasPanel {
       h(
         "div",
         { class: "shots" },
-        picture(entry.thumb_url, `Whole world of ${entry.exp_id}`, "World", "No world image", true),
+        picture(
+          entry.thumb_url,
+          `Whole world of ${entry.exp_id}`,
+          entry.hires_url ? "World · click for full resolution" : "World",
+          "No world image",
+          true,
+          entry.hires_url ?? null,
+        ),
         picture(entry.best_crop_url, `Best organism of ${entry.exp_id}`, "Best organism", "No organism crop", true),
       ),
       ...(entry.motion_strip_url ? [strip(entry.exp_id, entry.motion_strip_url)] : []),
       ...verdictBox(parseVlmVerdict(entry.vlm_caption)),
+      ...lifeformBox(entry),
       metrics("Butterfly", METRICS.butterfly_score.format(entry.butterfly_score), [
         ...(entry.target_cal !== undefined
           ? [
@@ -321,8 +395,7 @@ export class AtlasPanel {
   }
 
   /** The id the server lists this checkpoint under, or the archive's own when it is not listed. */
-  private checkpointId(entry: ArchiveEntry): string | null {
-    const id = entry.checkpoint_id;
+  private checkpointId(entry: ArchiveEntry, id = entry.checkpoint_id): string | null {
     if (!id || this.checkpointIds?.has(id)) return id;
     return this.checkpointIds?.has(`${id}.flf`) ? `${id}.flf` : id;
   }
@@ -348,12 +421,52 @@ export class AtlasPanel {
     const name = gpu === null ? "GPU" : `GPU ${gpu}`;
     setText(this.launchButton, `Launch Live on ${name}`);
     if (!entry) return;
+
+    const steer = this.sweep.entry(entry.exp_id);
+    const steerable = this.sweep.canControl;
+    const hasParentConfig = Object.keys(entry.config).length > 0;
+    this.pinButton.disabled = !steerable || !hasParentConfig || steer.banned;
+    this.pinButton.setAttribute("aria-pressed", String(steer.pinned));
+    this.pinButton.classList.toggle("accent", steer.pinned);
+    setText(this.pinButton, steer.pinned ? "Breeding From This" : "Breed From This");
+    this.pinButton.title = !steerable
+      ? "Waiting for the server's sweep status."
+      : steer.pinned
+        ? "The sweep mutates only the pinned worlds. Click to release this one."
+        : "Make the sweep mutate this world (and other pinned ones) instead of choosing parents itself.";
+    this.boostDown.disabled = this.boostUp.disabled = !steerable || steer.banned;
+    setText(this.boostValue, `Boost ${steer.boost < 0 ? "−" : "+"}${Math.abs(steer.boost).toFixed(2)}`);
+    this.boostValue.classList.toggle("is-set", steer.boost !== 0);
+    const armed = this.banArmed === entry.exp_id && !steer.banned;
+    this.banButton.disabled = !steerable || (!steer.banned && !isActive(entry));
+    this.banButton.classList.toggle("danger", armed);
+    setText(this.banButton, steer.banned ? "Unban" : armed ? "Confirm Ban" : "Ban");
+    this.banButton.title = steer.banned
+      ? isActive(entry)
+        ? "Take this world off the ban list before the sweep retires it."
+        : "Take this world off the ban list. It stays retired."
+      : "Retire this world: the sweep stops breeding from it and frees its niche. This cannot be undone.";
     const online = link === "open";
     const hasConfig = Object.keys(entry.config).length > 0;
     const exactSeed = Number.isSafeInteger(entry.seed);
     const checkpoint = this.checkpointId(entry);
     this.launchButton.disabled = !online || !hasConfig || !exactSeed;
     this.checkpointButton.disabled = !online || !checkpoint;
+    const mid = this.checkpointId(entry, entry.mid_checkpoint_id ?? null);
+    this.midButton.hidden = !mid;
+    this.midButton.disabled = !online || !mid;
+    setText(this.midButton, entry.mid_tick ? `Load Tick ${fmtInt(entry.mid_tick)}` : "Load Mid-Run");
+    this.midButton.title = "Load the checkpoint from part-way through this run";
+    const hasCheckpoint = Boolean(entry.checkpoint_id || entry.mid_checkpoint_id);
+    this.keepButton.disabled = !steerable || (!steer.kept && !hasCheckpoint);
+    this.keepButton.setAttribute("aria-pressed", String(steer.kept));
+    this.keepButton.classList.toggle("accent", steer.kept);
+    setText(this.keepButton, steer.kept ? "Kept" : "Keep");
+    this.keepButton.title = !hasCheckpoint && !steer.kept
+      ? "This world has no checkpoint left to keep."
+      : steer.kept
+        ? "The sweep never deletes this world's checkpoints. Click to let it clear them when it needs room."
+        : "Never let the sweep delete this world's checkpoints to make room for better ones.";
     this.focusBest.el.hidden = !checkpoint || !entry.best_roi;
 
     const breedBlocker = !entry.best_roi
@@ -378,8 +491,12 @@ export class AtlasPanel {
       if (running) notes.push(`Replaces ${running.preset_name}, seed ${running.seed}, on ${name}.`);
       if (!hasConfig) notes.push("This entry has no config, so it cannot be replayed.");
       else if (!exactSeed) notes.push("Its seed is too large for the browser to replay exactly.");
-      else if (entry.parent_exp_id || entry.config["init_mode"] === "genome_bank") {
-        // Sweeps seed most children from the parent's genome bank, which the config does not record.
+      else if (entry.used_founder_bank) {
+        notes.push("Replay starts at tick 0 with the original founder genomes.");
+      } else if (
+        entry.used_founder_bank == null &&
+        (entry.parent_exp_id || entry.config["init_mode"] === "genome_bank")
+      ) {
         notes.push("Replay starts at tick 0 without inherited genomes, so it may grow a different world.");
       } else notes.push(`Replay starts at tick 0; this capture is from tick ${fmtInt(entry.tick)}.`);
       if (!checkpoint) notes.push("No checkpoint was saved.");
@@ -448,11 +565,12 @@ class Row {
     this.retired.hidden = isActive(entry);
     this.el.classList.toggle("is-retired", !isActive(entry));
     setText(this.job, `gen ${entry.generation} · ${entry.preset_name}`);
+    const life = entry.lifeform_score !== undefined ? `L ${fmtFixed(entry.lifeform_score, 2)} ` : "";
     setText(
       this.scores,
       entry.target_cal !== undefined
-        ? `cal ${fmtSigned(entry.target_cal, 2)} S ${fmtFixed(entry.symmetry_score, 2)} OE ${fmtFixed(entry.oe_score, 2)}`
-        : `z ${fmtSigned(entry.target_z, 1)} S ${fmtFixed(entry.symmetry_score, 2)} OE ${fmtFixed(entry.oe_score, 2)}`,
+        ? `${life}cal ${fmtSigned(entry.target_cal, 2)} S ${fmtFixed(entry.symmetry_score, 2)} OE ${fmtFixed(entry.oe_score, 2)}`
+        : `${life}z ${fmtSigned(entry.target_z, 1)} S ${fmtFixed(entry.symmetry_score, 2)} OE ${fmtFixed(entry.oe_score, 2)}`,
     );
   }
 
@@ -461,7 +579,7 @@ class Row {
     setText(this.rank, String(rank));
     setText(
       this.value,
-      sort === "created_unix_ms" ? fmtTime(this.entry.created_unix_ms) : METRICS[sort].format(this.entry[sort]),
+      sort === "created_unix_ms" ? fmtTime(this.entry.created_unix_ms) : METRICS[sort].format(this.entry[sort] ?? NaN),
     );
   }
 }
@@ -473,13 +591,15 @@ export function picture(
   caption: string,
   placeholder: string,
   link = false,
+  /** A larger version of the same picture, which the viewer opens instead. */
+  full: string | null = null,
 ): HTMLElement {
   const frame = h("span", { class: "shot" });
   const missing = () => frame.replaceChildren(h("span", { class: "shot-empty" }, placeholder));
   if (url) {
     const img = h("img", { src: mediaUrl(url), alt, decoding: "async", draggable: false });
     img.addEventListener("error", missing);
-    frame.append(link ? viewerLink(mediaUrl(url), img) : img);
+    frame.append(link ? viewerLink(mediaUrl(full ?? url), img) : img);
   } else missing();
   return caption ? h("figure", {}, frame, h("figcaption", {}, caption)) : frame;
 }
@@ -535,6 +655,33 @@ const verdictBox = (verdict: VlmVerdict | null): HTMLElement[] =>
 
 export const statusTag = (entry: ArchiveEntry): HTMLElement =>
   h("span", { class: `tag ${isActive(entry) ? "tag-active" : ""}` }, isActive(entry) ? "Active" : "Retired");
+
+/** Parts of the lifeform score, as `LifeformBreakdown.to_json` in the evaluator's `lifeform.py` writes them. */
+const LIFEFORM_PARTS: [string, string][] = [
+  ["persistence_score", "Persistence"],
+  ["body_consistency", "Keeps its body"],
+  ["distinctness_score", "Stands out"],
+  ["multi_organ_score", "Organs"],
+  ["replication_score", "Replication"],
+  ["agency_dynamics_score", "Movement"],
+  ["morphology_score", "Shape"],
+];
+
+function lifeformBox(entry: ArchiveEntry): HTMLElement[] {
+  if (entry.lifeform_score === undefined) return [];
+  const parts = entry.lifeform_breakdown ?? {};
+  const rows: [string, string][] = [];
+  for (const [key, label] of LIFEFORM_PARTS) {
+    const value = parts[key];
+    if (typeof value === "number") rows.push([label, fmtFixed(value, 2)]);
+  }
+  if (typeof parts.fission_count === "number") rows.push(["Divisions seen", fmtInt(parts.fission_count)]);
+  if (entry.dna_merge_op) {
+    const how = { hungarian_crossover: "crossover", symbiotic_merge: "co-seeded", inherit: "inherited" }[entry.dna_merge_op];
+    rows.push(["DNA", `${how ?? entry.dna_merge_op} from ${(entry.dna_parents ?? []).join(", ") || "–"}`]);
+  }
+  return [metrics("Lifeform", METRICS.lifeform_score.format(entry.lifeform_score), rows)];
+}
 
 function metrics(title: string, headline: string, rows: [string, string][]): HTMLElement {
   return h(

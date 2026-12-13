@@ -8,7 +8,7 @@ root=Path(__file__).resolve().parents[1];sys.path.insert(0,str(root/'tools'));im
 from browser_fixture import html_fixture
 html=html_fixture(root);renderer=(root/'web/optics.js').read_text()
 with sync_playwright() as p:
-    b=p.chromium.launch(executable_path=os.environ.get('FLUTTER_CHROMIUM') or None,headless=True,args=['--no-sandbox','--disable-dev-shm-usage','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader']);page=b.new_page(viewport={'width':1000,'height':850});page.set_default_timeout(5000);errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
+    b=p.chromium.launch(executable_path=os.environ.get('FLUTTER_CHROMIUM') or None,headless=True,args=['--no-sandbox','--disable-dev-shm-usage','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader']);page=b.new_page(viewport={'width':1000,'height':850});page.set_default_timeout(5000);errors=[];page.on('pageerror',lambda e:errors.append(str(e)));page.on('console',lambda m:print('Browser console:',m.text) if m.type in ('warning','error') else None)
     # Force a deterministic CPU fallback fixture first; then exercise the available renderer.
     fixture='''<canvas id="c" width="320" height="320"></canvas><script>'''+renderer+'''
     const original=HTMLCanvasElement.prototype.getContext;
@@ -30,9 +30,9 @@ with sync_playwright() as p:
         assert page.evaluate('''()=>{let c=document.querySelector('canvas:last-of-type'),g=c.getContext('webgl2');available.paint(data,1);let a=new Uint8Array(4),m=new Uint8Array(4);g.readPixels(128,160,1,1,g.RGBA,g.UNSIGNED_BYTE,a);g.readPixels(159,160,1,1,g.RGBA,g.UNSIGNED_BYTE,m);return g.getError()===g.NO_ERROR&&a[0]>180&&m[0]<a[0]*.5}''')
     assert not errors;print('Optical geometry passed.',flush=True)
     # Keep UI test bounded and independent of active animation/readback.
-    meta={'schema':{k:[v[0].__name__,*v[1:]] for k,v in launch.SCHEMA.items()},'presets':[{'name':n,'description':d,'config':launch.DEFAULT|v} for n,d,v in launch.PRESETS],'initial':launch.TEMPLATE,'adapters':{'0':'Mock GPU'},'token':'mock'}
+    meta={'schema':{k:[v[0].__name__,*v[1:]] for k,v in launch.SCHEMA.items()},'presets':[{'name':n,'description':d,'config':launch.DEFAULT|v} for n,d,v in launch.PRESETS],'initial':launch.REFERENCE_TEMPLATE,'defaults':launch.DEFAULT,'environments':launch.catalog(),'architecture':{'parameters':2584,'hidden':16,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4},'adapters':{'0':'Mock GPU'},'token':'mock'}
     stub='''<script>window.fetch=async(path,opt)=>({ok:true,json:async()=>path==='/api/meta'?__META__:{phase:'idle',message:'Ready',run:null,has_frame:false}});</script>'''.replace('__META__',json.dumps(meta));page.set_content(html.replace('<script>',stub+'<script>',1),wait_until='domcontentloaded',timeout=8000)
-    page.wait_for_function("document.querySelector('#c_cic')?.value==='1'&&document.querySelector('#c_ambient')?.value==='2'",timeout=5000)
-    assert page.locator('#glyph').input_value()=='bioSeams';assert page.locator('#layout').input_value()=='0';assert page.locator('#c_initial').input_value()=='1536'
+    page.wait_for_function("document.querySelector('#c_cic')?.value==='1'&&document.querySelector('#c_ambient')?.value==='6'",timeout=5000)
+    assert page.locator('#glyph').input_value()=='bioSeams';assert page.locator('#layout').input_value()=='0';assert page.locator('#c_initial').input_value()==str(launch.REFERENCE_TEMPLATE['initial'])
     assert page.locator('#c_polar_signals').input_value()=='1';assert page.locator('#c_sensor_frame').input_value()=='3';assert page.locator('#c_mutation_rate').is_disabled();assert page.locator('#c_smooth_transport').input_value()=='1';assert page.locator('#c_native_fields').input_value()=='1';page.check('#archivePresets');page.select_option('#preset',str(next(i for i,p in enumerate(meta['presets']) if p['name'].startswith('Sparse morphology'))));assert page.locator('#c_cic').input_value()=='0';assert page.locator('#c_initial').input_value()=='256'
-    page.select_option('#preset','0');assert page.locator('#c_immigration_period').input_value()=='48';assert not errors;print('Configuration UI smoke passed.',flush=True);b.close()
+    page.select_option('#preset','0');assert page.locator('#c_immigration_period').input_value()=='0';assert not errors;print('Configuration UI smoke passed.',flush=True);b.close()

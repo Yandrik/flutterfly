@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use jpeg_encoder::{ColorType, Encoder};
+use sim_core::checkpoint::capture_checkpoint;
 use sim_core::config::{CameraState, RenderConfig, SimConfig};
 use sim_core::{
     CellInspectInfo, EvalMapExtractor, FieldAutoRange, GpuContext, SimEngine, SimRenderer, SimStats,
@@ -20,7 +20,14 @@ use crate::protocol::{
     ClientMessage, GpuWorkerSummary, PhysicsSnapshot, RenderStyleSnapshot, ServerMessage,
     resolve_preset,
 };
+use crate::jpeg::encode_rgba;
 use crate::video::{scale_config_to_hero, specimen_ring_centers};
+use crate::videos::{RunStart, Scene, SceneSource, TempFile};
+
+/// Streamed picture until a viewer asks for another size.
+const STREAM_SIZE: (u16, u16) = (1280, 720);
+/// Largest side of the streamed picture (4K).
+const MAX_STREAM_SIDE: u16 = 3840;
 
 /// Single encoded JPEG frame shared (zero-copy) across all connected WS clients on one GPU.
 #[derive(Clone, Debug)]
@@ -39,6 +46,11 @@ pub enum WorkerCommand {
     },
     ExtractEvalMap {
         reply_tx: oneshot::Sender<Result<Vec<u8>>>,
+    },
+    /// Hands over the world for an offline video, as it is now or as the run began.
+    CaptureScene {
+        from_start: bool,
+        reply_tx: oneshot::Sender<Scene>,
     },
     ForceFrame,
     Shutdown,
@@ -61,6 +73,7 @@ impl GpuWorkerHandle {
         initial_config: SimConfig,
         checkpoints_dir: PathBuf,
         archive_dir: PathBuf,
+        videos_dir: PathBuf,
         initial_target_sps: f32,
     ) -> Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -104,6 +117,7 @@ impl GpuWorkerHandle {
                     initial_config,
                     checkpoints_dir,
                     archive_dir,
+                    videos_dir,
                     initial_target_sps,
                     cmd_rx,
                     frame_tx_w,
@@ -150,6 +164,7 @@ fn run_worker_thread(
     mut config: SimConfig,
     checkpoints_dir: PathBuf,
     archive_dir: PathBuf,
+    videos_dir: PathBuf,
     mut target_sps: f32,
     mut cmd_rx: mpsc::UnboundedReceiver<WorkerCommand>,
     frame_tx: broadcast::Sender<Arc<EncodedFrame>>,
@@ -167,8 +182,8 @@ fn run_worker_thread(
             gpu.device.clone(),
             gpu.queue.clone(),
             wgpu::TextureFormat::Rgba8Unorm,
-            768,
-            768,
+            STREAM_SIZE.0.into(),
+            STREAM_SIZE.1.into(),
         )?;
         let eval_extractor = EvalMapExtractor::new(gpu.device.clone(), gpu.queue.clone())?;
         Ok((gpu, engine, renderer, eval_extractor))
@@ -215,6 +230,10 @@ fn run_worker_thread(
         rnn_fan_in: Some(config.rnn_fan_in),
         dense: config.rnn_fan_in == config.rnn_hidden,
     };
+    let mut run_start = RunStart::Launch {
+        config: Box::new(config.clone()),
+        genome_bank: None,
+    };
     let mut camera = CameraState::centered(config.grid_size);
     let mut render_cfg = RenderConfig::default();
     let mut field_auto_range = FieldAutoRange::default();
@@ -222,8 +241,7 @@ fn run_worker_thread(
     let mut step_once = false;
 
     // Stream parameters
-    let mut stream_w: u16 = 768;
-    let mut stream_h: u16 = 768;
+    let (mut stream_w, mut stream_h) = STREAM_SIZE;
     let mut target_fps: u8 = 25;
     let mut pinned_quality: Option<u8> = None;
     let mut adaptive_quality: u8 = 86;
@@ -234,11 +252,11 @@ fn run_worker_thread(
     let mut sps_ema: f32 = 0.0;
     let mut render_fps_ema: f32 = 0.0;
     let mut stream_kbps_ema: f32 = 0.0;
-    let mut last_frame_sent = Instant::now() - Duration::from_secs(1);
+    let mut last_frame_at = Instant::now() - Duration::from_secs(1);
+    let mut frame_due = Instant::now();
     let mut last_telemetry_sent = Instant::now() - Duration::from_secs(1);
     let mut last_gini_poll = Instant::now() - Duration::from_secs(5);
     let mut last_field_gini: f32 = 0.0;
-    let mut jpeg_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
 
     loop {
         // 1. Drain all pending control/HTTP commands cleanly.
@@ -262,7 +280,30 @@ fn run_worker_thread(
                         });
                     let _ = reply_tx.send(res);
                 }
+                WorkerCommand::CaptureScene { from_start, reply_tx } => {
+                    let source = if from_start {
+                        SceneSource::Start(run_start.clone())
+                    } else {
+                        SceneSource::Now(Box::new(capture_checkpoint(
+                            &engine,
+                            &gpu.info.name,
+                            &renderer.shader_hash(),
+                        )))
+                    };
+                    let _ = reply_tx.send(Scene {
+                        source,
+                        camera,
+                        style: render_cfg.clone(),
+                        config: config.clone(),
+                    });
+                }
                 WorkerCommand::Client { msg, reply_tx } => {
+                    if matches!(msg, ClientMessage::Rewind) {
+                        step_accum = 0.0;
+                        field_auto_range = FieldAutoRange::default();
+                        last_telemetry_sent = Instant::now() - Duration::from_secs(1);
+                        last_gini_poll = last_telemetry_sent;
+                    }
                     let reply = handle_client_command(
                         msg,
                         &gpu,
@@ -280,6 +321,8 @@ fn run_worker_thread(
                         &mut pinned_quality,
                         &checkpoints_dir,
                         &archive_dir,
+                        &videos_dir,
+                        &mut run_start,
                         &mut force_render,
                         &network,
                     );
@@ -315,8 +358,8 @@ fn run_worker_thread(
             step_accum = (step_accum - steps_this_iter as f64).min(4.0);
         }
 
+        engine.step_with_rewind(steps_this_iter);
         if steps_this_iter > 0 {
-            engine.step(steps_this_iter);
             if dt > 1e-6 {
                 let inst = steps_this_iter as f32 / dt as f32;
                 sps_ema = sps_ema * 0.88 + inst * 0.12;
@@ -330,8 +373,17 @@ fn run_worker_thread(
         let viewers = active_viewers.load(Ordering::Relaxed);
         let ready = ready_viewers.load(Ordering::Relaxed);
         let frame_interval = Duration::from_secs_f64(1.0 / (target_fps.clamp(5, 60) as f64));
-        if viewers > 0 && ready > 0 && (force_render || last_frame_sent.elapsed() >= frame_interval) {
-            let frame_dt = last_frame_sent.elapsed().as_secs_f32().max(1e-4);
+        if viewers > 0 && ready > 0 && (force_render || Instant::now() >= frame_due) {
+            let frame_dt = last_frame_at.elapsed().as_secs_f32().max(1e-4);
+            last_frame_at = Instant::now();
+            // Due times advance by whole intervals, so the time a frame takes to render does not
+            // lower the rate. After falling behind, start over instead of catching up.
+            let late = last_frame_at.duration_since(frame_due);
+            frame_due = if late < frame_interval {
+                frame_due + frame_interval
+            } else {
+                last_frame_at + frame_interval
+            };
             let quality = pinned_quality.unwrap_or(adaptive_quality).clamp(70, 96);
 
             let res = engine.resources();
@@ -346,34 +398,32 @@ fn run_worker_thread(
                 stream_h as u32,
             ) {
                 Ok(rgba) => {
-                    jpeg_buf.clear();
-                    let encoder = Encoder::new(&mut jpeg_buf, quality);
-                    if let Err(e) = encoder.encode(&rgba, stream_w, stream_h, ColorType::Rgba) {
-                        warn!(gpu = gpu_id, "JPEG encode error: {e}");
-                    } else {
-                        let byte_len = jpeg_buf.len();
-                        let frame = Arc::new(EncodedFrame {
-                            tick: engine.tick(),
-                            width: stream_w,
-                            height: stream_h,
-                            jpeg: jpeg_buf.clone(),
-                        });
-                        let _ = frame_tx.send(frame);
+                    match encode_rgba(&rgba, stream_w, stream_h, quality) {
+                        Err(e) => warn!(gpu = gpu_id, "JPEG encode error: {e}"),
+                        Ok(jpeg) => {
+                            let byte_len = jpeg.len();
+                            let frame = Arc::new(EncodedFrame {
+                                tick: engine.tick(),
+                                width: stream_w,
+                                height: stream_h,
+                                jpeg,
+                            });
+                            let _ = frame_tx.send(frame);
 
-                        let inst_fps = (1.0 / frame_dt).min(target_fps as f32 * 1.5);
-                        render_fps_ema = render_fps_ema * 0.82 + inst_fps * 0.18;
-                        let kbps = (byte_len as f32 / 1024.0) * render_fps_ema;
-                        stream_kbps_ema = stream_kbps_ema * 0.82 + kbps * 0.18;
+                            let inst_fps = (1.0 / frame_dt).min(target_fps as f32 * 1.5);
+                            render_fps_ema = render_fps_ema * 0.82 + inst_fps * 0.18;
+                            let kbps = (byte_len as f32 / 1024.0) * render_fps_ema;
+                            stream_kbps_ema = stream_kbps_ema * 0.82 + kbps * 0.18;
 
-                        // Adaptive quality in [78, 92] targeting ~4-10 MB/s max on LAN/Tailscale.
-                        if pinned_quality.is_none() {
-                            if kbps > 9500.0 && adaptive_quality > 78 {
-                                adaptive_quality -= 1;
-                            } else if kbps < 4500.0 && adaptive_quality < 92 {
-                                adaptive_quality += 1;
+                            // Adaptive quality in [78, 92] targeting ~4-10 MB/s max on LAN/Tailscale.
+                            if pinned_quality.is_none() {
+                                if kbps > 9500.0 && adaptive_quality > 78 {
+                                    adaptive_quality -= 1;
+                                } else if kbps < 4500.0 && adaptive_quality < 92 {
+                                    adaptive_quality += 1;
+                                }
                             }
                         }
-                        last_frame_sent = Instant::now();
                     }
                 }
                 Err(e) => {
@@ -423,6 +473,8 @@ fn run_worker_thread(
                 pop: last_stats.live_count,
                 target_pop: config.target_pop,
                 births: last_stats.births_accepted,
+                kills: last_stats.kills_this_tick,
+                pellets_eaten: last_stats.pellets_eaten,
                 deaths: last_stats.deaths_this_tick,
                 steps_per_sec: sps_ema,
                 target_steps_per_sec: target_sps,
@@ -434,6 +486,7 @@ fn run_worker_thread(
                 mean_energy,
                 non_finite_count: last_stats.non_finite_count,
                 paused,
+                rewind_tick: engine.rewind_tick(),
                 camera,
                 render_style: RenderStyleSnapshot::from(&render_cfg),
                 physics: PhysicsSnapshot::from(&config),
@@ -467,6 +520,26 @@ fn engine_initial_stats(engine: &SimEngine) -> SimStats {
     engine.read_stats()
 }
 
+// Allow existing archive-root filenames and only the fixed per-run founder path.
+fn bank_path(archive: &Path, id: &str) -> Result<PathBuf> {
+    if let Some(run) = id
+        .strip_prefix("runs/")
+        .and_then(|s| s.strip_suffix("/founders.flgb"))
+    {
+        anyhow::ensure!(
+            run.strip_prefix("exp-")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+            "Invalid founder bank id"
+        );
+    } else {
+        anyhow::ensure!(
+            !id.contains(['/', '\\']) && Path::new(id).file_name() == Some(id.as_ref()),
+            "Invalid genome bank name"
+        );
+    }
+    Ok(archive.join(id))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_client_command(
     msg: ClientMessage,
@@ -485,6 +558,8 @@ fn handle_client_command(
     pinned_quality: &mut Option<u8>,
     checkpoints_dir: &Path,
     archive_dir: &Path,
+    videos_dir: &Path,
+    run_start: &mut RunStart,
     force_render: &mut bool,
     network: &NetworkArgs,
 ) -> Option<ServerMessage> {
@@ -505,10 +580,10 @@ fn handle_client_command(
             quality,
         } => {
             if let Some(w) = width {
-                *stream_w = w.clamp(256, 1440) & !1;
+                *stream_w = w.clamp(256, MAX_STREAM_SIDE) & !1;
             }
             if let Some(h) = height {
-                *stream_h = h.clamp(256, 1440) & !1;
+                *stream_h = h.clamp(256, MAX_STREAM_SIDE) & !1;
             }
             if let Some(f) = fps {
                 *target_fps = f.clamp(5, 60);
@@ -516,6 +591,19 @@ fn handle_client_command(
             if let Some(q) = quality {
                 *pinned_quality = if q == 0 { None } else { Some(q.clamp(70, 96)) };
             }
+            *force_render = true;
+            None
+        }
+        ClientMessage::Rewind => {
+            if !engine.rewind_once() {
+                return Some(ServerMessage::Status {
+                    ok: false,
+                    message: "No earlier snapshot available".into(),
+                });
+            }
+            *config = engine.config().clone();
+            *paused = true;
+            *step_once = false;
             *force_render = true;
             None
         }
@@ -603,6 +691,27 @@ fn handle_client_command(
             chirality_scale,
             lenia_strength,
             oasis_power,
+            food_particles,
+            food_spawn_rate,
+            food_background_rate,
+            food_energy,
+            replace_energy,
+            food_spawn,
+            food_oasis_count,
+            food_oasis_radius,
+            food_oasis_speed,
+            food_oasis_lifetime,
+            predation,
+            predation_ratio,
+            predation_efficiency,
+            adhesion,
+            adhesion_strength,
+            adhesion_base,
+            adhesion_range,
+            adhesion_repulsion,
+            adhesion_polarity,
+            cost_adhesion,
+            contact_inhibition,
             ambient_energy,
             mutations_per_genome,
         } => {
@@ -621,6 +730,69 @@ fn handle_client_command(
             if let Some(v) = oasis_power {
                 config.oasis_power = v.clamp(0.0, 2.0);
             }
+            if let Some(v) = food_particles {
+                config.food_particles = v;
+            }
+            if let Some(v) = food_spawn_rate {
+                config.food_spawn_rate = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = food_background_rate {
+                config.food_background_rate = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = food_energy {
+                config.food_energy = v.clamp(0.1, 5.0);
+            }
+            if let Some(v) = replace_energy {
+                config.replace_energy = v;
+            }
+            if let Some(v) = food_spawn {
+                config.food_spawn = v;
+            }
+            if let Some(v) = food_oasis_count {
+                config.food_oasis_count = v.clamp(1, 8);
+            }
+            if let Some(v) = food_oasis_radius {
+                config.food_oasis_radius = v.clamp(2.0, 50.0);
+            }
+            if let Some(v) = food_oasis_speed {
+                config.food_oasis_speed = v.clamp(0.0, 2.0);
+            }
+            if let Some(v) = food_oasis_lifetime {
+                config.food_oasis_lifetime = v.clamp(1, 100_000);
+            }
+            if let Some(v) = predation {
+                config.predation = v;
+            }
+            if let Some(v) = predation_ratio {
+                config.predation_ratio = v.clamp(1.01, 10.0);
+            }
+            if let Some(v) = predation_efficiency {
+                config.predation_efficiency = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = adhesion {
+                config.adhesion = v;
+            }
+            if let Some(v) = adhesion_strength {
+                config.adhesion_strength = v.clamp(0.0, 2.0);
+            }
+            if let Some(v) = adhesion_base {
+                config.adhesion_base = v.clamp(-1.0, 1.0);
+            }
+            if let Some(v) = adhesion_range {
+                config.adhesion_range = v.clamp(1.1, 2.0);
+            }
+            if let Some(v) = adhesion_repulsion {
+                config.adhesion_repulsion = v.clamp(0.1, 8.0);
+            }
+            if let Some(v) = adhesion_polarity {
+                config.adhesion_polarity = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = cost_adhesion {
+                config.cost_adhesion = v.clamp(0.0, 0.1);
+            }
+            if let Some(v) = contact_inhibition {
+                config.contact_inhibition = v.clamp(0.0, 16.0);
+            }
             if let Some(v) = ambient_energy {
                 config.ambient_energy = v.clamp(0.0, 0.1);
             }
@@ -636,7 +808,9 @@ fn handle_client_command(
             checkpoint_id,
             config: inline_cfg,
             genome_bank_id,
+            initial_state_hash,
             rnn_hidden,
+            physics,
         } => {
             if let Some(ckpt_id) = checkpoint_id.filter(|s| !s.is_empty()) {
                 // Sanitize filename to prevent path traversal
@@ -649,6 +823,7 @@ fn handle_client_command(
                 let full_path = checkpoints_dir.join(safe_name);
                 match load_checkpoint(engine, &full_path) {
                     Ok(meta) => {
+                        *run_start = RunStart::Checkpoint(full_path);
                         *config = meta.config.clone();
                         *camera = CameraState::centered(config.grid_size);
                         *force_render = true;
@@ -685,41 +860,59 @@ fn handle_client_command(
                         },
                         _ => network,
                     };
-                    resolve_preset(&preset_name, seed).and_then(|cfg| network.apply(cfg))
-                };
-                match target_cfg_res.and_then(|cfg| engine.reset(cfg.clone()).map(|_| cfg)) {
-                    Ok(cfg) => {
-                        let mut bank_note = String::new();
-                        if let Some(bank_id) = genome_bank_id.filter(|s| !s.is_empty()) {
-                            if let Some(safe) = Path::new(&bank_id).file_name() {
-                                let bank_path = archive_dir.join(safe);
-                                if bank_path.is_file() {
-                                    match load_genome_bank(&bank_path)
-                                        .and_then(|(_, g)| seed_engine_from_genome_bank(engine, &g))
-                                    {
-                                        Ok(n) => bank_note = format!(" + {n} bank cells"),
-                                        Err(e) => {
-                                            warn!("Failed loading genome bank {:?}: {e}", bank_path);
-                                            bank_note = format!(" without genome bank: {e}");
-                                        }
-                                    }
-                                }
-                            }
+                    resolve_preset(&preset_name, seed).and_then(|mut cfg| {
+                        if let Some(p) = &physics {
+                            p.apply_to(&mut cfg);
                         }
-                        *config = cfg;
-                        *camera = CameraState::centered(config.grid_size);
-                        *force_render = true;
-                        Some(ServerMessage::Status {
-                            ok: true,
-                            message: format!(
-                                "Launched '{}' (seed {}, G={}, {} neurons){bank_note}",
-                                config.preset_name,
-                                config.seed,
-                                config.grid_size,
-                                config.rnn_hidden
-                            ),
-                        })
+                        network.apply(cfg)
+                    })
+                };
+                let launch = target_cfg_res.and_then(|cfg| {
+                    let mut genomes = Vec::new();
+                    let mut genome_bank = None;
+                    if let Some(id) = genome_bank_id.filter(|s| !s.is_empty()) {
+                        let path = bank_path(archive_dir, &id)?;
+                        genomes = load_genome_bank(&path)
+                            .with_context(|| format!("Cannot load genome bank {id}"))?
+                            .1;
+                        let shape = cfg.rnn_shape()?;
+                        anyhow::ensure!(!genomes.is_empty(), "Empty genome bank {id}");
+                        anyhow::ensure!(
+                            genomes.iter().all(|g| g.shape == shape),
+                            "Genome bank {id} does not match {shape}"
+                        );
+                        genome_bank = Some(path);
                     }
+                    engine.reset(cfg.clone())?;
+                    *run_start = RunStart::Launch { config: Box::new(cfg.clone()), genome_bank };
+                    *config = cfg;
+                    *camera = CameraState::centered(config.grid_size);
+                    *force_render = true;
+                    let mut bank_note = String::new();
+                    if !genomes.is_empty() {
+                        let n = seed_engine_from_genome_bank(engine, &genomes)?;
+                        bank_note = format!(" + {n} bank cells");
+                    }
+                    if let Some(expected) = initial_state_hash {
+                        let actual = blake3::Hash::from_bytes(engine.compute_state_hash());
+                        if actual.to_hex().as_str() != expected {
+                            *paused = true;
+                            *step_once = false;
+                            anyhow::bail!(
+                                "Replay paused: tick 0 differs from the archived initial state"
+                            );
+                        }
+                    }
+                    Ok(bank_note)
+                });
+                match launch {
+                    Ok(bank_note) => Some(ServerMessage::Status {
+                        ok: true,
+                        message: format!(
+                            "Launched '{}' (seed {}, G={}, {} neurons){bank_note}",
+                            config.preset_name, config.seed, config.grid_size, config.rnn_hidden
+                        ),
+                    }),
                     Err(e) => Some(ServerMessage::Status {
                         ok: false,
                         message: format!("World launch failed: {e}"),
@@ -783,6 +976,10 @@ fn handle_client_command(
                     zoom: 8.0,
                 };
                 *force_render = true;
+                // Nothing else can recreate this world, so keep it for videos from its start.
+                let state = TempFile::new(videos_dir, "state");
+                save_checkpoint(engine, &gpu.info.name, &renderer.shader_hash(), state.path())?;
+                *run_start = RunStart::State(Arc::new(state));
                 Ok(format!(
                     "Bred specimen ({extracted} cells x {} = {placed}) into {}² Hero ({} target pop)",
                     centers.len(),
@@ -865,6 +1062,29 @@ fn handle_client_command(
                     message: "No cell under cursor".to_string(),
                 }),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn only_run_founders_and_root_banks_are_resolved() {
+        let archive = Path::new("archive");
+        for id in ["genome_bank.flgb", "runs/exp-00045/founders.flgb"] {
+            assert_eq!(bank_path(archive, id).unwrap(), archive.join(id));
+        }
+        for id in [
+            "../other.flgb",
+            "runs/exp-1/../founders.flgb",
+            "runs/exp-/founders.flgb",
+            "runs/exp-1/genomes.flgb",
+            "/founders.flgb",
+            r"..\other.flgb",
+        ] {
+            assert!(bank_path(archive, id).is_err());
         }
     }
 }

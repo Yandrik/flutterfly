@@ -13,7 +13,7 @@ with sync_playwright() as p:
         result=page.evaluate('''()=>{const canvas=document.querySelector('#c'),r=createParticleLayer(canvas);const data=[.35,.5,.85,.35,.2,1,64,0,.65,.5,.2,.75,.85,1,64,0];r.paint(data,4);const c=r.canvas||canvas;let gl=r.kind.startsWith('WebGL')?c.getContext('webgl2'):null;function pixel(x,y){if(gl){const b=new Uint8Array(4);gl.readPixels(x,127-y,1,1,gl.RGBA,gl.UNSIGNED_BYTE,b);return Array.from(b)}return Array.from(c.getContext('2d').getImageData(x,y,1,1).data)}return {kind:r.kind,center:pixel(44,64),other:pixel(83,64),void:pixel(2,2),seam:pixel(63,64)}}''')
         print(result)
         assert result['center'][0]>result['center'][2] and result['other'][2]>result['other'][0]
-        assert result['void'][3]==0 and result['center'][3]>0
+        assert max(result['void'][:3])<16 and result['center'][3]>0  # HDR composite uses an opaque dark background
         assert sum(result['seam'][:3])<sum(result['center'][:3])
         page.close()
     browser.close()

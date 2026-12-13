@@ -1,7 +1,7 @@
 // Pass 2: every live cell registers its nutrient demand, density and momentum in the fixed-point
 // accumulators (bilinear 4-texel scatter). Reads nutrient E from ping-pong side [0].
 
-// BEGIN COMMON (identical in all six compute shaders; enforced by a unit test in engine.rs)
+// BEGIN COMMON (identical in all simulation shaders; enforced by a unit test in engine.rs)
 // Field order mirrors `SimUniforms` in layout.rs.
 struct SimUniforms {
     grid_size: u32, med_size: u32, coarse_size: u32, max_cells: u32,
@@ -21,7 +21,11 @@ struct SimUniforms {
     lenia_strength: f32, lenia_sigma: f32, crowd_max: f32, crowd_repulsion: f32,
     emit_strength: f32, mutations_per_genome: f32, mutation_step_i8: f32, trait_mutation_sigma: f32,
     epigenetic_asym_sigma: f32, lineage_drift_prob: f32, num_scan_blocks: u32, num_super_blocks: u32,
-    quorum_km: f32, pad_u0: f32, pad_u1: f32, pad_u2: f32,
+    quorum_km: f32, food_spawn_rate: f32, predation_ratio: f32, predation_efficiency: f32,
+    food_energy_tenths: u32, replace_energy: u32, food_oasis_count: u32, food_background_rate: f32,
+    adhesion: u32, adhesion_strength: f32, adhesion_base: f32, adhesion_range: f32,
+    adhesion_repulsion: f32, adhesion_polarity: f32, cost_adhesion: f32, contact_inhibition: f32,
+    food_oases: array<vec4<f32>, 8>,
 }
 
 // 64-byte cell slot, mirrors `Cell` in layout.rs.

@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use sim_core::config::{
-    CameraState, FieldView, InitMode, RenderConfig, RenderMode, SensorFrame, SimConfig,
+    CameraState, FieldView, FoodSpawn, InitMode, RenderConfig, RenderMode, SensorFrame, SimConfig,
 };
 use sim_core::{
     CellInspectInfo, CheckpointMeta, FieldAutoRange, GpuContext, SimEngine, SimRenderer, SimStats,
@@ -146,6 +146,8 @@ fn resolve_config_arg(spec: &str, seed_override: Option<u64>) -> Result<SimConfi
         "membrane" | "vesicles" | "membrane_vesicles_512" => SimConfig::membrane_vesicles_512(),
         "search" | "default" | "butterfly_search_512" => SimConfig::search_default(),
         "clonal" | "clonal_butterfly_512" => SimConfig::clonal_butterfly_512(),
+        "adhesion" | "adhesion_tissues" | "adhesion_tissues_512" => SimConfig::adhesion_tissues_512(),
+        "adhesion_colonies" | "adhesion_colonies_512" => SimConfig::adhesion_colonies_512(),
         "hero" | "hero_1m" | "hero_1m_1024" => SimConfig::hero_1m(),
         "dense" | "dense_2m" | "dense_hero_2m_1024" => SimConfig::dense_hero_2m(),
         "dense_3m" | "hero_3m" | "dense_hero_3m_1024" => SimConfig::dense_hero_3m(),
@@ -731,6 +733,18 @@ impl ViewerState {
         }
     }
 
+    fn rewind(&mut self) {
+        if self.engine.rewind_once() {
+            self.paused = true;
+            self.step_once = false;
+            self.step_accumulator = 0.0;
+            self.config = self.engine.config().clone();
+            self.last_stats = self.engine.read_stats();
+            self.field_auto_range = FieldAutoRange::default();
+            self.inspected = None;
+        }
+    }
+
     fn build_ui(&mut self, ctx: &egui::Context) {
         let mut config_dirty = false;
         let mut reset_request: Option<SimConfig> = None;
@@ -944,6 +958,16 @@ impl ViewerState {
                             if ui.button(if self.paused { "Resume" } else { "Pause" }).clicked() {
                                 self.paused = !self.paused;
                             }
+                            let target = self.engine.rewind_tick();
+                            if ui.add_enabled(target.is_some(), egui::Button::new("Rewind"))
+                                .on_hover_text(target.map_or_else(
+                                    || "No earlier snapshot".into(),
+                                    |t| format!("Pause at tick {t} (,)"),
+                                ))
+                                .clicked()
+                            {
+                                self.rewind();
+                            }
                             if ui.button("Step").clicked() {
                                 self.paused = true;
                                 self.step_once = true;
@@ -982,6 +1006,14 @@ impl ViewerState {
                                     }
                                     if ui.button("Clonal 512").clicked() {
                                         reset_request = Some(SimConfig::clonal_butterfly_512());
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui.button("Adhesion tissues").clicked() {
+                                        reset_request = Some(SimConfig::adhesion_tissues_512());
+                                    }
+                                    if ui.button("Adhesion colonies").clicked() {
+                                        reset_request = Some(SimConfig::adhesion_colonies_512());
                                     }
                                 });
                                 ui.horizontal(|ui| {
@@ -1190,6 +1222,95 @@ impl ViewerState {
                                     .changed();
                             });
 
+                        egui::CollapsingHeader::new("Feeding").show(ui, |ui| {
+                            config_dirty |= ui.checkbox(&mut self.config.food_particles, "Food particles").changed();
+                            config_dirty |= ui.checkbox(&mut self.config.replace_energy, "Replace field energy").changed();
+                            if self.config.replace_energy {
+                                ui.label("Field uptake is off. Cells need pellets or prey to replenish energy.");
+                            }
+                            let modes = [
+                                (FoodSpawn::Uniform, "Uniform"),
+                                (FoodSpawn::Fixed, "Fixed oases"),
+                                (FoodSpawn::Moving, "Moving oases"),
+                                (FoodSpawn::Relocating, "Fade and relocate"),
+                            ];
+                            let current = modes.iter().find(|(m, _)| *m == self.config.food_spawn).unwrap().1;
+                            egui::ComboBox::from_label("Pellet distribution")
+                                .selected_text(current)
+                                .show_ui(ui, |ui| {
+                                    for (mode, label) in modes {
+                                        config_dirty |= ui.selectable_value(&mut self.config.food_spawn, mode, label).changed();
+                                    }
+                                });
+                            if self.config.food_spawn != FoodSpawn::Uniform {
+                                config_dirty |= ui.add(
+                                    egui::Slider::new(&mut self.config.food_background_rate, 0.0..=0.002)
+                                        .step_by(0.00001).fixed_decimals(5).text("Background / tick")
+                                ).changed();
+                                config_dirty |= ui.add(
+                                    egui::Slider::new(&mut self.config.food_oasis_count, 1..=8).text("Oases")
+                                ).changed();
+                                config_dirty |= ui.add(
+                                    egui::Slider::new(&mut self.config.food_oasis_radius, 2.0..=50.0)
+                                        .text("Radius (% of width)")
+                                ).changed();
+                            }
+                            if self.config.food_spawn == FoodSpawn::Moving {
+                                config_dirty |= ui.add(
+                                    egui::Slider::new(&mut self.config.food_oasis_speed, 0.0..=2.0)
+                                        .text("Speed (texels/tick)")
+                                ).changed();
+                            }
+                            if self.config.food_spawn == FoodSpawn::Relocating {
+                                config_dirty |= ui.add(
+                                    egui::Slider::new(&mut self.config.food_oasis_lifetime, 50..=10000)
+                                        .step_by(50.0).text("Lifetime (ticks)")
+                                ).changed();
+                            }
+                            config_dirty |= ui.add(
+                                egui::Slider::new(&mut self.config.food_spawn_rate, 0.0..=0.01)
+                                    .fixed_decimals(4).text("Spawn chance / tick")
+                            ).changed();
+                            config_dirty |= ui.add(
+                                egui::Slider::new(&mut self.config.food_energy, 0.1..=5.0)
+                                    .step_by(0.1).fixed_decimals(1).text("Energy per pellet")
+                            ).changed();
+                            config_dirty |= ui.checkbox(&mut self.config.predation, "Predation across lineages").changed();
+                            config_dirty |= ui.add(
+                                egui::Slider::new(&mut self.config.predation_ratio, 1.01..=4.0)
+                                    .text("Required energy ratio")
+                            ).changed();
+                            config_dirty |= ui.add(
+                                egui::Slider::new(&mut self.config.predation_efficiency, 0.0..=1.0)
+                                    .text("Energy retained")
+                            ).changed();
+                            ui.label(format!(
+                                "Last tick   {} pellets eaten   {} kills",
+                                self.last_stats.pellets_eaten, self.last_stats.kills_this_tick
+                            ));
+                        });
+
+                        egui::CollapsingHeader::new("Contact adhesion")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                config_dirty |= ui
+                                    .checkbox(&mut self.config.adhesion, "Cells stick by contact (replaces Lenia)")
+                                    .changed();
+                                let c = &mut self.config;
+                                for (value, range, text) in [
+                                    (&mut c.adhesion_strength, 0.0..=2.0, "Strongest pull"),
+                                    (&mut c.adhesion_base, -1.0..=1.0, "Stickiness of every pair"),
+                                    (&mut c.adhesion_range, 1.1..=2.0, "Reach (cell diameters)"),
+                                    (&mut c.adhesion_repulsion, 0.1..=8.0, "Contact stiffness"),
+                                    (&mut c.adhesion_polarity, 0.0..=1.0, "Poles vs sides"),
+                                    (&mut c.cost_adhesion, 0.0..=0.01, "Energy cost"),
+                                    (&mut c.contact_inhibition, 0.0..=16.0, "Contact inhibition"),
+                                ] {
+                                    config_dirty |=
+                                        ui.add(egui::Slider::new(value, range).text(text)).changed();
+                                }
+                            });
+
                         egui::CollapsingHeader::new("Fields, Oases & Metabolism")
                             .default_open(false)
                             .show(ui, |ui| {
@@ -1212,19 +1333,22 @@ impl ViewerState {
                                     )
                                     .changed();
                                 config_dirty |= ui
-                                    .add(
+                                    .add_enabled(
+                                        !self.config.replace_energy,
                                         egui::Slider::new(&mut self.config.oasis_power, 0.0..=1.0)
                                             .text("Oasis power"),
                                     )
                                     .changed();
                                 config_dirty |= ui
-                                    .add(
+                                    .add_enabled(
+                                        !self.config.replace_energy,
                                         egui::Slider::new(&mut self.config.oasis_radius, 8.0..=140.0)
                                             .text("Oasis radius"),
                                     )
                                     .changed();
                                 config_dirty |= ui
-                                    .add(
+                                    .add_enabled(
+                                        !self.config.replace_energy,
                                         egui::Slider::new(&mut self.config.ambient_energy, 0.0..=0.03)
                                             .text("Ambient E"),
                                     )
@@ -1324,8 +1448,8 @@ impl ViewerState {
             self.step_accumulator = (self.step_accumulator - steps_to_run as f64).min(2.0);
         }
 
+        self.engine.step_with_rewind(steps_to_run);
         if steps_to_run > 0 {
-            self.engine.step(steps_to_run);
             if dt > 1e-6 {
                 let inst_sps = steps_to_run as f32 / dt as f32;
                 self.sps_ema = self.sps_ema * 0.88 + inst_sps * 0.12;
@@ -1543,6 +1667,7 @@ impl ApplicationHandler for ViewerApp {
                     match code {
                         KeyCode::Escape => event_loop.exit(),
                         KeyCode::Space => state.paused = !state.paused,
+                        KeyCode::Comma if !event.repeat => state.rewind(),
                         KeyCode::Period => {
                             state.paused = true;
                             state.step_once = true;

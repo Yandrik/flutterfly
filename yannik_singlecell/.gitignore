@@ -12,6 +12,7 @@
 /checkpoints
 /checkpoints-*
 /archive
+/videos
 /archive-*
 /evaluator/.venv
 /evaluator/.pytest_cache

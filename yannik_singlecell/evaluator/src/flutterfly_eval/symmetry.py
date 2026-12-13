@@ -92,6 +92,49 @@ def _crop_isolation(
     return border_ratio, border_occupancy, ratio_factor * occ_factor * fill_hi * fill_lo
 
 
+def compute_principal_axis_heading(img: np.ndarray | Image.Image) -> float:
+    """Deterministic body-axis heading from the silhouette's 2nd-moment principal inertia axis.
+
+    Unlike `align_crop_to_best_axis`, this does NOT search angles to maximize bilateral symmetry,
+    so stationary amorphous blobs cannot cherry-pick a lucky symmetry angle. Returns a heading in
+    `[-pi, pi)` with the heavier/brighter half pointing upward after `align_crop_to_motion`.
+    """
+    rgb = np.asarray(img.convert("RGB") if isinstance(img, Image.Image) else img)
+    if rgb.ndim == 2:
+        rgb = np.repeat(rgb[..., None], 3, axis=2)
+    rgb = rgb[..., :3]
+    if rgb.dtype != np.uint8:
+        rgb = np.clip(rgb * (255.0 if rgb.max(initial=0) <= 1.0 else 1.0), 0, 255).astype(np.uint8)
+    small = Image.fromarray(rgb).resize((_SIZE, _SIZE), Image.Resampling.BOX)
+    x_raw = np.asarray(small, dtype=np.float32) / 255.0
+    x_raw = np.maximum(x_raw - np.array(BACKGROUND, dtype=np.float32) / 255.0, 0.0)
+    x = ndimage.gaussian_filter(x_raw, (1.2, 1.2, 0))
+    silhouette = np.clip(x.max(axis=2) / 0.25, 0.0, 1.0)
+    silhouette[silhouette < 0.2] = 0.0
+    total = float(silhouette.sum())
+    if total <= 1e-6:
+        return -math.pi / 2.0
+
+    coords = np.arange(_SIZE, dtype=np.float64) - (_SIZE - 1) / 2.0
+    cx = float((silhouette.sum(axis=0) * coords).sum() / total)
+    cy = float((silhouette.sum(axis=1) * coords).sum() / total)
+    dx = coords[None, :] - cx
+    dy = coords[:, None] - cy
+    cxx = float((silhouette * dx * dx).sum() / total)
+    cyy = float((silhouette * dy * dy).sum() / total)
+    cxy = float((silhouette * dx * dy).sum() / total)
+    # Major axis angle (in image coords, +x right, +y down). For a winged/wide organism, the
+    # symmetry axis is often perpendicular to the wingspan, while for an elongated swimmer it is
+    # along the major axis. Use the consistent major axis without symmetry cherry-picking.
+    heading = 0.5 * math.atan2(2.0 * cxy, cxx - cyy)
+    # Orient the brighter/heavier pole consistently along +heading using 3rd-moment skewness.
+    proj = dx * math.cos(heading) + dy * math.sin(heading)
+    skew = float((silhouette * (proj**3)).sum())
+    if skew < 0.0:
+        heading += math.pi
+    return float((heading + math.pi) % math.tau - math.pi)
+
+
 def align_crop_to_best_axis(
     img: Image.Image, out_size: int = 384, steps: int = 8
 ) -> tuple[Image.Image, float]:

@@ -14,7 +14,7 @@ from html import escape
 from pathlib import Path
 from urllib.parse import quote
 
-from .archive import _replace, entry_rank_key, media_url
+from .archive import _replace, butterfly_rank_key, entry_rank_key, media_url
 from .hero import (
     HERO_META,
     genome_bank_candidates,
@@ -418,13 +418,28 @@ def _card(
     if entry.get("parent_exp_id"):
         lineage += f", child of {entry['parent_exp_id']}"
 
-    organism = [
-        ("Butterfly score", _num(entry["butterfly_score"]), "total"),
-        ("Organism quality", _num(entry.get("organism_score", 0.0)), ""),
-        ("Calibrated target", _num(entry.get("target_cal", 0.0)), ""),
-        ("Target margin", _num(entry["target_sim"], 3), ""),
-        ("Symmetry", _num(entry["symmetry_score"], 3), ""),
-    ]
+    organism = []
+    if float(entry.get("lifeform_score", 0.0) or 0.0) > 0.0:
+        organism.append(("Lifeform score", _num(entry.get("lifeform_score", 0.0)), "total"))
+        bd = entry.get("lifeform_breakdown") or {}
+        if bd:
+            organism.extend(
+                [
+                    ("Multi-organ", _num(bd.get("multi_organ_score", 0.0)), ""),
+                    ("Distinctness", _num(bd.get("distinctness_score", 0.0)), ""),
+                    ("Replication / fission", f"{_num(bd.get('replication_score', 0.0))} ({bd.get('fission_count', 0)} splits)", ""),
+                    ("Agency & dynamics", _num(bd.get("agency_dynamics_score", 0.0)), ""),
+                ]
+            )
+    organism.extend(
+        [
+            ("Butterfly score", _num(entry["butterfly_score"]), "total"),
+            ("Organism quality", _num(entry.get("organism_score", 0.0)), ""),
+            ("Calibrated target", _num(entry.get("target_cal", 0.0)), ""),
+            ("Target margin", _num(entry["target_sim"], 3), ""),
+            ("Symmetry", _num(entry["symmetry_score"], 3), ""),
+        ]
+    )
     if not roi:
         organism = [("Butterfly score", "no tracked organism", "total")]
     scores = organism + [
@@ -495,6 +510,27 @@ def _hero(archive_dir: Path, media: _Media) -> str:
 <div class="hero">{"".join(figures)}</div></section>"""
 
 
+def _butterfly_lens_table(active: Sequence[dict], top: int = 10) -> str:
+    """Secondary Butterfly Lens leaderboard table, rendered when Behavior-First scores exist."""
+    if not any(float(e.get("lifeform_score", 0.0) or 0.0) > 0.0 for e in active):
+        return ""
+    bf_ranked = sorted(active, key=butterfly_rank_key, reverse=True)[:top]
+    rows = "".join(
+        f"<tr><th scope='row'>#{i} <a href='#{_text(quote(e['exp_id']))}'>{_text(e['exp_id'])}</a></th>"
+        f"<td>{_num(e.get('butterfly_score', 0.0))}</td>"
+        f"<td>{_num(e.get('lifeform_score', 0.0))}</td>"
+        f"<td>{_num(e.get('symmetry_score', 0.0), 3)}</td>"
+        f"<td>{_num(e.get('oe_score', 0.0), 3)}</td></tr>"
+        for i, e in enumerate(bf_ranked, 1)
+    )
+    return (
+        "<section><h2>Secondary Butterfly Lens leaderboard</h2>"
+        "<div class='panel'><table><thead><tr><th>Entry</th><th>Butterfly</th>"
+        "<th>Lifeform</th><th>Symmetry</th><th>OE</th></tr></thead>"
+        f"<tbody>{rows}</tbody></table></div></section>"
+    )
+
+
 def generate_showcase_report(
     archive_dir: Path, output_html: Path, *, top: int = 20, embed_images: bool = False
 ) -> Path:
@@ -514,6 +550,12 @@ def generate_showcase_report(
         _card(rank, e, verdicts.get(e["exp_id"]), archive_dir, media)
         for rank, e in enumerate(ranked[:top], 1)
     )
+    has_lifeform = any(float(e.get("lifeform_score", 0.0) or 0.0) > 0.0 for e in active)
+    heading = (
+        f"Top {min(top, len(ranked))} of {len(ranked)} active entries by lifeform score"
+        if has_lifeform
+        else f"Top {min(top, len(ranked))} of {len(ranked)} active entries by butterfly score"
+    )
     page = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -530,7 +572,8 @@ def generate_showcase_report(
 {_hero(archive_dir, media)}
 <section><h2>Archive atlas</h2>
 <div class="panel">{_scatter(entries, ranked, top)}</div></section>
-<section><h2>Top {min(top, len(ranked))} of {len(ranked)} active entries by butterfly score</h2>
+{_butterfly_lens_table(active, top=min(top, 10))}
+<section><h2>{_text(heading)}</h2>
 <p class="dim">Run the commands in each card from the directory that holds <code>evaluator/</code>
 and <code>target/</code>.</p>
 {cards or '<p class="dim">No active entries yet.</p>'}</section>

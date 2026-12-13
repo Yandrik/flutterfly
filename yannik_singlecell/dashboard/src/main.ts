@@ -22,6 +22,7 @@ import { Stage } from "./stage";
 import { StreamControl } from "./stream";
 import { Toasts } from "./toasts";
 import { fmtInt, loadPref, savePref, setText } from "./util";
+import { VideoPanel } from "./videos";
 
 const GPU_POLL_MS = 4000;
 const DRAWER_WIDTH = 336;
@@ -88,6 +89,10 @@ const stage: Stage = new Stage(byId<HTMLCanvasElement>("view"), camera, {
   onViewChange: paintView,
 });
 const stream = new StreamControl((msg) => connection.send(msg));
+const videos = new VideoPanel({
+  onError: (message) => toasts.show("error", message),
+  onInfo: (message) => toasts.show("ok", message),
+});
 const drawer = new Drawer(
   drawerEl,
   {
@@ -101,11 +106,15 @@ const drawer = new Drawer(
     enterCinema: () => setCinema(true),
   },
   stream,
+  videos,
 );
 const atlas = new Atlas(byId("atlas"), {
   selectGpu,
   launch: (entry) => {
-    if (loadJob({ config: entry.config, seed: entry.seed })) setMode("live");
+    const job: LoadJob = { config: entry.config, seed: entry.seed };
+    if (entry.used_founder_bank) job.genome_bank_id = `runs/${entry.exp_id}/founders.flgb`;
+    if (entry.initial_state_hash) job.initial_state_hash = entry.initial_state_hash;
+    if (loadJob(job)) setMode("live");
   },
   loadCheckpoint: (entry, checkpointId, focus) => {
     if (!loadJob({ checkpoint_id: checkpointId })) return;
@@ -134,6 +143,7 @@ const atlas = new Atlas(byId("atlas"), {
     if (mode === "atlas") void refreshCheckpoints(false);
   },
   onError: (message) => toasts.show("error", message),
+  onInfo: (message) => toasts.show("info", message),
 });
 
 // --- Server events ------------------------------------------------------------------------------
@@ -232,6 +242,7 @@ function onLinkState(state: LinkState): void {
 function onMessage(msg: ServerMessage): void {
   switch (msg.type) {
     case "telemetry":
+      if (telemetry && msg.tick < telemetry.tick) inspector.close();
       telemetry = msg;
       if (camera.onTelemetry(msg.camera, msg.grid_size)) stage.cameraChanged();
       hud.setTelemetry(msg);
@@ -380,7 +391,7 @@ function layoutStage(): void {
   const cinema = inCinema();
   const beside = !cinema && drawerOpen() && window.innerWidth >= OVERLAY_BREAKPOINT;
   stage.setInset(beside ? DRAWER_WIDTH : 0);
-  stream.setAspect(cinema ? window.innerWidth / Math.max(1, window.innerHeight) : 1);
+  stream.fill(cinema ? window.innerWidth / Math.max(1, window.innerHeight) : null);
 }
 
 /** Cinema mode hides every overlay of the live view and leaves only the picture. */
@@ -470,6 +481,9 @@ window.addEventListener("keydown", (e) => {
       // Shift+Tab, or Tab from a focused control, keeps normal focus navigation.
       if (e.shiftKey || onControl) return;
       if (!e.repeat) setDrawer(!drawerOpen());
+      break;
+    case ",":
+      if (!e.repeat) drawer.rewind();
       break;
     case ".":
       drawer.stepOnce();

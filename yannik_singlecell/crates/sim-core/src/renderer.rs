@@ -175,6 +175,16 @@ impl Layouts {
                     texture(3, unfiltered),
                     texture(4, unfiltered),
                     texture(5, filtered),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 6,
+                        visibility: S::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(4),
+                        },
+                        count: None,
+                    },
                 ],
             ),
         }
@@ -907,6 +917,12 @@ impl SimRenderer {
                 (3, TextureView(&targets.voronoi_hdr)),
                 (4, TextureView(&targets.contour)),
                 (5, TextureView(&targets.bloom_a)),
+                // A single word tells composite to skip pellet sampling in baseline worlds.
+                (6, wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: resources.food_buffer,
+                    offset: 0,
+                    size: if resources.config.food_particles { None } else { wgpu::BufferSize::new(4) },
+                })),
             ],
         );
         let pipeline = match output {
@@ -983,6 +999,17 @@ impl FieldAutoRange {
         resources: &SimResources<'_>,
         render_cfg: &mut RenderConfig,
     ) -> Result<()> {
+        self.update_at(Instant::now(), renderer, resources, render_cfg)
+    }
+
+    /// Like `update` with the frame's own time, for videos that are not rendered in real time.
+    pub fn update_at(
+        &mut self,
+        now: Instant,
+        renderer: &SimRenderer,
+        resources: &SimResources<'_>,
+        render_cfg: &mut RenderConfig,
+    ) -> Result<()> {
         let field = render_cfg.field_view;
         if field == FieldView::Off || !render_cfg.field_auto_range {
             self.last = None;
@@ -990,14 +1017,14 @@ impl FieldAutoRange {
         }
         let following = match self.last {
             Some((last_field, at)) if last_field == field => {
-                if at.elapsed() < Self::PERIOD {
+                if now.duration_since(at) < Self::PERIOD {
                     return Ok(());
                 }
                 true
             }
             _ => false,
         };
-        self.last = Some((field, Instant::now()));
+        self.last = Some((field, now));
         if let Some(measured) = renderer.measure_field_range(resources, field)? {
             let current = render_cfg.field_range.max(1e-6);
             render_cfg.field_range = if following {
@@ -1143,6 +1170,7 @@ mod tests {
         gpu: GpuContext,
         config: SimConfig,
         cells: wgpu::Buffer,
+        food: wgpu::Buffer,
         fields: [wgpu::Texture; 4],
         views: [wgpu::TextureView; 4],
     }
@@ -1190,12 +1218,19 @@ mod tests {
                 )
             });
             let views = fields.each_ref().map(|t| t.create_view(&Default::default()));
-            Some(Self { gpu, config, cells, fields, views })
+            let food = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("test food"),
+                size: u64::from(G * G) * 4,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            Some(Self { gpu, config, cells, food, fields, views })
         }
 
         fn resources(&self) -> SimResources<'_> {
             SimResources {
                 config: &self.config,
+                food_buffer: &self.food,
                 cells_buffer: &self.cells,
                 fine_a_view: &self.views[0],
                 fine_b_view: &self.views[1],
@@ -1286,6 +1321,27 @@ mod tests {
         for (x, y) in [(165, 5), (805, 5), (165, 635), (150, 5)] {
             assert_eq!(pick(x, y), Some(CORNER_SLOT as u32), "pixel {x},{y}");
         }
+    }
+
+    #[test]
+    fn feeding_pellets_are_dim_grey_and_cross_texel_edges() {
+        let Some(mut world) = World::new() else { return };
+        world.config.food_particles = true;
+        // Position the pellet just left of x=11. It must remain visible on both sides.
+        let word = 512u32 | (15 << 10) | (127 << 16);
+        world.gpu.queue.write_buffer(&world.food, 4 * (10 * 64 + 10), &word.to_le_bytes());
+        let mut renderer = world.renderer(wgpu::TextureFormat::Rgba8Unorm, 640, 640);
+        let image = renderer.render_to_rgba8(
+            &world.resources(), &CameraState::centered(G), &RenderConfig::default(), 640, 640,
+        ).unwrap();
+        for x in [109, 110] {
+            let p = (105 * 640 + x) * 4;
+            let rgb = &image[p..p + 3];
+            assert!(rgb.iter().all(|v| (55..=100).contains(v)), "{rgb:?}");
+            assert!(rgb.iter().max().unwrap() - rgb.iter().min().unwrap() < 8, "{rgb:?}");
+        }
+        let old_centre = (105 * 640 + 105) * 4;
+        assert!(image[old_centre] < 40);
     }
 
     #[test]

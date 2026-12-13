@@ -31,9 +31,18 @@ const _: () = assert!(
 const CHECKPOINT_MAGIC: [u8; 4] = *b"FLF1";
 const GENOME_BANK_MAGIC: [u8; 4] = *b"FLGB";
 const SPECIMEN_MAGIC: [u8; 4] = *b"FLSP";
-/// Version 2 added configurable network sizes. Version 1 files always hold the default network.
-/// Version 3 added cell ids to checkpoints; older ones get fresh ids when they are loaded.
-const FORMAT_VERSION: u32 = 3;
+// Version 2 added configurable network sizes. Version 1 files always hold the default network.
+// Version 3 added cell ids to checkpoints; older ones get fresh ids when they are loaded.
+// Particle worlds added a stats word and a food plane after the nine v3 sections.
+const FOOD_VERSION: u32 = 4;
+// Version 5 packed pellet positions, which older readers would take for additional energy.
+/// Checkpoints with contact adhesion: genomes carry the contact and adhesion weights behind the
+/// core network, and a tenth section holds every cell's adhesion values. Whether there is a food
+/// plane now follows from the config. Older checkpoints are brought up to this on loading.
+const CHECKPOINT_VERSION: u32 = 6;
+/// Genome banks and specimens whose genomes carry the contact and adhesion weights. Older ones
+/// hold the core network only and get zeros for the rest.
+const GENOME_VERSION: u32 = 4;
 const ZSTD_LEVEL: i32 = 3;
 /// Upper bound on the JSON header, so a corrupt length cannot trigger a huge allocation.
 const MAX_META_LEN: u32 = 16 * 1024 * 1024;
@@ -222,9 +231,10 @@ fn read_header<M: DeserializeOwned>(reader: &mut impl Read, magic: [u8; 4]) -> R
     reader.read_exact(&mut json).context("truncated metadata")?;
     let Version { format_version } =
         serde_json::from_slice(&json).context("corrupt metadata JSON")?;
+    let latest = if magic == CHECKPOINT_MAGIC { CHECKPOINT_VERSION } else { GENOME_VERSION };
     ensure!(
-        (1..=FORMAT_VERSION).contains(&format_version),
-        "unsupported format version {format_version} (expected 1..={FORMAT_VERSION})"
+        (1..=latest).contains(&format_version),
+        "unsupported format version {format_version} (expected 1..={latest})"
     );
     serde_json::from_slice(&json).context("corrupt metadata JSON")
 }
@@ -293,8 +303,10 @@ pub fn capture_checkpoint(
     let render_shader_hash = render_shader_hash.to_owned();
     let created = SystemTime::now();
     move |path| {
+        let format_version = CHECKPOINT_VERSION;
+        let food = config.food_particles;
         let meta = CheckpointMeta {
-            format_version: FORMAT_VERSION,
+            format_version,
             preset_name: config.preset_name.clone(),
             seed: config.seed,
             tick: state.tick,
@@ -304,7 +316,7 @@ pub fn capture_checkpoint(
             adapter_name,
             compute_shader_hash,
             render_shader_hash,
-            state_hash: state_hash(&state, FORMAT_VERSION),
+            state_hash: state_hash(&state, format_version, food),
             created_unix_ms: created
                 .duration_since(UNIX_EPOCH)
                 .context("system clock is before 1970")?
@@ -325,13 +337,16 @@ pub fn capture_checkpoint(
 
         write_container(path, CHECKPOINT_MAGIC, &json, |body| {
             body.write_all(&state.tick.to_le_bytes())?;
-            body.write_all(bytemuck::bytes_of(&state.stats))?;
+            body.write_all(state.stats.checkpoint_bytes(food))?;
             let sections = state_sections(&state);
             for (len, _) in sections {
                 body.write_all(&(len as u32).to_le_bytes())?;
             }
             for (_, bytes) in sections {
                 body.write_all(bytes)?;
+            }
+            if food {
+                body.write_all(bytemuck::cast_slice(&state.food))?;
             }
             Ok(())
         })?;
@@ -352,12 +367,13 @@ pub fn read_checkpoint_meta(path: &Path) -> Result<CheckpointMeta> {
 ///
 /// On the same GPU model and shaders, stepping on is bit-identical to never having stopped.
 pub fn load_checkpoint(engine: &mut SimEngine, path: &Path) -> Result<CheckpointMeta> {
-    let (meta, state) = read_container(path, CHECKPOINT_MAGIC, read_state)?;
+    let (meta, mut state) = read_container(path, CHECKPOINT_MAGIC, read_state)?;
     ensure!(
-        state_hash(&state, meta.format_version) == meta.state_hash,
+        state_hash(&state, meta.format_version, stores_food(&meta)) == meta.state_hash,
         "cannot read {}: state does not match its recorded hash",
         path.display()
     );
+    upgrade_state(&mut state);
 
     let current = engine.config();
     if (current.grid_size, current.max_cells) != (meta.grid_size, meta.max_cells)
@@ -379,6 +395,28 @@ pub fn load_checkpoint(engine: &mut SimEngine, path: &Path) -> Result<Checkpoint
     Ok(meta)
 }
 
+/// Whether the file has a food plane and the stats word that goes with it.
+fn stores_food(meta: &CheckpointMeta) -> bool {
+    if meta.format_version >= CHECKPOINT_VERSION {
+        meta.config.food_particles
+    } else {
+        meta.format_version >= FOOD_VERSION
+    }
+}
+
+/// Brings a state read from a file older than [`CHECKPOINT_VERSION`] up to the current layout: the
+/// contact and adhesion weights are appended as zeros, with which every network computes exactly
+/// what it did, and no cell shows any adhesion yet. Does nothing to a current state.
+fn upgrade_state(state: &mut EngineState) {
+    let slots = state.cells.len();
+    let lo = slots.div_ceil(2);
+    let words = state.shape.weight_words() as usize;
+    state.weights_lo.resize(lo * words, 0);
+    state.weights_hi.resize((slots - lo) * words, 0);
+    state.adhesion.resize(slots, 0);
+}
+
+/// Reads the state as the file stores it; see [`upgrade_state`].
 fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState> {
     let config = &meta.config;
     // `SimEngine::update_config` would silently ignore an invalid config.
@@ -393,11 +431,14 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
         "payload is tick {tick}, header says {}",
         meta.tick
     );
-    let stats = read_pod::<SimStats>(body)?;
+    let mut stats = SimStats::zeroed();
+    let current = meta.format_version >= CHECKPOINT_VERSION;
+    let len = stats.checkpoint_bytes(stores_food(meta)).len();
+    body.read_exact(&mut bytemuck::bytes_of_mut(&mut stats)[..len])?;
 
     // Check every length before allocating anything.
     let shape = config.rnn_shape()?;
-    let words = shape.weight_words() as usize;
+    let words = if current { shape.weight_words() } else { shape.core_weight_words() } as usize;
     let slots = config.max_cells as usize;
     let lo = slots.div_ceil(2);
     let texels = |n: u32| n as usize * n as usize;
@@ -412,26 +453,34 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
         texels(config.grid_size / 2),
         texels(config.grid_size / 8),
         slots,
+        if current { slots } else { 0 },
     ];
     let lengths = match meta.format_version {
         1 => {
             let [cells, lo, hi, grids @ ..] = read_pod::<[u32; 7]>(body)?;
             let [fine_a, fine_b, med, coarse] = grids;
-            [cells, lo, hi, 0, fine_a, fine_b, med, coarse, config.max_cells]
+            [cells, lo, hi, 0, fine_a, fine_b, med, coarse, config.max_cells, 0]
         }
         2 => {
             let [cells, lo, hi, ext, grids @ ..] = read_pod::<[u32; 8]>(body)?;
             let [fine_a, fine_b, med, coarse] = grids;
-            [cells, lo, hi, ext, fine_a, fine_b, med, coarse, config.max_cells]
+            [cells, lo, hi, ext, fine_a, fine_b, med, coarse, config.max_cells, 0]
         }
-        _ => read_pod::<[u32; 9]>(body)?,
+        3..CHECKPOINT_VERSION => {
+            let [sections @ .., cell_ids] = read_pod::<[u32; 9]>(body)?;
+            let [cells, lo, hi, ext, fine_a, fine_b, med, coarse] = sections;
+            [cells, lo, hi, ext, fine_a, fine_b, med, coarse, cell_ids, 0]
+        }
+        _ => read_pod::<[u32; 10]>(body)?,
     }
     .map(|n| n as usize);
     ensure!(
         lengths == expected,
         "section lengths {lengths:?} do not match the config (expected {expected:?})"
     );
-    let [cells, weights_lo, weights_hi, hidden_ext, fine_a, fine_b, med, coarse, cell_ids] = lengths;
+    let [cells, weights_lo, weights_hi, hidden_ext, fine_a, fine_b, med, coarse, cell_ids, adhesion] =
+        lengths;
+    ensure!(config.food_particles == stores_food(meta), "inconsistent food plane");
     Ok(EngineState {
         shape,
         tick,
@@ -449,11 +498,13 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
         } else {
             read_pods(body, cell_ids)?
         },
+        adhesion: read_pods(body, adhesion)?,
+        food: if config.food_particles { read_pods(body, fine)? } else { vec![0; fine] },
     })
 }
 
 /// Element count and raw bytes of every state array, in file and hash order.
-fn state_sections(state: &EngineState) -> [(usize, &[u8]); 9] {
+fn state_sections(state: &EngineState) -> [(usize, &[u8]); 10] {
     fn section<T: bytemuck::Pod>(values: &[T]) -> (usize, &[u8]) {
         (values.len(), bytemuck::cast_slice(values))
     }
@@ -467,19 +518,28 @@ fn state_sections(state: &EngineState) -> [(usize, &[u8]); 9] {
         section(&state.med),
         section(&state.coarse),
         section(&state.cell_ids),
+        section(&state.adhesion),
     ]
 }
 
 /// Hex [`SimEngine::compute_state_hash`] of a downloaded state, without a second GPU readback.
-/// For older format versions this covers only what their files store, i.e. not the cell ids.
-fn state_hash(state: &EngineState, format_version: u32) -> String {
+/// For older format versions this covers only what their files store, i.e. not the cell ids or
+/// the adhesion values. `food` says whether the state has a food plane, see [`stores_food`].
+fn state_hash(state: &EngineState, format_version: u32, food: bool) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&state.tick.to_le_bytes());
-    hasher.update(bytemuck::bytes_of(&state.stats));
+    hasher.update(state.stats.checkpoint_bytes(food));
     let sections = state_sections(state);
-    let stored = if format_version < 3 { &sections[..8] } else { &sections[..] };
+    let stored = match format_version {
+        ..3 => &sections[..8],
+        3..CHECKPOINT_VERSION => &sections[..9],
+        _ => &sections[..],
+    };
     for (_, bytes) in stored {
         hasher.update(bytes);
+    }
+    if food {
+        hasher.update(bytemuck::cast_slice(&state.food));
     }
     hasher.finalize().to_hex().to_string()
 }
@@ -553,7 +613,7 @@ pub fn export_genome_bank(engine: &SimEngine, max_genomes: usize, path: &Path) -
 
     let config = engine.config();
     let meta = GenomeBankMeta {
-        format_version: FORMAT_VERSION,
+        format_version: GENOME_VERSION,
         source_preset: config.preset_name.clone(),
         source_seed: config.seed,
         source_tick: state.tick,
@@ -599,6 +659,20 @@ fn select_representatives(cells: &[Cell], max: usize) -> Vec<usize> {
     ranked.into_iter().map(|(_, _, slot)| slot).collect()
 }
 
+/// One genome of a bank or specimen. Files older than [`GENOME_VERSION`] hold the core network
+/// only; the contact and adhesion weights behind it start as zeros, which leaves the network's
+/// behaviour as it was.
+fn read_genome(body: &mut dyn Read, shape: RnnShape, format_version: u32) -> Result<Vec<u32>> {
+    let stored = if format_version >= GENOME_VERSION {
+        shape.weight_words()
+    } else {
+        shape.core_weight_words()
+    };
+    let mut weights = read_pods(body, stored as usize)?;
+    weights.resize(shape.weight_words() as usize, 0);
+    Ok(weights)
+}
+
 pub fn load_genome_bank(path: &Path) -> Result<(GenomeBankMeta, Vec<GenomeEntry>)> {
     read_container(
         path,
@@ -611,7 +685,7 @@ pub fn load_genome_bank(path: &Path) -> Result<(GenomeBankMeta, Vec<GenomeEntry>
                         traits_packed: read_pod(body)?,
                         lineage_id: read_pod(body)?,
                         shape,
-                        weights: read_pods(body, shape.weight_words() as usize)?,
+                        weights: read_genome(body, shape, meta.format_version)?,
                     })
                 })
                 .collect()
@@ -660,6 +734,7 @@ pub fn seed_engine_from_genome_bank(
         *cell = pocket_cell(config, slot, genome_at(slot));
     }
     state.hidden_ext.fill(0);
+    state.adhesion.fill(0);
     let slots = state.cells.len();
     for (row, pair) in state
         .hidden_ext
@@ -690,8 +765,8 @@ pub fn seed_engine_from_genome_bank(
         live_count: config.initial_pop,
         free_count: config.max_cells - config.initial_pop,
         pop_ema: config.initial_pop as f32,
-        oasis_power_eff: config.oasis_power,
-        ambient_energy_eff: config.ambient_energy,
+        oasis_power_eff: state.stats.oasis_power_eff,
+        ambient_energy_eff: state.stats.ambient_energy_eff,
         ..SimStats::zeroed()
     };
     engine.upload_state(&state)?;
@@ -799,7 +874,7 @@ pub fn export_specimen(
     let centroid = centroid.map(|sum| (sum / members.len() as f64) as f32);
 
     let meta = SpecimenMeta {
-        format_version: FORMAT_VERSION,
+        format_version: GENOME_VERSION,
         source_preset: config.preset_name.clone(),
         source_seed: config.seed,
         source_tick: state.tick,
@@ -834,7 +909,7 @@ fn load_specimen(path: &Path) -> Result<(SpecimenMeta, Vec<SpecimenEntry>)> {
                     Ok(SpecimenEntry {
                         cell: read_pod(body)?,
                         hidden_ext: read_pods(body, shape.hidden_ext_words() as usize)?,
-                        weights: read_pods(body, shape.weight_words() as usize)?,
+                        weights: read_genome(body, shape, meta.format_version)?,
                     })
                 })
                 .collect()
@@ -897,6 +972,8 @@ pub fn transplant_specimen(
         };
         set_hidden_ext(&mut state, slot, &entry.hidden_ext);
         set_genome(&mut state, slot, &entry.weights);
+        // Shown again after the cell's first tick here.
+        state.adhesion[slot] = 0;
         state.cell_ids[slot] = fresh_cell_id(state.tick, slot as u32);
         placed += 1;
     }
@@ -960,6 +1037,41 @@ mod tests {
         }
     }
 
+    /// `state` as files from before contact adhesion stored it: core weights only, no adhesion values.
+    fn core_only(state: &EngineState) -> EngineState {
+        let core = state.shape.core_weight_words() as usize;
+        let lo = state.cells.len().div_ceil(2);
+        let mut old = state.clone();
+        old.weights_lo.truncate(lo * core);
+        old.weights_hi.truncate((state.cells.len() - lo) * core);
+        old.adhesion.clear();
+        old
+    }
+
+    /// Writes `state` (see [`core_only`]) as a checkpoint of format 1 to 5.
+    fn write_old_checkpoint(path: &Path, meta: &CheckpointMeta, json: &[u8], state: &EngineState) {
+        let version = meta.format_version;
+        write_container(path, CHECKPOINT_MAGIC, json, |body| {
+            body.write_all(&state.tick.to_le_bytes())?;
+            body.write_all(state.stats.checkpoint_bytes(version >= FOOD_VERSION))?;
+            let sections = state_sections(state);
+            let stored = || {
+                (0..9).filter(|&i| version >= 3 || (i != 8 && (version == 2 || i != 3))).map(|i| sections[i])
+            };
+            for (len, _) in stored() {
+                body.write_all(&(len as u32).to_le_bytes())?;
+            }
+            for (_, bytes) in stored() {
+                body.write_all(bytes)?;
+            }
+            if version >= FOOD_VERSION {
+                body.write_all(bytemuck::cast_slice(&state.food))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
     fn live(state: &EngineState) -> Vec<usize> {
         (0..state.cells.len())
             .filter(|&i| is_alive(&state.cells[i]))
@@ -983,6 +1095,55 @@ mod tests {
             assert_eq!(write(&path).unwrap().tick, 3);
             load_checkpoint(&mut sim, &path).unwrap();
             assert_eq!(sim.compute_state_hash(), expected);
+        }
+    }
+
+    #[test]
+    fn feeding_checkpoint_replays_particles_and_predation() {
+        let dir = TempDir::new("feeding");
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                food_particles: true,
+                predation: true,
+                replace_energy: true,
+                food_spawn: crate::config::FoodSpawn::Relocating,
+                food_oasis_lifetime: 20,
+                ..small()
+            };
+            let mut sim = engine(&gpu, cfg);
+            sim.step(12);
+            assert!(sim.download_state().food.iter().any(|&e| e > 0));
+            let path = dir.file("feeding.flf");
+            let meta = save_checkpoint(&sim, "", "", &path).unwrap();
+            assert_eq!(meta.format_version, CHECKPOINT_VERSION);
+            assert_eq!(meta.state_hash, hex(sim.compute_state_hash()));
+            sim.step(16);
+            let mut loaded = engine(&gpu, small());
+            load_checkpoint(&mut loaded, &path).unwrap();
+            loaded.step(16);
+            assert_eq!(sim.compute_state_hash(), loaded.compute_state_hash());
+        }
+    }
+
+    #[test]
+    fn adhesion_checkpoint_continues_exactly() {
+        let dir = TempDir::new("adhesion");
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                adhesion: true,
+                ..small()
+            };
+            let mut sim = engine(&gpu, cfg);
+            sim.step(30);
+            let path = dir.file("adhesion.flf");
+            save_checkpoint(&sim, "", "", &path).unwrap();
+            sim.step(20);
+            let mut loaded = engine(&gpu, small());
+            let meta = load_checkpoint(&mut loaded, &path).unwrap();
+            assert!(meta.config.adhesion);
+            assert!(loaded.download_state().adhesion.iter().any(|&v| v != 0));
+            loaded.step(20);
+            assert_eq!(sim.compute_state_hash(), loaded.compute_state_hash());
         }
     }
 
@@ -1361,37 +1522,24 @@ mod tests {
         for gpu in gpus() {
             let mut source = engine(&gpu, small());
             source.step(30);
-            let state = source.download_state();
+            let state = core_only(&source.download_state());
             let mut meta = save_checkpoint(&source, "", "", &dir.file("new.flf")).unwrap();
-            meta.state_hash = state_hash(&state, 2);
-            meta.format_version = 2;
+            meta.state_hash = state_hash(&state, 2, false);
             let mut sim = engine(&gpu, SimConfig { rnn_hidden: 16, ..small() });
 
             for version in [1, 2] {
+                meta.format_version = version;
                 let old = dir.file(&format!("v{version}.flf"));
                 let json = if version == 1 {
                     without_network(serde_json::to_value(&meta).unwrap())
                 } else {
                     serde_json::to_vec(&meta).unwrap()
                 };
-                write_container(&old, CHECKPOINT_MAGIC, &json, |body| {
-                    body.write_all(&state.tick.to_le_bytes())?;
-                    body.write_all(bytemuck::bytes_of(&state.stats))?;
-                    let sections = state_sections(&state);
-                    let stored = || (0..8).filter(|&i| version == 2 || i != 3).map(|i| sections[i]);
-                    for (len, _) in stored() {
-                        body.write_all(&(len as u32).to_le_bytes())?;
-                    }
-                    for (_, bytes) in stored() {
-                        body.write_all(bytes)?;
-                    }
-                    Ok(())
-                })
-                .unwrap();
+                write_old_checkpoint(&old, &meta, &json, &state);
                 load_checkpoint(&mut sim, &old).unwrap();
                 assert_eq!(sim.rnn_shape(), RnnShape::default());
                 let loaded = sim.download_state();
-                assert_eq!(state_hash(&loaded, 2), meta.state_hash);
+                assert_eq!(state_hash(&core_only(&loaded), 2, false), meta.state_hash);
                 let distinct: std::collections::HashSet<_> = loaded.cell_ids.iter().collect();
                 assert!(distinct.len() > loaded.cells.len() - 5);
             }
@@ -1401,17 +1549,95 @@ mod tests {
             export_genome_bank(&source, 50, &bank).unwrap();
             let (bank_meta, genomes) = load_genome_bank(&bank).unwrap();
             let json = without_network(serde_json::to_value(&bank_meta).unwrap());
+            let core = RnnShape::default().core_weight_words() as usize;
             write_container(&old_bank, GENOME_BANK_MAGIC, &json, |body| {
                 for genome in &genomes {
                     body.write_all(bytemuck::bytes_of(&genome.traits_packed))?;
                     body.write_all(&genome.lineage_id.to_le_bytes())?;
-                    body.write_all(bytemuck::cast_slice(&genome.weights))?;
+                    body.write_all(bytemuck::cast_slice(&genome.weights[..core]))?;
                 }
                 Ok(())
             })
             .unwrap();
             let (_, loaded) = load_genome_bank(&old_bank).unwrap();
             assert_eq!(seed_engine_from_genome_bank(&mut sim, &loaded).unwrap(), 9_000);
+        }
+    }
+
+    /// Files written before contact adhesion hold the core network only. They load without being
+    /// asked to, get zeros for the weights they lack, and the world then runs exactly as it would
+    /// have: the same as a world that never stopped, whose contact and adhesion weights are random
+    /// but idle while adhesion is off.
+    #[test]
+    fn worlds_from_before_adhesion_load_and_continue_exactly() {
+        let dir = TempDir::new("pre-adhesion");
+        for gpu in gpus() {
+            for (food_particles, rnn_hidden) in [(false, 8), (true, 8), (false, 16)] {
+                let cfg = SimConfig { food_particles, rnn_hidden, mutations_per_genome: 1.0, ..small() };
+                let shape = cfg.rnn_shape().unwrap();
+                let core = shape.core_weight_words() as usize;
+                let mut continuous = engine(&gpu, cfg.clone());
+                continuous.step(30);
+                let state = core_only(&continuous.download_state());
+                let mut meta = save_checkpoint(&continuous, "", "", &dir.file("new.flf")).unwrap();
+                meta.format_version = if food_particles { 5 } else { 3 };
+                meta.state_hash = state_hash(&state, meta.format_version, food_particles);
+                // Configs of that time knew nothing about adhesion.
+                let mut json = serde_json::to_value(&meta).unwrap();
+                json["config"].as_object_mut().unwrap().retain(|key, _| {
+                    !key.contains("adhesion") && key != "contact_inhibition"
+                });
+                let old = dir.file("old.flf");
+                write_old_checkpoint(&old, &meta, &serde_json::to_vec(&json).unwrap(), &state);
+
+                let mut loaded = engine(&gpu, small());
+                load_checkpoint(&mut loaded, &old).unwrap();
+                assert!(!loaded.config().adhesion);
+                let upgraded = loaded.download_state();
+                let lo = upgraded.cells.len().div_ceil(2);
+                assert_eq!(upgraded.weights_lo.len(), lo * shape.weight_words() as usize);
+                assert!(upgraded.weights_lo[lo * core..].iter().all(|&w| w == 0));
+                assert!(upgraded.adhesion.iter().all(|&a| a == 0));
+                assert_eq!(state_hash(&core_only(&upgraded), meta.format_version, food_particles), meta.state_hash);
+
+                continuous.step(40);
+                loaded.step(40);
+                assert!(loaded.read_stats().births_accepted > 0);
+                assert_eq!(loaded.core_state_hash(), continuous.core_state_hash(), "{}", gpu.info.name);
+
+                // Saved again, it is a current file.
+                let again = dir.file("again.flf");
+                let meta = save_checkpoint(&loaded, "", "", &again).unwrap();
+                assert_eq!(meta.format_version, CHECKPOINT_VERSION);
+                let hash = loaded.compute_state_hash();
+                loaded.step(3);
+                load_checkpoint(&mut loaded, &again).unwrap();
+                assert_eq!(loaded.compute_state_hash(), hash);
+            }
+
+            // Specimens: the payload per cell was the cell, its overflow activations and the core genome.
+            let source = engine(&gpu, small());
+            let (new, old) = (dir.file("new.flsp"), dir.file("old.flsp"));
+            let count = export_specimen(&source, [20.0, 20.0], [40.0, 40.0], &new).unwrap();
+            let (mut meta, cells) = load_specimen(&new).unwrap();
+            meta.format_version = 3;
+            let core = RnnShape::default().core_weight_words() as usize;
+            write_container(&old, SPECIMEN_MAGIC, &serde_json::to_vec(&meta).unwrap(), |body| {
+                for entry in &cells {
+                    body.write_all(bytemuck::bytes_of(&entry.cell))?;
+                    body.write_all(bytemuck::cast_slice(&entry.hidden_ext))?;
+                    body.write_all(bytemuck::cast_slice(&entry.weights[..core]))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let (_, loaded) = load_specimen(&old).unwrap();
+            for (old, new) in loaded.iter().zip(&cells) {
+                assert_eq!(old.weights[..core], new.weights[..core]);
+                assert!(old.weights[core..].iter().all(|&w| w == 0));
+            }
+            let mut target = engine(&gpu, small());
+            assert_eq!(transplant_specimen(&mut target, &old, [68.0, 68.0]).unwrap(), count);
         }
     }
 

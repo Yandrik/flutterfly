@@ -1,7 +1,7 @@
 import type { ArchiveEntry } from "./protocol";
 import { clamp, fmtFixed, fmtInt, fmtSigned } from "./util";
 
-export type MetricKey = "butterfly_score" | "oe_score" | "symmetry_score" | "generation";
+export type MetricKey = "lifeform_score" | "butterfly_score" | "oe_score" | "symmetry_score" | "generation";
 
 export interface Metric {
   key: MetricKey;
@@ -12,6 +12,12 @@ export interface Metric {
 }
 
 export const METRICS: Record<MetricKey, Metric> = {
+  lifeform_score: {
+    key: "lifeform_score",
+    label: "Lifeform",
+    ramp: ["#3f6b55", "#3f8f63", "#4fb36a", "#7fd070", "#b7e77a", "#f1f7a0"],
+    format: (v) => fmtFixed(v, 2),
+  },
   butterfly_score: {
     key: "butterfly_score",
     label: "Butterfly",
@@ -44,6 +50,14 @@ const STEPS = 64;
 /** Finite values as they are, anything else as the lowest rank. */
 export const rankValue = (v: unknown): number =>
   typeof v === "number" && Number.isFinite(v) ? v : -Infinity;
+
+/** The score an archive is led by: the lifeform score, or Butterfly in archives from before it. */
+export const leadMetric = (entries: readonly ArchiveEntry[]): Metric =>
+  METRICS[entries.some((e) => Number.isFinite(e.lifeform_score)) ? "lifeform_score" : "butterfly_score"];
+
+/** `key`, except that an archive without lifeform scores is shown by Butterfly instead. */
+export const usableMetric = <K extends string>(key: K, entries: readonly ArchiveEntry[]): K | "butterfly_score" =>
+  key === "lifeform_score" ? (leadMetric(entries).key as K | "butterfly_score") : key;
 
 export const isActive = (e: ArchiveEntry): boolean => e.status !== "retired";
 

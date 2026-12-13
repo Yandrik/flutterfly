@@ -3,6 +3,8 @@
 //! One tick is recorded as a single compute pass:
 //!
 //! 1. `field_step`          separable 5x5 blur, decay, thermostat-scaled ambient & oases (`[0]->[1]->[0]`, coarse `[0]->[1]`)
+//!    Optional feeding resolves contact and energy transfers before nutrient demand.
+//!    Optional `contact` gathers the pull and the senses between touching cells (adhesion).
 //! 2. `cell_uptake_demand`  cells -> fixed-point demand / density / momentum (reads `E` from `[0]`)
 //! 3. `prepare_fine/med`    zero-lag instantaneous `D_fine` & `D_med` + extra med blur (`[0] + accum -> [1]`)
 //! 4. `cell_sense_rnn`      sense (`[1]`), quorum-metabolise, think, move, emit, flag deaths & births
@@ -11,7 +13,10 @@
 //! 7. `lifecycle_apply`     daughters only, dispatched indirectly
 //!
 //! Grid side `[0]` is therefore always the authoritative post-tick state, and the complete
-//! simulation state is `{tick, cells, weights, hidden_ext, grids[0], stats, cell_ids}`.
+//! simulation state is `{tick, cells, weights, hidden_ext, grids[0], stats, cell_ids, adhesion,
+//! food}`.
+
+mod rewind;
 
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
@@ -32,6 +37,8 @@ use crate::rnn::{self, RnnShape};
 const UNIFORM_SIZE: u64 = std::mem::size_of::<SimUniforms>() as u64;
 const STATS_SIZE: u64 = std::mem::size_of::<SimStats>() as u64;
 const CELL_SIZE: u64 = std::mem::size_of::<Cell>() as u64;
+/// Bytes of `Contact` in contact.wgsl.
+const CONTACT_SIZE: u64 = 32;
 /// Bytes per `rgba32float` texel.
 const TEXEL_SIZE: u32 = 16;
 
@@ -60,6 +67,7 @@ const INIT_DIVIDE_BIAS: f32 = 0.3;
 /// Zero-copy GPU buffer & texture handles owned by `SimEngine` and read by `SimRenderer` / checkpoints.
 pub struct SimResources<'a> {
     pub config: &'a SimConfig,
+    pub food_buffer: &'a wgpu::Buffer,
     pub cells_buffer: &'a wgpu::Buffer,
     pub fine_a_view: &'a wgpu::TextureView,
     pub fine_b_view: &'a wgpu::TextureView,
@@ -105,15 +113,19 @@ pub struct EngineState {
     pub coarse: Vec<[f32; 4]>,
     /// Stable random identity per slot, see [`fresh_cell_id`].
     pub cell_ids: Vec<u32>,
+    /// Packed pellet lifetime, nutrition and sub-texel position (see feeding.wgsl).
+    pub food: Vec<u32>,
+    /// Adhesion values and polarity bias every cell showed on the last tick (see contact.wgsl).
+    pub adhesion: Vec<u32>,
 }
 
 // ================================================================================================
 // Shaders & pipelines
 // ================================================================================================
 
-const SHADER_COUNT: usize = 6;
+const SHADER_COUNT: usize = 8;
 
-/// File name and embedded default source of every compute shader, in pass order.
+/// File name and embedded default source of every compute shader.
 const SHADERS: [(&str, &str); SHADER_COUNT] = [
     (
         "field_step.wgsl",
@@ -139,12 +151,16 @@ const SHADERS: [(&str, &str); SHADER_COUNT] = [
         "lifecycle_apply.wgsl",
         include_str!("../shaders/lifecycle_apply.wgsl"),
     ),
+    ("feeding.wgsl", include_str!("../shaders/feeding.wgsl")),
+    ("contact.wgsl", include_str!("../shaders/contact.wgsl")),
 ];
 
 type ShaderSources = [String; SHADER_COUNT];
 
 struct Layouts {
     field: wgpu::BindGroupLayout,
+    feeding: wgpu::BindGroupLayout,
+    contact: wgpu::BindGroupLayout,
     demand: wgpu::BindGroupLayout,
     sense: wgpu::BindGroupLayout,
     resolve: wgpu::BindGroupLayout,
@@ -188,12 +204,14 @@ impl Layouts {
                 "field_step",
                 &[Uniform, Tex, Tex, Tex, Tex, Out, Out, Out, Out, Ro],
             ),
+            feeding: make("feeding", &[Uniform, Rw, Ro, Rw, Rw, Rw, Rw, Rw, Rw]),
+            contact: make("contact", &[Uniform, Ro, Ro, Ro, Ro, Rw]),
             demand: make("cell_uptake_demand", &[Uniform, Ro, Tex, Rw, Rw, Rw]),
             sense: make(
                 "cell_sense_rnn",
                 &[
                     Uniform, Uniform, Rw, Ro, Tex, Tex, Tex, Tex, Rw, Rw, Rw, Rw, Rw, Rw,
-                    Rw,
+                    Rw, Ro, Rw,
                 ],
             ),
             resolve: make(
@@ -208,7 +226,7 @@ impl Layouts {
             ),
             apply: make(
                 "lifecycle_apply",
-                &[Uniform, Rw, Rw, Rw, Ro, Ro, Ro, Rw, Rw],
+                &[Uniform, Rw, Rw, Rw, Ro, Ro, Ro, Rw, Rw, Rw],
             ),
         }
     }
@@ -245,6 +263,8 @@ struct Pipelines {
     step_med_x: wgpu::ComputePipeline,
     step_med: wgpu::ComputePipeline,
     step_coarse: wgpu::ComputePipeline,
+    feeding: [wgpu::ComputePipeline; 6],
+    contact: wgpu::ComputePipeline,
     demand: wgpu::ComputePipeline,
     prepare_fine: wgpu::ComputePipeline,
     prepare_med: wgpu::ComputePipeline,
@@ -271,7 +291,7 @@ impl Pipelines {
                     .with_context(|| format!("{name} failed to compile"))?,
             );
         }
-        let [field, demand, sense, resolve, scan, apply] = &modules[..] else {
+        let [field, demand, sense, resolve, scan, apply, feeding, contact] = &modules[..] else {
             unreachable!("one module per shader")
         };
 
@@ -297,6 +317,9 @@ impl Pipelines {
                 step_med_x: make(&layouts.field, field, "step_med_x"),
                 step_med: make(&layouts.field, field, "step_med"),
                 step_coarse: make(&layouts.field, field, "step_coarse"),
+                feeding: ["index_cells", "hunt", "graze", "move_food", "settle", "apply_meals"]
+                    .map(|entry| make(&layouts.feeding, feeding, entry)),
+                contact: make(&layouts.contact, contact, "main"),
                 demand: make(&layouts.demand, demand, "main"),
                 prepare_fine: make(&layouts.resolve, resolve, "prepare_fine"),
                 prepare_med: make(&layouts.resolve, resolve, "prepare_med"),
@@ -428,6 +451,8 @@ impl GridSet {
 struct BindGroups {
     field_01: wgpu::BindGroup,
     field_10: wgpu::BindGroup,
+    feeding: wgpu::BindGroup,
+    contact: wgpu::BindGroup,
     demand: wgpu::BindGroup,
     prepare_01: wgpu::BindGroup,
     /// One per weight shard (`lo`, `hi`).
@@ -444,8 +469,13 @@ struct GpuState {
     weights_hi: wgpu::Buffer,
     /// Activations beyond the eight in `Cell`; a placeholder for the smallest network.
     hidden_ext: wgpu::Buffer,
-    /// Stable identity of the cell in each slot; only births read or write it.
+    /// Stable identity of the cell in each slot; also breaks ties during feeding.
     cell_ids: wgpu::Buffer,
+    /// What every cell showed its neighbours on the last tick; read by the next contact pass.
+    adhesion: wgpu::Buffer,
+    food: wgpu::Buffer,
+    heads: wgpu::Buffer,
+    food_motion: wgpu::Buffer,
     stats: wgpu::Buffer,
     indirect: wgpu::Buffer,
     accum: [wgpu::Buffer; 3],
@@ -527,7 +557,13 @@ impl GpuState {
         // Bindings cannot be empty.
         let hidden_ext_size = (slots * u64::from(shape.hidden_ext_words()) * 4).max(4);
         let hidden_ext = buffer("hidden_ext", hidden_ext_size, state);
+        let food = buffer("food", texels(g) * 4, state);
+        let food_motion = buffer("pellet moves and claims", texels(g) * 12, scratch);
+        let heads = buffer("contact grid", texels(g) * 4, scratch);
+        let meals = buffer("contact links and meals", slots * 20, scratch);
         let cell_ids = buffer("cell_ids", slots * 4, state);
+        let adhesion = buffer("adhesion", slots * 4, state);
+        let contacts = buffer("contacts", slots * CONTACT_SIZE, scratch);
         let stats = buffer("stats", STATS_SIZE, state);
         let indirect = buffer(
             "birth dispatch",
@@ -592,6 +628,8 @@ impl GpuState {
                         buf(&birth_flag),
                         buf(&stats),
                         buf(&hidden_ext),
+                        buf(&contacts),
+                        buf(&adhesion),
                     ],
                 )
             });
@@ -605,6 +643,26 @@ impl GpuState {
                 "field_step_10",
                 &layouts.field,
                 &[&[buf(&uniforms)], &t1[..], &t0[..], &[buf(&stats)]].concat(),
+            ),
+            feeding: bind(
+                "feeding",
+                &layouts.feeding,
+                &[
+                    buf(&uniforms),
+                    buf(&cells),
+                    buf(&cell_ids),
+                    buf(&heads),
+                    buf(&meals),
+                    buf(&food),
+                    accum_fine.clone(),
+                    buf(&stats),
+                    buf(&food_motion),
+                ],
+            ),
+            contact: bind(
+                "contact",
+                &layouts.contact,
+                &[&uniforms, &cells, &heads, &meals, &adhesion, &contacts].map(buf),
             ),
             demand: bind(
                 "cell_uptake_demand",
@@ -676,6 +734,7 @@ impl GpuState {
                     &birth_list,
                     &hidden_ext,
                     &cell_ids,
+                    &adhesion,
                 ]
                 .map(buf),
             ),
@@ -688,6 +747,10 @@ impl GpuState {
             weights_hi,
             hidden_ext,
             cell_ids,
+            adhesion,
+            food,
+            heads,
+            food_motion,
             stats,
             indirect,
             accum,
@@ -728,6 +791,7 @@ pub struct SimEngine {
     shader_hash: String,
     gpu: GpuState,
     in_flight: VecDeque<wgpu::SubmissionIndex>,
+    rewind: rewind::Rewind,
 }
 
 impl SimEngine {
@@ -756,6 +820,7 @@ impl SimEngine {
             pipelines,
             gpu,
             in_flight: VecDeque::new(),
+            rewind: Default::default(),
         };
         engine.initialize();
         Ok(engine)
@@ -777,6 +842,7 @@ impl SimEngine {
 
     /// Overrides the tick counter (checkpoint restore). Does not touch GPU state.
     pub fn set_tick(&mut self, tick: u32) {
+        self.rewind = Default::default();
         self.tick = tick;
     }
 
@@ -818,6 +884,7 @@ impl SimEngine {
         } = &self.gpu.grids[0];
         SimResources {
             config: &self.config,
+            food_buffer: &self.gpu.food,
             cells_buffer: &self.gpu.cells,
             fine_a_view: &fine_a.view,
             fine_b_view: &fine_b.view,
@@ -852,6 +919,9 @@ impl SimEngine {
             config.rnn_hidden = self.config.rnn_hidden;
             config.rnn_fan_in = self.config.rnn_fan_in;
         }
+        if self.config.food_particles && !config.food_particles {
+            self.clear_food();
+        }
         self.config = config;
     }
 
@@ -864,6 +934,7 @@ impl SimEngine {
     /// population slowly drifts, and once it hits `max_cells` births compete world-wide for slots
     /// (`SimStats::births_refused`), which couples distant regions as well.
     pub fn freeze_supply(&mut self) {
+        if self.config.replace_energy { return; }
         let stats = self.read_stats();
         self.config.oasis_power = stats.oasis_power_eff;
         self.config.ambient_energy = stats.ambient_energy_eff;
@@ -895,6 +966,7 @@ impl SimEngine {
             self.shape = shape;
         }
         self.config = config;
+        self.rewind = Default::default();
         self.tick = 0;
         self.initialize();
         Ok(())
@@ -983,6 +1055,15 @@ impl SimEngine {
         for buffer in accum {
             encoder.clear_buffer(buffer, 0, None);
         }
+        let feeding = u.food_spawn_rate >= 0.0 || u.predation_ratio > 0.0;
+        let adhesion = u.adhesion != 0;
+        if feeding || adhesion {
+            encoder.clear_buffer(&self.gpu.heads, 0, None);
+        }
+        if u.food_spawn_rate >= 0.0 {
+            encoder.clear_buffer(&self.gpu.food_motion, 0, None);
+        }
+        encoder.clear_buffer(stats, std::mem::offset_of!(SimStats, kills_this_tick) as u64, Some(8));
         let deaths = std::mem::offset_of!(SimStats, deaths_this_tick) as u64;
         let sums = std::mem::offset_of!(SimStats, speed_sum_fixed) as u64;
         encoder.clear_buffer(stats, deaths, Some(4));
@@ -1012,6 +1093,40 @@ impl SimEngine {
         {
             pass.set_pipeline(pipeline);
             pass.dispatch_workgroups(*n, *n, 1);
+        }
+
+        // Resolve contacts against one snapshot before dead cells can request nutrients.
+        if feeding || adhesion {
+            let [index, hunt, graze, move_food, settle, apply] = &pipes.feeding;
+            let slots = u.max_cells.div_ceil(DEMAND_WORKGROUP);
+            pass.set_bind_group(0, &groups.feeding, &[]);
+            pass.set_pipeline(index);
+            pass.dispatch_workgroups(slots, 1, 1);
+            if u.predation_ratio > 0.0 {
+                pass.set_pipeline(hunt);
+                pass.dispatch_workgroups(slots, 1, 1);
+            }
+            if u.food_spawn_rate >= 0.0 {
+                pass.set_pipeline(graze);
+                let side = u.grid_size.div_ceil(8);
+                pass.dispatch_workgroups(side, side, 1);
+                pass.set_pipeline(move_food);
+                pass.dispatch_workgroups(side, side, 1);
+            }
+            if u.predation_ratio > 0.0 {
+                pass.set_pipeline(settle);
+                pass.dispatch_workgroups(slots, 1, 1);
+            }
+            if feeding {
+                pass.set_pipeline(apply);
+                pass.dispatch_workgroups(slots, 1, 1);
+            }
+            // After the meals, so that nobody is pulled by a cell that was just eaten.
+            if adhesion {
+                pass.set_bind_group(0, &groups.contact, &[]);
+                pass.set_pipeline(&pipes.contact);
+                pass.dispatch_workgroups(slots, 1, 1);
+            }
         }
 
         // 2: Cells scatter exact demand, density & momentum into fixed-point accumulators.
@@ -1120,8 +1235,9 @@ impl SimEngine {
     pub fn compute_state_hash(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&self.tick.to_le_bytes());
+        let stats = self.read_stats();
+        hasher.update(stats.checkpoint_bytes(self.config.food_particles));
         for buffer in [
-            &self.gpu.stats,
             &self.gpu.cells,
             &self.gpu.weights_lo,
             &self.gpu.weights_hi,
@@ -1138,11 +1254,66 @@ impl SimEngine {
                 hasher.update(row);
             });
         }
+        for buffer in [&self.gpu.cell_ids, &self.gpu.adhesion] {
+            self.read_buffer(buffer, 0, buffer.size(), |bytes| {
+                hasher.update(bytes);
+            });
+        }
+        if self.config.food_particles {
+            let food = &self.gpu.food;
+            self.read_buffer(food, 0, food.size(), |bytes| { hasher.update(bytes); });
+        }
+        *hasher.finalize().as_bytes()
+    }
+
+    /// [`Self::compute_state_hash`] as it was before contact adhesion: the same state without the
+    /// contact and adhesion weights and the adhesion values. While adhesion is off none of those can
+    /// reach it, so worlds from before must still hash to what they always did.
+    #[cfg(test)]
+    pub(crate) fn core_state_hash(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&self.tick.to_le_bytes());
+        let stats = self.read_stats();
+        hasher.update(stats.checkpoint_bytes(self.config.food_particles));
+        let core = u64::from(self.shape.core_weight_words()) * 4;
+        let lo = u64::from(lo_slots(&self.config));
+        let hi = u64::from(self.config.max_cells) - lo;
+        for (buffer, size) in [
+            (&self.gpu.cells, self.gpu.cells.size()),
+            (&self.gpu.weights_lo, lo * core),
+            (&self.gpu.weights_hi, hi * core),
+        ]
+        .into_iter()
+        .chain(self.hidden_ext().map(|buffer| (buffer, buffer.size())))
+        {
+            self.read_buffer(buffer, 0, size, |bytes| {
+                hasher.update(bytes);
+            });
+        }
+        for grid in self.gpu.grids[0].all() {
+            self.read_grid(grid, |row| {
+                hasher.update(row);
+            });
+        }
         let ids = &self.gpu.cell_ids;
         self.read_buffer(ids, 0, ids.size(), |bytes| {
             hasher.update(bytes);
         });
+        if self.config.food_particles {
+            let food = &self.gpu.food;
+            self.read_buffer(food, 0, food.size(), |bytes| { hasher.update(bytes); });
+        }
         *hasher.finalize().as_bytes()
+    }
+
+    fn clear_food(&self) {
+        self.clear(&self.gpu.food);
+    }
+
+    fn clear(&self, buffer: &wgpu::Buffer) {
+        let mut encoder = self.encoder("clear");
+        encoder.clear_buffer(buffer, 0, None);
+        self.queue.submit([encoder.finish()]);
     }
 
     /// The overflow activations, unless the network is small enough not to have any.
@@ -1172,7 +1343,9 @@ impl SimEngine {
             fine_b,
             med,
             coarse,
+            food: self.read_vec(&self.gpu.food),
             cell_ids: self.read_vec(&self.gpu.cell_ids),
+            adhesion: self.read_vec(&self.gpu.adhesion),
         }
     }
 
@@ -1200,7 +1373,9 @@ impl SimEngine {
             ("fine_b", state.fine_b.len(), fine_b.texel_count()),
             ("med", state.med.len(), med.texel_count()),
             ("coarse", state.coarse.len(), coarse.texel_count()),
+            ("food", state.food.len(), fine_a.texel_count()),
             ("cell_ids", state.cell_ids.len(), slots),
+            ("adhesion", state.adhesion.len(), slots),
         ] {
             ensure!(
                 got == want,
@@ -1229,8 +1404,11 @@ impl SimEngine {
         self.write_grid(fine_b, &state.fine_b);
         self.write_grid(med, &state.med);
         self.write_grid(coarse, &state.coarse);
+        self.write_buffer(&self.gpu.food, 0, bytemuck::cast_slice(&state.food));
         self.write_buffer(&self.gpu.cell_ids, 0, bytemuck::cast_slice(&state.cell_ids));
+        self.write_buffer(&self.gpu.adhesion, 0, bytemuck::cast_slice(&state.adhesion));
         self.flush();
+        self.rewind = Default::default();
         self.tick = state.tick;
         Ok(())
     }
@@ -1366,6 +1544,8 @@ impl SimEngine {
             0,
             bytemuck::cast_slice(&initial_hidden_ext(cfg, self.shape)),
         );
+        self.clear_food();
+        self.clear(&self.gpu.adhesion);
         let ids: Vec<u32> = (0..cfg.max_cells).map(|slot| fresh_cell_id(0, slot)).collect();
         self.write_buffer(&self.gpu.cell_ids, 0, bytemuck::cast_slice(&ids));
         let weight_words = self.shape.weight_words();
@@ -1380,7 +1560,8 @@ impl SimEngine {
             let mut word = 0;
             while word < weight_words {
                 let words = word..(word + batch).min(weight_words);
-                let rows = initial_weight_rows(cfg, weight_words, words.clone(), slots.clone());
+                let core = self.shape.core_weight_words();
+                let rows = initial_weight_rows(cfg, core, words.clone(), slots.clone());
                 self.write_buffer(
                     buffer,
                     u64::from(word) * row_bytes,
@@ -1401,8 +1582,8 @@ impl SimEngine {
             live_count: cfg.initial_pop,
             free_count: cfg.max_cells - cfg.initial_pop,
             pop_ema: cfg.initial_pop as f32,
-            oasis_power_eff: cfg.oasis_power,
-            ambient_energy_eff: cfg.ambient_energy,
+            oasis_power_eff: if cfg.replace_energy { 0.0 } else { cfg.oasis_power },
+            ambient_energy_eff: if cfg.replace_energy { 0.0 } else { cfg.ambient_energy },
             ..SimStats::zeroed()
         };
         self.queue
@@ -1435,6 +1616,7 @@ impl SimEngine {
         }
         self.pipelines = Pipelines::build(&self.device, &self.layouts, &specialized)?;
         self.sources = sources;
+        self.rewind = Default::default();
         self.shader_hash = hash;
         tracing::info!(hash = %self.shader_hash, "compute shaders reloaded");
         Ok(())
@@ -1445,8 +1627,8 @@ impl SimEngine {
 // Deterministic initial state (CPU, pure functions of the config)
 // ================================================================================================
 
-/// Hash streams used while initializing; weight rows use the word index, which stays below
-/// 0x1000 for every supported network.
+/// Hash streams used while initializing; weight rows use `weight_stream(word)`, which never
+/// reaches these.
 const STREAM_POSITION: u32 = 0x2000;
 const STREAM_BODY: u32 = 0x2001;
 const STREAM_TRAITS: u32 = 0x2002;
@@ -1554,10 +1736,11 @@ fn initial_hidden_ext(cfg: &SimConfig, shape: RnnShape) -> Vec<u32> {
     ext
 }
 
-/// One packed weight word of founder genome `founder`, which has `genome_words` of them.
-fn initial_weight_word(cfg: &SimConfig, genome_words: u32, founder: u32, word: u32) -> u32 {
-    let mut w = init_rand(cfg, founder, word).map(|r| triangular(r) * cfg.init_weight_std);
-    if word == genome_words - 1 {
+/// One packed weight word of founder genome `founder`, whose core network has `core_words`; the
+/// division readout is the last of those.
+fn initial_weight_word(cfg: &SimConfig, core_words: u32, founder: u32, word: u32) -> u32 {
+    let mut w = init_rand(cfg, founder, rnn::weight_stream(word)).map(|r| triangular(r) * cfg.init_weight_std);
+    if word == core_words - 1 {
         w[3] += INIT_DIVIDE_BIAS;
     }
     pack4xi8(w.map(|v| (v * 127.0).round().clamp(-127.0, 127.0) as i8))
@@ -1566,7 +1749,7 @@ fn initial_weight_word(cfg: &SimConfig, genome_words: u32, founder: u32, word: u
 /// SoA rows `words` for `slots`; slots without an initial cell are zero.
 fn initial_weight_rows(
     cfg: &SimConfig,
-    genome_words: u32,
+    core_words: u32,
     words: std::ops::Range<u32>,
     slots: std::ops::Range<u32>,
 ) -> Vec<u32> {
@@ -1586,7 +1769,7 @@ fn initial_weight_rows(
             scope.spawn(move || {
                 for (row, word) in chunk.chunks_mut(row_len).zip(first..) {
                     for (out, slot) in row.iter_mut().zip(live.clone()) {
-                        *out = initial_weight_word(cfg, genome_words, founder_of(cfg, slot), word);
+                        *out = initial_weight_word(cfg, core_words, founder_of(cfg, slot), word);
                     }
                 }
             });
@@ -1598,6 +1781,9 @@ fn initial_weight_rows(
 /// `(E, D_fine, P_x, P_y)`: a gently rolling nutrient landscape, everything else empty.
 fn initial_fine_a(cfg: &SimConfig) -> Vec<[f32; 4]> {
     let n = cfg.grid_size;
+    if cfg.replace_energy {
+        return vec![[0.0; 4]; texels(n) as usize];
+    }
     let phase = init_unit(cfg, 0, STREAM_NUTRIENT);
     let wave =
         |i: u32, cycles: f32, phase: f32| (TAU * (cycles * i as f32 / n as f32 + phase)).sin();
@@ -1636,6 +1822,9 @@ mod tests {
         let bilinear = block(SHADERS[1].1, "BILINEAR");
         assert!(bilinear.is_some());
         assert_eq!(bilinear, block(SHADERS[2].1, "BILINEAR"));
+        let contact = block(SHADERS[7].1, "CONTACT");
+        assert!(contact.is_some());
+        assert_eq!(contact, block(SHADERS[2].1, "CONTACT"));
     }
 
     #[test]
@@ -1649,6 +1838,8 @@ mod tests {
                 let expected = match ty.name.as_deref() {
                     Some("SimUniforms") => UNIFORM_SIZE,
                     Some("Cell") => CELL_SIZE,
+                    Some("Contact") => CONTACT_SIZE,
+                    Some("Meal" | "Link") => 20,
                     Some("Stats" | "StatsRO" | "StatsAtomic") => STATS_SIZE,
                     _ => continue,
                 };
@@ -1724,16 +1915,138 @@ mod tests {
         }
     }
 
+    #[test]
+    fn adhesion_replay_is_bit_exact() {
+        let cfg = SimConfig {
+            adhesion: true,
+            ..small()
+        };
+        for gpu in gpus() {
+            let mut a = engine(&gpu, &cfg);
+            a.step(40);
+            let reference = a.compute_state_hash();
+            assert_eq!(a.read_stats().non_finite_count, 0);
+            assert!(a.download_state().adhesion.iter().any(|&v| v != 0));
+
+            let mut plain = engine(&gpu, &small());
+            plain.step(40);
+            assert_ne!(plain.core_state_hash(), a.core_state_hash());
+
+            // The contacts of a tick are scratch: nothing of them may be needed to continue.
+            let mut b = engine(&gpu, &cfg);
+            b.step(20);
+            let halfway = b.download_state();
+            let mut c = engine(&gpu, &small());
+            c.step(3);
+            c.upload_state(&halfway).unwrap();
+            c.update_config(cfg.clone());
+            c.step(20);
+            assert_eq!(c.compute_state_hash(), reference, "{}", gpu.info.name);
+        }
+    }
+
+    /// Pairs of cells that do nothing by themselves, each pair far from the others, `gap` cell
+    /// diameters apart and showing the given first adhesion value. Returns the gaps after `ticks`
+    /// and how far the middle of each pair has moved.
+    fn pair_gaps(gpu: &GpuContext, pairs: &[(f32, [f32; 2])], ticks: u32) -> Vec<(f32, f32)> {
+        let cfg = SimConfig {
+            adhesion: true,
+            adhesion_base: 0.5,
+            cost_basal: 0.0,
+            cost_age_factor: 0.0,
+            cost_adhesion: 0.0,
+            thermostat_gamma: 0.0,
+            ..small()
+        };
+        let mut sim = engine(gpu, &cfg);
+        let shape = sim.rnn_shape();
+        let mut state = sim.download_state();
+        let slots = state.cells.len();
+        let lo = slots.div_ceil(2);
+        state.cells.fill(Cell::default());
+        state.weights_lo.fill(0);
+        state.weights_hi.fill(0);
+        state.hidden_ext.fill(0);
+        state.adhesion.fill(0);
+        let dc = cfg.cell_diameter_texels;
+        let middle = |pair: usize| [20.0 + 12.0 * pair as f32, 30.25];
+        for (pair, &(gap, shown)) in pairs.iter().enumerate() {
+            for side in 0..2 {
+                let slot = pair * 2 + side;
+                let x = middle(pair)[0] + (side as f32 - 0.5) * gap * dc;
+                state.cells[slot] = Cell {
+                    pos: [x, middle(pair)[1]],
+                    polarity: [1.0, 0.0],
+                    energy: 1.0,
+                    flags_color: pack_flags_color(0.5, 0.5, 0.5, true),
+                    traits_packed: [pack2x16snorm(0.0, 0.0), pack2x16snorm(1.0, 0.0)],
+                    ..Cell::default()
+                };
+                // The readout is tanh(4 w / 127).
+                let value = shown[side];
+                let weight = (value.atanh() / 4.0 * 127.0).round() as i8;
+                let word = shape.weight_words() as usize - 1;
+                state.weights_lo[word * lo + slot] = pack4xi8([weight, 0, 0, 0]);
+                state.adhesion[slot] = pack4xi8([(value * 127.0).round() as i8, 0, 0, 0]);
+            }
+        }
+        state.stats.live_count = 2 * pairs.len() as u32;
+        state.stats.free_count = (slots - 2 * pairs.len()) as u32;
+        sim.upload_state(&state).unwrap();
+        sim.step(ticks);
+        let state = sim.download_state();
+        assert_eq!(sim.read_stats().live_count, 2 * pairs.len() as u32);
+        (0..pairs.len())
+            .map(|pair| {
+                let (a, b) = (state.cells[pair * 2].pos, state.cells[pair * 2 + 1].pos);
+                let gap = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt() / dc;
+                let drift = (0.5 * (a[0] + b[0]) - middle(pair)[0])
+                    .abs()
+                    .max((0.5 * (a[1] + b[1]) - middle(pair)[1]).abs());
+                (gap, drift / dc)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn touching_cells_bond_and_keep_their_distance() {
+        let alike = [0.0, 0.0];
+        let unlike = [0.9, -0.9]; // affinity 0.5 - 0.81
+        let pairs = [
+            (1.25, alike),  // within reach: pulled together
+            (0.55, alike),  // overlapping: pushed apart
+            (1.80, alike),  // out of reach: left alone
+            (1.20, unlike), // within reach, repelling
+        ];
+        for gpu in gpus() {
+            let name = &gpu.info.name;
+            let early = pair_gaps(&gpu, &pairs, 2);
+            assert!(early[0].0 < 1.25 && early[1].0 > 0.55 && early[3].0 > 1.20, "{name} {early:?}");
+            let gaps = pair_gaps(&gpu, &pairs, 150);
+            assert!((gaps[0].0 - 1.0).abs() < 0.03, "{name} {gaps:?}");
+            assert!((gaps[1].0 - 1.0).abs() < 0.03, "{name} {gaps:?}");
+            assert!((gaps[2].0 - 1.8).abs() < 1e-3, "{name} {gaps:?}");
+            assert!(gaps[3].0 > 1.45, "{name} {gaps:?}");
+            // What one cell does to the other, the other does to it.
+            for (_, drift) in &gaps {
+                assert!(*drift < 1e-3, "{name} {gaps:?}");
+            }
+        }
+    }
+
     /// State hashes of the 8-neuron engine after 150 ticks of `small()` and 60 ticks of the clonal
     /// preset, so that unintended changes to the dynamics do not go unnoticed. Floating-point results are only comparable on the same GPU and driver,
     /// so other machines skip this; after a driver update, regenerate them from a known-good commit.
+    ///
+    /// The references predate contact adhesion and hash the state as it was then
+    /// ([`SimEngine::core_state_hash`]): with adhesion off, worlds run exactly as they did.
     #[test]
     fn default_network_reproduces_the_reference_worlds() {
         for gpu in gpus() {
             let run = |cfg: SimConfig, ticks| {
                 let mut sim = engine(&gpu, &cfg);
                 sim.step(ticks);
-                blake3::Hash::from_bytes(sim.compute_state_hash())
+                blake3::Hash::from_bytes(sim.core_state_hash())
                     .to_hex()
                     .to_string()
             };
@@ -2203,6 +2516,331 @@ mod tests {
                 "lone cells in void should starve under strict quorum, got {}",
                 vs.live_count
             );
+        }
+    }
+
+    #[test]
+    fn feeding_oasis_schedule_is_seeded_and_staggered() {
+        use crate::config::FoodSpawn;
+        let mut cfg = SimConfig {
+            food_particles: true,
+            food_spawn: FoodSpawn::Fixed,
+            food_oasis_count: 2,
+            food_oasis_lifetime: 100,
+            food_oasis_speed: 0.25,
+            ..small()
+        };
+        let spots = |cfg: &SimConfig, tick| SimUniforms::from_config(cfg, tick).food_oases;
+        let start = spots(&cfg, 0);
+        assert_eq!(start, spots(&cfg, 1000));
+        cfg.food_spawn = FoodSpawn::Moving;
+        assert_eq!(start, spots(&cfg, 0));
+        let moved = spots(&cfg, 20);
+        for i in 0..2 {
+            let delta = |j: usize| {
+                let d = (moved[i][j] - start[i][j]).abs();
+                d.min(cfg.grid_size as f32 - d)
+            };
+            assert!((delta(0).hypot(delta(1)) - 5.0).abs() < 0.001);
+        }
+        cfg.food_spawn = FoodSpawn::Relocating;
+        let fading = spots(&cfg, 49);
+        assert_eq!(fading[0], start[0]);
+        assert!(fading[1][3] < start[1][3] * 0.01);
+        let fresh = spots(&cfg, 50);
+        assert_eq!(fresh[0], start[0]);
+        assert_ne!(&fresh[1][..2], &start[1][..2]);
+        assert_eq!(fresh[1][3], start[1][3]);
+        assert_eq!(fresh, spots(&cfg, 50));
+    }
+
+    #[test]
+    fn feeding_background_is_independent_of_oasis_strength_and_ignored_in_uniform_mode() {
+        use crate::config::FoodSpawn;
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                initial_pop: 0,
+                food_particles: true,
+                food_spawn_rate: 0.002,
+                food_background_rate: 0.0,
+                ..small()
+            };
+            let mut sim = engine(&gpu, &cfg);
+            sim.step(1);
+            let reference = sim.download_state().food;
+            assert!(reference.iter().any(|&word| word != 0));
+            for mode in [FoodSpawn::Uniform, FoodSpawn::Fixed, FoodSpawn::Moving, FoodSpawn::Relocating] {
+                sim.reset(SimConfig {
+                    food_spawn: mode,
+                    food_spawn_rate: if mode == FoodSpawn::Uniform { cfg.food_spawn_rate } else { 0.0 },
+                    food_background_rate: cfg.food_spawn_rate,
+                    ..cfg.clone()
+                }).unwrap();
+                sim.step(1);
+                assert_eq!(sim.download_state().food, reference, "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn feeding_oases_spawn_only_inside_wrapped_discs() {
+        use crate::config::FoodSpawn;
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                initial_pop: 0,
+                food_particles: true,
+                food_spawn: FoodSpawn::Fixed,
+                food_oasis_count: 1,
+                food_oasis_radius: 15.0,
+                food_background_rate: 0.0,
+                food_spawn_rate: 0.01,
+                ..small()
+            };
+            let g = cfg.grid_size as f32;
+            let mut sim = engine(&gpu, &cfg);
+            for mode in [FoodSpawn::Fixed, FoodSpawn::Moving, FoodSpawn::Relocating] {
+                let config = SimConfig { food_spawn: mode, ..cfg.clone() };
+                sim.reset(config.clone()).unwrap();
+                sim.set_tick(1200);
+                let [x, y, inv_r2, _] = SimUniforms::from_config(&config, 1200).food_oases[0];
+                sim.step(1);
+                let mut count = 0;
+                for (i, &word) in sim.download_state().food.iter().enumerate() {
+                    if word == 0 { continue; }
+                    count += 1;
+                    let delta = |bin: usize, offset: i8, centre: f32| {
+                        let d = bin as f32 + 0.5 + offset as f32 / 256.0 - centre;
+                        d - g * (d / g).round()
+                    };
+                    let dx = delta(i % g as usize, (word >> 16) as i8, x);
+                    let dy = delta(i / g as usize, (word >> 24) as i8, y);
+                    assert!(dx.hypot(dy) <= inv_r2.sqrt().recip() + 0.01);
+                }
+                assert!(count > 50, "{mode:?} produced only {count} pellets");
+            }
+        }
+    }
+
+    #[test]
+    fn feeding_replaces_existing_nutrients_and_recycling() {
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                food_particles: true,
+                food_spawn_rate: 0.0,
+                num_oases: 4,
+                initial_pop: 2,
+                cost_basal: 0.01,
+                cost_move: 0.0,
+                cost_emit: 0.0,
+                affinity_bias: -1.0,
+                divide_threshold: 10.0,
+                ..small()
+            };
+            let mut sim = engine(&gpu, &cfg);
+            let mut state = sim.download_state();
+            state.food[0] = 512;
+            state.food[30] = 512;
+            state.cells[0].pos = [0.5, 0.5];
+            state.cells[0].energy = 1.0;
+            state.cells[0].age = 0.0; // exactly 0.01 basal cost
+            state.cells[1].energy = 0.001; // lysis on the first tick
+            assert!(state.fine_a.iter().all(|v| v[0] > 0.0));
+            sim.upload_state(&state).unwrap();
+            let replace = SimConfig { replace_energy: true, ..cfg.clone() };
+            sim.update_config(replace.clone());
+            sim.step(1);
+            let after = sim.download_state();
+            assert!(after.fine_a.iter().all(|v| v[0] == 0.0));
+            assert_eq!(after.stats.pellets_eaten, 1);
+            assert_eq!(after.stats.deaths_this_tick, 1);
+            assert_eq!(after.stats.ambient_energy_eff, 0.0);
+            assert_eq!(after.stats.oasis_power_eff, 0.0);
+            assert!((after.cells[0].energy - 1.49).abs() < 1e-5);
+            sim.step(3);
+            assert!(sim.download_state().fine_a.iter().all(|v| v[0] == 0.0));
+            sim.update_config(cfg);
+            sim.step(2);
+            assert!(sim.download_state().fine_a.iter().all(|v| v[0] > 0.0));
+            sim.reset(replace).unwrap();
+            assert!(sim.download_state().fine_a.iter().all(|v| v[0] == 0.0));
+        }
+    }
+
+    #[test]
+    fn feeding_motion_wraps_and_resolves_competing_moves() {
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                initial_pop: 0,
+                grid_size: 64,
+                max_cells: 1024,
+                target_pop: 1,
+                food_particles: true,
+                food_spawn_rate: 0.0,
+                ..SimConfig::search_default()
+            };
+            let mut sim = engine(&gpu, &cfg);
+            let mut state = sim.download_state();
+            // The adjacent pellets straddle the world seam and should drift apart.
+            state.food[0] = 512;
+            state.food[63] = 512;
+            // Pairs push their inner pellets towards the same empty slot (11).
+            let pellet = |x: i8| 512u32 | ((x as u8 as u32) << 16);
+            state.food[9] = pellet(127);
+            state.food[10] = pellet(127);
+            state.food[12] = pellet(-127);
+            state.food[13] = pellet(-127);
+            sim.upload_state(&state).unwrap();
+            sim.step(1);
+            let after = sim.download_state();
+            let dx = |i: usize| (after.food[i] >> 16) as i8;
+            assert!(dx(0) > 0 && dx(63) < 0);
+            assert_ne!(after.food[11], 0);
+            assert_eq!(after.food.iter().filter(|&&w| w != 0).count(), 6);
+            assert_eq!(after.food.iter().map(|w| w & 1023).sum::<u32>(), 6 * 508);
+            sim.step(127);
+            assert!(sim.download_state().food.iter().all(|&w| w == 0));
+        }
+    }
+
+    #[test]
+    fn feeding_energy_is_fixed_at_spawn_and_debited_on_decay() {
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                grid_size: 64,
+                max_cells: 1024,
+                initial_pop: 1,
+                target_pop: 1,
+                food_particles: true,
+                food_spawn_rate: 1.0,
+                food_energy: 2.0,
+                uptake_max: 0.0,
+                cost_basal: 0.0,
+                cost_move: 0.0,
+                cost_emit: 0.0,
+                divide_threshold: 10.0,
+                ..SimConfig::search_default()
+            };
+            let mut sim = engine(&gpu, &cfg);
+            sim.step(1);
+            let mut state = sim.download_state();
+            let spawned = state.food[0];
+            assert_eq!((spawned >> 10) & 63, 20);
+            state.food.fill(0);
+            state.food[0] = spawned;
+            state.cells[0].pos = [32.0, 32.0];
+            sim.update_config(SimConfig { food_spawn_rate: 0.0, food_energy: 0.1, ..cfg });
+            sim.upload_state(&state).unwrap();
+            sim.step(64);
+            let mut half = sim.download_state();
+            half.cells[0].pos = [0.5, 0.5];
+            half.cells[0].energy = 1.0;
+            sim.upload_state(&half).unwrap();
+            sim.step(1);
+            let after = sim.download_state();
+            assert_eq!(after.stats.pellets_eaten, 1);
+            assert_eq!(after.cells[0].energy, 2.0);
+        }
+    }
+
+    #[test]
+    fn feeding_resolves_contacts_once_across_the_seam() {
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                initial_pop: 5,
+                grid_size: 64,
+                max_cells: 1024,
+                target_pop: 5,
+                predation: true,
+                predation_efficiency: 0.5,
+                food_particles: true,
+                food_spawn_rate: 0.0,
+                uptake_max: 0.0,
+                cost_basal: 0.0,
+                cost_emit: 0.0,
+                cost_move: 0.0,
+                divide_threshold: 10.0,
+                ..SimConfig::search_default()
+            };
+            let mut sim = engine(&gpu, &cfg);
+            let mut state = sim.download_state();
+            // The strongest of two hunters gets both the pellet and the prey.
+            // A smaller sibling is protected, and the prey cannot eat its own target.
+            for (i, (x, e, family)) in [
+                (0.25, 3.0, 1), (0.4, 2.5, 1), (63.55, 1.0, 2),
+                (0.7, 0.5, 1), (62.7, 0.5, 3),
+            ].into_iter().enumerate() {
+                state.cells[i].pos = [x, 0.5];
+                state.cells[i].energy = e;
+                state.cells[i].lineage_id = family;
+            }
+            state.food[0] = 512;
+            state.food[32] = 512;
+            sim.upload_state(&state).unwrap();
+            sim.step(1);
+            let after = sim.download_state();
+            assert_eq!(after.stats.pellets_eaten, 1);
+            assert_eq!(after.stats.kills_this_tick, 1);
+            assert_eq!(after.stats.deaths_this_tick, 1);
+            assert_eq!(after.stats.live_count, 4);
+            assert_eq!(after.food[0], 0);
+            assert_eq!(after.food[32], 508);
+            assert_eq!(after.cells[0].energy, 4.0);
+            assert_eq!(after.cells[1].energy, 2.5);
+            assert_eq!(after.cells[2].flags_color & ALIVE_BIT, 0);
+
+            sim.update_config(SimConfig { predation: false, ..cfg.clone() });
+            sim.upload_state(&state).unwrap();
+            sim.step(1);
+            let grazing = sim.download_state();
+            assert_eq!(grazing.stats.kills_this_tick, 0);
+            assert_eq!(grazing.cells[0].energy, 3.5);
+            sim.update_config(SimConfig { food_particles: false, ..cfg });
+            assert!(sim.download_state().food.iter().all(|&e| e == 0));
+            sim.step(1);
+            assert!(sim.read_stats().kills_this_tick > 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn feeding_throughput() {
+        for gpu in gpus().into_iter().take(1) {
+            for (food_particles, predation) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut sim = engine(&gpu, &SimConfig {
+                    food_particles, predation, ..SimConfig::clonal_butterfly_512()
+                });
+                sim.step(250);
+                sim.read_stats();
+                let start = std::time::Instant::now();
+                sim.step(1000);
+                let stats = sim.read_stats();
+                let rate = 1000.0 / start.elapsed().as_secs_f32();
+                assert_eq!(stats.non_finite_count, 0);
+                let pellets = sim.download_state().food.iter().filter(|&&e| e > 0).count();
+                println!("{} food={food_particles} predation={predation} {rate:.0} ticks/s live={} kills={} eaten={} pellets={pellets}",
+                    gpu.info.name, stats.live_count, stats.kills_this_tick, stats.pellets_eaten);
+            }
+        }
+    }
+
+    /// First GPU only: `cargo test --release -p sim-core --lib adhesion_throughput -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn adhesion_throughput() {
+        for gpu in gpus().into_iter().take(1) {
+            for adhesion in [false, true] {
+                let mut sim = engine(&gpu, &SimConfig {
+                    adhesion, ..SimConfig::clonal_butterfly_512()
+                });
+                sim.step(2000);
+                sim.read_stats();
+                let start = std::time::Instant::now();
+                sim.step(1000);
+                let stats = sim.read_stats();
+                let rate = 1000.0 / start.elapsed().as_secs_f32();
+                assert_eq!(stats.non_finite_count, 0);
+                println!("{} adhesion={adhesion} {rate:.0} ticks/s live={}", gpu.info.name, stats.live_count);
+            }
         }
     }
 

@@ -52,6 +52,7 @@ struct FrameUniforms {
 @group(0) @binding(2) var macro_hdr_tex: texture_2d<f32>;
 @group(0) @binding(3) var voronoi_hdr_tex: texture_2d<f32>;
 @group(0) @binding(4) var contour_tex: texture_2d<f32>; // holds the heatmap while it is on
+@group(0) @binding(6) var<storage, read> food: array<u32>;
 @group(0) @binding(5) var bloom_tex: texture_2d<f32>;
 
 const MODE_BRIGHTFIELD: u32 = 2u;
@@ -95,7 +96,32 @@ const FIELD_CELL_SATURATION: f32 = 0.35;
 
 // Display-linear colour of one internal pixel.
 fn shade(pixel: vec2<i32>) -> vec3<f32> {
-    let picture = shade_cells(pixel);
+    var picture = shade_cells(pixel);
+    if (arrayLength(&food) > 1u) {
+        let scale = u.world_size / (min(u.viewport.x, u.viewport.y) * max(u.zoom, 1e-3));
+        let world = u.cam + (vec2<f32>(pixel) + 0.5 - 0.5 * u.viewport) * scale;
+        // A pellet can straddle a texel edge. Check the nearest four centres, wrapping
+        // their indices but measuring distance in the local, unwrapped coordinates.
+        let base = vec2<i32>(floor(world - 0.5));
+        let n = i32(u.grid_size);
+        let edge = clamp(0.5 * scale * u.px_scale, 0.01, 0.26);
+        var opacity = 0.0;
+        for (var y = 0; y <= 1; y++) {
+            for (var x = 0; x <= 1; x++) {
+                let bin = base + vec2<i32>(x, y);
+                let wrapped = ((bin % n) + n) % n;
+                let word = food[u32(wrapped.y * n + wrapped.x)];
+                if (word == 0u) { continue; }
+                let offset = unpack4x8snorm(word).zw * (127.0 / 256.0);
+                let r = length(world - vec2<f32>(bin) - 0.5 - offset);
+                let disc = 1.0 - smoothstep(0.20 - edge, 0.20 + edge, r);
+                let life = f32(word & 1023u) / 512.0;
+                opacity = max(opacity, disc * (0.25 + 0.38 * life));
+            }
+        }
+        let grey = select(0.115, 0.46, u.render_mode == MODE_BRIGHTFIELD);
+        picture = mix(picture, vec3<f32>(grey), opacity);
+    }
     if (u.field_view == 0u) {
         return picture;
     }

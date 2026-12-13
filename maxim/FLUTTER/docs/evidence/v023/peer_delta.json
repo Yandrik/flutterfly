@@ -1,0 +1,100 @@
+{
+  "old_archive_sha256": "efdc29e053746ea142caf5134d214e064d36f947a9acaeb35fb779c26579a09c",
+  "new_archive_sha256": "692d9af2fe6fd59154b60cb1de12144570d32fef0a31f53301ad57410ff958b9",
+  "added": [
+    "yannik/dashboard/src/genomes.ts",
+    "yannik/dashboard/src/viewer.ts",
+    "yannik_singlecell/dashboard/src/viewer.ts"
+  ],
+  "removed": [],
+  "changed": [
+    "yannik/README.md",
+    "yannik/crates/sim-core/shaders/cell_sense_rnn.wgsl",
+    "yannik/crates/sim-core/shaders/cell_uptake_demand.wgsl",
+    "yannik/crates/sim-core/src/checkpoint.rs",
+    "yannik/crates/sim-core/src/config.rs",
+    "yannik/crates/sim-core/src/engine.rs",
+    "yannik/crates/sim-core/src/genome.rs",
+    "yannik/crates/sim-core/src/layout.rs",
+    "yannik/crates/sim-core/src/rnn.rs",
+    "yannik/crates/sim-server/src/main.rs",
+    "yannik/crates/sim-server/src/protocol.rs",
+    "yannik/crates/sim-server/src/synthetic.rs",
+    "yannik/crates/sim-server/src/video.rs",
+    "yannik/crates/sim-server/src/worker.rs",
+    "yannik/crates/sim-viewer/src/main.rs",
+    "yannik/dashboard/src/atlas-panel.ts",
+    "yannik/dashboard/src/atlas.css",
+    "yannik/dashboard/src/drawer.ts",
+    "yannik/dashboard/src/inspector.ts",
+    "yannik/dashboard/src/main.ts",
+    "yannik/dashboard/src/protocol.ts",
+    "yannik/dashboard/src/style.css",
+    "yannik/evaluator/README.md",
+    "yannik/evaluator/src/flutterfly_eval/archive.py",
+    "yannik/evaluator/src/flutterfly_eval/cli.py",
+    "yannik/evaluator/src/flutterfly_eval/roi.py",
+    "yannik/evaluator/src/flutterfly_eval/scoring.py",
+    "yannik/evaluator/src/flutterfly_eval/search_space.py",
+    "yannik/evaluator/src/flutterfly_eval/sim.py",
+    "yannik/evaluator/src/flutterfly_eval/sweep.py",
+    "yannik/evaluator/tests/test_archive.py",
+    "yannik/evaluator/tests/test_sweep.py",
+    "yannik/launch_args.sh",
+    "yannik/run_eval.sh",
+    "yannik/start_flutterfly.cmd",
+    "yannik/start_flutterfly.sh",
+    "yannik_singlecell/crates/sim-core/src/checkpoint.rs",
+    "yannik_singlecell/crates/sim-server/src/main.rs",
+    "yannik_singlecell/crates/sim-server/src/video.rs",
+    "yannik_singlecell/dashboard/src/atlas-panel.ts",
+    "yannik_singlecell/dashboard/src/atlas.css",
+    "yannik_singlecell/evaluator/README.md",
+    "yannik_singlecell/evaluator/src/flutterfly_eval/archive.py",
+    "yannik_singlecell/evaluator/src/flutterfly_eval/embedder.py",
+    "yannik_singlecell/evaluator/src/flutterfly_eval/roi.py",
+    "yannik_singlecell/evaluator/src/flutterfly_eval/scoring.py",
+    "yannik_singlecell/evaluator/src/flutterfly_eval/sim.py",
+    "yannik_singlecell/evaluator/src/flutterfly_eval/sweep.py",
+    "yannik_singlecell/evaluator/tests/test_archive.py",
+    "yannik_singlecell/run_eval.sh"
+  ],
+  "unchanged_count": 149,
+  "peer_render_shaders": {
+    "macro_lod.wgsl": {
+      "development_changed_since_previous": false,
+      "private_changed_since_previous": false,
+      "development_equals_private": true,
+      "development_sha256": "64c6d81d230241a8fb33fbe013662082283213ac877c1dc639889301cd50dcad",
+      "private_sha256": "64c6d81d230241a8fb33fbe013662082283213ac877c1dc639889301cd50dcad"
+    },
+    "voronoi_splat.wgsl": {
+      "development_changed_since_previous": false,
+      "private_changed_since_previous": false,
+      "development_equals_private": true,
+      "development_sha256": "322f6681fd6b6d8da29bc1fce048610a05962ec13cf07d72203951522d89c82d",
+      "private_sha256": "322f6681fd6b6d8da29bc1fce048610a05962ec13cf07d72203951522d89c82d"
+    },
+    "voronoi_shade.wgsl": {
+      "development_changed_since_previous": false,
+      "private_changed_since_previous": false,
+      "development_equals_private": false,
+      "development_sha256": "027185c49de0fee51bb52354a9135e227319351f7ffc7cada1587abfeecc8c8f",
+      "private_sha256": "1c0203920dfd0ae24293d5914fa423dee39643a6b750d182bb9dd941793a1950"
+    },
+    "composite.wgsl": {
+      "development_changed_since_previous": false,
+      "private_changed_since_previous": false,
+      "development_equals_private": true,
+      "development_sha256": "2ddd8cdc0f9daf8b3bb9cac5dc9c10d667f7b4e5fcddb285f975ff925e2c607e",
+      "private_sha256": "2ddd8cdc0f9daf8b3bb9cac5dc9c10d667f7b4e5fcddb285f975ff925e2c607e"
+    },
+    "bloom.wgsl": {
+      "development_changed_since_previous": false,
+      "private_changed_since_previous": false,
+      "development_equals_private": true,
+      "development_sha256": "737e75ea0758b700664f4a01395f9240b1878089e0cd9c409a4ea8b993077975",
+      "private_sha256": "737e75ea0758b700664f4a01395f9240b1878089e0cd9c409a4ea8b993077975"
+    }
+  }
+}

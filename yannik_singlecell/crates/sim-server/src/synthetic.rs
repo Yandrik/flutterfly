@@ -363,7 +363,9 @@ fn upload_synthetic_cells(engine: &mut SimEngine, live_cells: &[Cell], tick: u32
         fine_b: vec![[0.0; 4]; g * g],
         med: vec![[0.0; 4]; m * m],
         coarse: vec![[0.0; 4]; c * c],
+        food: vec![0; g * g],
         cell_ids: (0..cfg.max_cells).map(|slot| fresh_cell_id(tick, slot)).collect(),
+        adhesion: vec![0; slots],
     };
     engine.upload_state(&state)?;
     Ok(())
