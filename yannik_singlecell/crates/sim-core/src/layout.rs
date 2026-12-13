@@ -100,11 +100,21 @@ pub struct SimStats {
     pub oasis_power_eff: f32,
     /// GPU-resident effective ambient energy after thermostat scaling.
     pub ambient_energy_eff: f32,
-    /// Padding to 16-byte alignment.
-    pub _pad1: u32,
+    /// Deaths caused by predation this tick.
+    pub kills_this_tick: u32,
+    /// Pellets eaten on this tick. Only particle checkpoints store this final word.
+    pub pellets_eaten: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<SimStats>() == 48);
+const _: () = assert!(std::mem::size_of::<SimStats>() == 52);
+
+impl SimStats {
+    /// Preserve the v1–v3 layout and reference hashes when particles are off.
+    pub(crate) fn checkpoint_bytes(&self, particles: bool) -> &[u8] {
+        let bytes = bytemuck::bytes_of(self);
+        if particles { bytes } else { &bytes[..std::mem::offset_of!(Self, pellets_eaten)] }
+    }
+}
 
 impl SimStats {
     /// Divisions that failed this tick because every slot was taken.
@@ -231,11 +241,11 @@ pub struct SimUniforms {
     pub num_scan_blocks: u32,
     pub num_super_blocks: u32,
 
-    // vec4 #17: quorum & reserved padding
+    // vec4 #17: quorum and feeding (negative spawn rate or zero ratio disables the mechanic)
     pub quorum_km: f32,
-    pub _pad_u0: f32,
-    pub _pad_u1: f32,
-    pub _pad_u2: f32,
+    pub food_spawn_rate: f32,
+    pub predation_ratio: f32,
+    pub predation_efficiency: f32,
 }
 
 const _: () = assert!(std::mem::size_of::<SimUniforms>() == 18 * 16);
@@ -335,9 +345,9 @@ impl SimUniforms {
             num_super_blocks,
 
             quorum_km: cfg.quorum_km,
-            _pad_u0: 0.0,
-            _pad_u1: 0.0,
-            _pad_u2: 0.0,
+            food_spawn_rate: if cfg.food_particles { cfg.food_spawn_rate } else { -1.0 },
+            predation_ratio: if cfg.predation { cfg.predation_ratio } else { 0.0 },
+            predation_efficiency: cfg.predation_efficiency,
         }
     }
 }

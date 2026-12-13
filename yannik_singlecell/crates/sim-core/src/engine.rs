@@ -3,6 +3,7 @@
 //! One tick is recorded as a single compute pass:
 //!
 //! 1. `field_step`          separable 5x5 blur, decay, thermostat-scaled ambient & oases (`[0]->[1]->[0]`, coarse `[0]->[1]`)
+//!    Optional feeding resolves contact and energy transfers before nutrient demand.
 //! 2. `cell_uptake_demand`  cells -> fixed-point demand / density / momentum (reads `E` from `[0]`)
 //! 3. `prepare_fine/med`    zero-lag instantaneous `D_fine` & `D_med` + extra med blur (`[0] + accum -> [1]`)
 //! 4. `cell_sense_rnn`      sense (`[1]`), quorum-metabolise, think, move, emit, flag deaths & births
@@ -11,7 +12,7 @@
 //! 7. `lifecycle_apply`     daughters only, dispatched indirectly
 //!
 //! Grid side `[0]` is therefore always the authoritative post-tick state, and the complete
-//! simulation state is `{tick, cells, weights, hidden_ext, grids[0], stats, cell_ids}`.
+//! simulation state is `{tick, cells, weights, hidden_ext, grids[0], stats, cell_ids, food}`.
 
 mod rewind;
 
@@ -62,6 +63,7 @@ const INIT_DIVIDE_BIAS: f32 = 0.3;
 /// Zero-copy GPU buffer & texture handles owned by `SimEngine` and read by `SimRenderer` / checkpoints.
 pub struct SimResources<'a> {
     pub config: &'a SimConfig,
+    pub food_buffer: &'a wgpu::Buffer,
     pub cells_buffer: &'a wgpu::Buffer,
     pub fine_a_view: &'a wgpu::TextureView,
     pub fine_b_view: &'a wgpu::TextureView,
@@ -107,15 +109,17 @@ pub struct EngineState {
     pub coarse: Vec<[f32; 4]>,
     /// Stable random identity per slot, see [`fresh_cell_id`].
     pub cell_ids: Vec<u32>,
+    /// Remaining pellet energy in units of 1/1024, one per fine texel.
+    pub food: Vec<u32>,
 }
 
 // ================================================================================================
 // Shaders & pipelines
 // ================================================================================================
 
-const SHADER_COUNT: usize = 6;
+const SHADER_COUNT: usize = 7;
 
-/// File name and embedded default source of every compute shader, in pass order.
+/// File name and embedded default source of every compute shader.
 const SHADERS: [(&str, &str); SHADER_COUNT] = [
     (
         "field_step.wgsl",
@@ -141,12 +145,14 @@ const SHADERS: [(&str, &str); SHADER_COUNT] = [
         "lifecycle_apply.wgsl",
         include_str!("../shaders/lifecycle_apply.wgsl"),
     ),
+    ("feeding.wgsl", include_str!("../shaders/feeding.wgsl")),
 ];
 
 type ShaderSources = [String; SHADER_COUNT];
 
 struct Layouts {
     field: wgpu::BindGroupLayout,
+    feeding: wgpu::BindGroupLayout,
     demand: wgpu::BindGroupLayout,
     sense: wgpu::BindGroupLayout,
     resolve: wgpu::BindGroupLayout,
@@ -190,6 +196,7 @@ impl Layouts {
                 "field_step",
                 &[Uniform, Tex, Tex, Tex, Tex, Out, Out, Out, Out, Ro],
             ),
+            feeding: make("feeding", &[Uniform, Rw, Ro, Rw, Rw, Rw, Rw, Rw]),
             demand: make("cell_uptake_demand", &[Uniform, Ro, Tex, Rw, Rw, Rw]),
             sense: make(
                 "cell_sense_rnn",
@@ -247,6 +254,7 @@ struct Pipelines {
     step_med_x: wgpu::ComputePipeline,
     step_med: wgpu::ComputePipeline,
     step_coarse: wgpu::ComputePipeline,
+    feeding: [wgpu::ComputePipeline; 5],
     demand: wgpu::ComputePipeline,
     prepare_fine: wgpu::ComputePipeline,
     prepare_med: wgpu::ComputePipeline,
@@ -273,7 +281,7 @@ impl Pipelines {
                     .with_context(|| format!("{name} failed to compile"))?,
             );
         }
-        let [field, demand, sense, resolve, scan, apply] = &modules[..] else {
+        let [field, demand, sense, resolve, scan, apply, feeding] = &modules[..] else {
             unreachable!("one module per shader")
         };
 
@@ -299,6 +307,8 @@ impl Pipelines {
                 step_med_x: make(&layouts.field, field, "step_med_x"),
                 step_med: make(&layouts.field, field, "step_med"),
                 step_coarse: make(&layouts.field, field, "step_coarse"),
+                feeding: ["index_cells", "hunt", "graze", "settle", "apply_meals"]
+                    .map(|entry| make(&layouts.feeding, feeding, entry)),
                 demand: make(&layouts.demand, demand, "main"),
                 prepare_fine: make(&layouts.resolve, resolve, "prepare_fine"),
                 prepare_med: make(&layouts.resolve, resolve, "prepare_med"),
@@ -430,6 +440,7 @@ impl GridSet {
 struct BindGroups {
     field_01: wgpu::BindGroup,
     field_10: wgpu::BindGroup,
+    feeding: wgpu::BindGroup,
     demand: wgpu::BindGroup,
     prepare_01: wgpu::BindGroup,
     /// One per weight shard (`lo`, `hi`).
@@ -446,8 +457,10 @@ struct GpuState {
     weights_hi: wgpu::Buffer,
     /// Activations beyond the eight in `Cell`; a placeholder for the smallest network.
     hidden_ext: wgpu::Buffer,
-    /// Stable identity of the cell in each slot; only births read or write it.
+    /// Stable identity of the cell in each slot; also breaks ties during feeding.
     cell_ids: wgpu::Buffer,
+    food: wgpu::Buffer,
+    heads: wgpu::Buffer,
     stats: wgpu::Buffer,
     indirect: wgpu::Buffer,
     accum: [wgpu::Buffer; 3],
@@ -529,6 +542,9 @@ impl GpuState {
         // Bindings cannot be empty.
         let hidden_ext_size = (slots * u64::from(shape.hidden_ext_words()) * 4).max(4);
         let hidden_ext = buffer("hidden_ext", hidden_ext_size, state);
+        let food = buffer("food", texels(g) * 4, state);
+        let heads = buffer("contact grid", texels(g) * 4, scratch);
+        let meals = buffer("contact links and meals", slots * 12, scratch);
         let cell_ids = buffer("cell_ids", slots * 4, state);
         let stats = buffer("stats", STATS_SIZE, state);
         let indirect = buffer(
@@ -607,6 +623,20 @@ impl GpuState {
                 "field_step_10",
                 &layouts.field,
                 &[&[buf(&uniforms)], &t1[..], &t0[..], &[buf(&stats)]].concat(),
+            ),
+            feeding: bind(
+                "feeding",
+                &layouts.feeding,
+                &[
+                    buf(&uniforms),
+                    buf(&cells),
+                    buf(&cell_ids),
+                    buf(&heads),
+                    buf(&meals),
+                    buf(&food),
+                    accum_fine.clone(),
+                    buf(&stats),
+                ],
             ),
             demand: bind(
                 "cell_uptake_demand",
@@ -690,6 +720,8 @@ impl GpuState {
             weights_hi,
             hidden_ext,
             cell_ids,
+            food,
+            heads,
             stats,
             indirect,
             accum,
@@ -823,6 +855,7 @@ impl SimEngine {
         } = &self.gpu.grids[0];
         SimResources {
             config: &self.config,
+            food_buffer: &self.gpu.food,
             cells_buffer: &self.gpu.cells,
             fine_a_view: &fine_a.view,
             fine_b_view: &fine_b.view,
@@ -856,6 +889,9 @@ impl SimEngine {
             tracing::warn!("network size changes need SimEngine::reset; keeping {}", self.shape);
             config.rnn_hidden = self.config.rnn_hidden;
             config.rnn_fan_in = self.config.rnn_fan_in;
+        }
+        if self.config.food_particles && !config.food_particles {
+            self.clear_food();
         }
         self.config = config;
     }
@@ -989,6 +1025,11 @@ impl SimEngine {
         for buffer in accum {
             encoder.clear_buffer(buffer, 0, None);
         }
+        let feeding = u.food_spawn_rate >= 0.0 || u.predation_ratio > 0.0;
+        if feeding {
+            encoder.clear_buffer(&self.gpu.heads, 0, None);
+        }
+        encoder.clear_buffer(stats, std::mem::offset_of!(SimStats, kills_this_tick) as u64, Some(8));
         let deaths = std::mem::offset_of!(SimStats, deaths_this_tick) as u64;
         let sums = std::mem::offset_of!(SimStats, speed_sum_fixed) as u64;
         encoder.clear_buffer(stats, deaths, Some(4));
@@ -1018,6 +1059,30 @@ impl SimEngine {
         {
             pass.set_pipeline(pipeline);
             pass.dispatch_workgroups(*n, *n, 1);
+        }
+
+        // Resolve contacts against one snapshot before dead cells can request nutrients.
+        if feeding {
+            let [index, hunt, graze, settle, apply] = &pipes.feeding;
+            let slots = u.max_cells.div_ceil(DEMAND_WORKGROUP);
+            pass.set_bind_group(0, &groups.feeding, &[]);
+            pass.set_pipeline(index);
+            pass.dispatch_workgroups(slots, 1, 1);
+            if u.predation_ratio > 0.0 {
+                pass.set_pipeline(hunt);
+                pass.dispatch_workgroups(slots, 1, 1);
+            }
+            if u.food_spawn_rate >= 0.0 {
+                pass.set_pipeline(graze);
+                let side = u.grid_size.div_ceil(8);
+                pass.dispatch_workgroups(side, side, 1);
+            }
+            if u.predation_ratio > 0.0 {
+                pass.set_pipeline(settle);
+                pass.dispatch_workgroups(slots, 1, 1);
+            }
+            pass.set_pipeline(apply);
+            pass.dispatch_workgroups(slots, 1, 1);
         }
 
         // 2: Cells scatter exact demand, density & momentum into fixed-point accumulators.
@@ -1126,8 +1191,9 @@ impl SimEngine {
     pub fn compute_state_hash(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&self.tick.to_le_bytes());
+        let stats = self.read_stats();
+        hasher.update(stats.checkpoint_bytes(self.config.food_particles));
         for buffer in [
-            &self.gpu.stats,
             &self.gpu.cells,
             &self.gpu.weights_lo,
             &self.gpu.weights_hi,
@@ -1148,7 +1214,17 @@ impl SimEngine {
         self.read_buffer(ids, 0, ids.size(), |bytes| {
             hasher.update(bytes);
         });
+        if self.config.food_particles {
+            let food = &self.gpu.food;
+            self.read_buffer(food, 0, food.size(), |bytes| { hasher.update(bytes); });
+        }
         *hasher.finalize().as_bytes()
+    }
+
+    fn clear_food(&self) {
+        let mut encoder = self.encoder("clear food");
+        encoder.clear_buffer(&self.gpu.food, 0, None);
+        self.queue.submit([encoder.finish()]);
     }
 
     /// The overflow activations, unless the network is small enough not to have any.
@@ -1178,6 +1254,7 @@ impl SimEngine {
             fine_b,
             med,
             coarse,
+            food: self.read_vec(&self.gpu.food),
             cell_ids: self.read_vec(&self.gpu.cell_ids),
         }
     }
@@ -1206,6 +1283,7 @@ impl SimEngine {
             ("fine_b", state.fine_b.len(), fine_b.texel_count()),
             ("med", state.med.len(), med.texel_count()),
             ("coarse", state.coarse.len(), coarse.texel_count()),
+            ("food", state.food.len(), fine_a.texel_count()),
             ("cell_ids", state.cell_ids.len(), slots),
         ] {
             ensure!(
@@ -1235,6 +1313,7 @@ impl SimEngine {
         self.write_grid(fine_b, &state.fine_b);
         self.write_grid(med, &state.med);
         self.write_grid(coarse, &state.coarse);
+        self.write_buffer(&self.gpu.food, 0, bytemuck::cast_slice(&state.food));
         self.write_buffer(&self.gpu.cell_ids, 0, bytemuck::cast_slice(&state.cell_ids));
         self.flush();
         self.rewind = Default::default();
@@ -1373,6 +1452,7 @@ impl SimEngine {
             0,
             bytemuck::cast_slice(&initial_hidden_ext(cfg, self.shape)),
         );
+        self.clear_food();
         let ids: Vec<u32> = (0..cfg.max_cells).map(|slot| fresh_cell_id(0, slot)).collect();
         self.write_buffer(&self.gpu.cell_ids, 0, bytemuck::cast_slice(&ids));
         let weight_words = self.shape.weight_words();
@@ -2211,6 +2291,87 @@ mod tests {
                 "lone cells in void should starve under strict quorum, got {}",
                 vs.live_count
             );
+        }
+    }
+
+    #[test]
+    fn feeding_resolves_contacts_once_across_the_seam() {
+        for gpu in gpus() {
+            let cfg = SimConfig {
+                initial_pop: 5,
+                grid_size: 64,
+                max_cells: 1024,
+                target_pop: 5,
+                predation: true,
+                predation_efficiency: 0.5,
+                food_particles: true,
+                food_spawn_rate: 0.0,
+                uptake_max: 0.0,
+                cost_basal: 0.0,
+                cost_emit: 0.0,
+                cost_move: 0.0,
+                divide_threshold: 10.0,
+                ..SimConfig::search_default()
+            };
+            let mut sim = engine(&gpu, &cfg);
+            let mut state = sim.download_state();
+            // The strongest of two hunters gets both the pellet and the prey.
+            // A smaller sibling is protected, and the prey cannot eat its own target.
+            for (i, (x, e, family)) in [
+                (0.25, 3.0, 1), (0.4, 2.5, 1), (63.55, 1.0, 2),
+                (0.7, 0.5, 1), (62.7, 0.5, 3),
+            ].into_iter().enumerate() {
+                state.cells[i].pos = [x, 0.5];
+                state.cells[i].energy = e;
+                state.cells[i].lineage_id = family;
+            }
+            state.food[0] = 512;
+            state.food[32] = 512;
+            sim.upload_state(&state).unwrap();
+            sim.step(1);
+            let after = sim.download_state();
+            assert_eq!(after.stats.pellets_eaten, 1);
+            assert_eq!(after.stats.kills_this_tick, 1);
+            assert_eq!(after.stats.deaths_this_tick, 1);
+            assert_eq!(after.stats.live_count, 4);
+            assert_eq!(after.food[0], 0);
+            assert_eq!(after.food[32], 508);
+            assert_eq!(after.cells[0].energy, 4.0);
+            assert_eq!(after.cells[1].energy, 2.5);
+            assert_eq!(after.cells[2].flags_color & ALIVE_BIT, 0);
+
+            sim.update_config(SimConfig { predation: false, ..cfg.clone() });
+            sim.upload_state(&state).unwrap();
+            sim.step(1);
+            let grazing = sim.download_state();
+            assert_eq!(grazing.stats.kills_this_tick, 0);
+            assert_eq!(grazing.cells[0].energy, 3.5);
+            sim.update_config(SimConfig { food_particles: false, ..cfg });
+            assert!(sim.download_state().food.iter().all(|&e| e == 0));
+            sim.step(1);
+            assert!(sim.read_stats().kills_this_tick > 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn feeding_throughput() {
+        for gpu in gpus().into_iter().take(1) {
+            for (food_particles, predation) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut sim = engine(&gpu, &SimConfig {
+                    food_particles, predation, ..SimConfig::clonal_butterfly_512()
+                });
+                sim.step(250);
+                sim.read_stats();
+                let start = std::time::Instant::now();
+                sim.step(1000);
+                let stats = sim.read_stats();
+                let rate = 1000.0 / start.elapsed().as_secs_f32();
+                assert_eq!(stats.non_finite_count, 0);
+                let pellets = sim.download_state().food.iter().filter(|&&e| e > 0).count();
+                println!("{} food={food_particles} predation={predation} {rate:.0} ticks/s live={} kills={} eaten={} pellets={pellets}",
+                    gpu.info.name, stats.live_count, stats.kills_this_tick, stats.pellets_eaten);
+            }
         }
     }
 

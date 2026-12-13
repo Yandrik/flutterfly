@@ -34,6 +34,8 @@ const SPECIMEN_MAGIC: [u8; 4] = *b"FLSP";
 /// Version 2 added configurable network sizes. Version 1 files always hold the default network.
 /// Version 3 added cell ids to checkpoints; older ones get fresh ids when they are loaded.
 const FORMAT_VERSION: u32 = 3;
+// Particle worlds add a stats word and a food plane after the nine v3 sections.
+const FOOD_VERSION: u32 = 4;
 const ZSTD_LEVEL: i32 = 3;
 /// Upper bound on the JSON header, so a corrupt length cannot trigger a huge allocation.
 const MAX_META_LEN: u32 = 16 * 1024 * 1024;
@@ -222,9 +224,10 @@ fn read_header<M: DeserializeOwned>(reader: &mut impl Read, magic: [u8; 4]) -> R
     reader.read_exact(&mut json).context("truncated metadata")?;
     let Version { format_version } =
         serde_json::from_slice(&json).context("corrupt metadata JSON")?;
+    let latest = if magic == CHECKPOINT_MAGIC { FOOD_VERSION } else { FORMAT_VERSION };
     ensure!(
-        (1..=FORMAT_VERSION).contains(&format_version),
-        "unsupported format version {format_version} (expected 1..={FORMAT_VERSION})"
+        (1..=latest).contains(&format_version),
+        "unsupported format version {format_version} (expected 1..={latest})"
     );
     serde_json::from_slice(&json).context("corrupt metadata JSON")
 }
@@ -293,8 +296,9 @@ pub fn capture_checkpoint(
     let render_shader_hash = render_shader_hash.to_owned();
     let created = SystemTime::now();
     move |path| {
+        let format_version = if config.food_particles { FOOD_VERSION } else { FORMAT_VERSION };
         let meta = CheckpointMeta {
-            format_version: FORMAT_VERSION,
+            format_version,
             preset_name: config.preset_name.clone(),
             seed: config.seed,
             tick: state.tick,
@@ -304,7 +308,7 @@ pub fn capture_checkpoint(
             adapter_name,
             compute_shader_hash,
             render_shader_hash,
-            state_hash: state_hash(&state, FORMAT_VERSION),
+            state_hash: state_hash(&state, format_version),
             created_unix_ms: created
                 .duration_since(UNIX_EPOCH)
                 .context("system clock is before 1970")?
@@ -325,13 +329,16 @@ pub fn capture_checkpoint(
 
         write_container(path, CHECKPOINT_MAGIC, &json, |body| {
             body.write_all(&state.tick.to_le_bytes())?;
-            body.write_all(bytemuck::bytes_of(&state.stats))?;
+            body.write_all(state.stats.checkpoint_bytes(format_version == FOOD_VERSION))?;
             let sections = state_sections(&state);
             for (len, _) in sections {
                 body.write_all(&(len as u32).to_le_bytes())?;
             }
             for (_, bytes) in sections {
                 body.write_all(bytes)?;
+            }
+            if format_version == FOOD_VERSION {
+                body.write_all(bytemuck::cast_slice(&state.food))?;
             }
             Ok(())
         })?;
@@ -393,7 +400,9 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
         "payload is tick {tick}, header says {}",
         meta.tick
     );
-    let stats = read_pod::<SimStats>(body)?;
+    let mut stats = SimStats::zeroed();
+    let len = stats.checkpoint_bytes(meta.format_version == FOOD_VERSION).len();
+    body.read_exact(&mut bytemuck::bytes_of_mut(&mut stats)[..len])?;
 
     // Check every length before allocating anything.
     let shape = config.rnn_shape()?;
@@ -432,6 +441,7 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
         "section lengths {lengths:?} do not match the config (expected {expected:?})"
     );
     let [cells, weights_lo, weights_hi, hidden_ext, fine_a, fine_b, med, coarse, cell_ids] = lengths;
+    ensure!(config.food_particles == (meta.format_version == FOOD_VERSION), "inconsistent food plane");
     Ok(EngineState {
         shape,
         tick,
@@ -449,6 +459,7 @@ fn read_state(meta: &CheckpointMeta, body: &mut dyn Read) -> Result<EngineState>
         } else {
             read_pods(body, cell_ids)?
         },
+        food: if config.food_particles { read_pods(body, fine)? } else { vec![0; fine] },
     })
 }
 
@@ -475,11 +486,14 @@ fn state_sections(state: &EngineState) -> [(usize, &[u8]); 9] {
 fn state_hash(state: &EngineState, format_version: u32) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&state.tick.to_le_bytes());
-    hasher.update(bytemuck::bytes_of(&state.stats));
+    hasher.update(state.stats.checkpoint_bytes(format_version == FOOD_VERSION));
     let sections = state_sections(state);
     let stored = if format_version < 3 { &sections[..8] } else { &sections[..] };
     for (_, bytes) in stored {
         hasher.update(bytes);
+    }
+    if format_version == FOOD_VERSION {
+        hasher.update(bytemuck::cast_slice(&state.food));
     }
     hasher.finalize().to_hex().to_string()
 }
@@ -987,6 +1001,26 @@ mod tests {
     }
 
     #[test]
+    fn feeding_checkpoint_replays_particles_and_predation() {
+        let dir = TempDir::new("feeding");
+        for gpu in gpus() {
+            let cfg = SimConfig { food_particles: true, predation: true, ..small() };
+            let mut sim = engine(&gpu, cfg);
+            sim.step(12);
+            assert!(sim.download_state().food.iter().any(|&e| e > 0));
+            let path = dir.file("feeding.flf");
+            let meta = save_checkpoint(&sim, "", "", &path).unwrap();
+            assert_eq!(meta.format_version, FOOD_VERSION);
+            assert_eq!(meta.state_hash, hex(sim.compute_state_hash()));
+            sim.step(16);
+            let mut loaded = engine(&gpu, small());
+            load_checkpoint(&mut loaded, &path).unwrap();
+            loaded.step(16);
+            assert_eq!(sim.compute_state_hash(), loaded.compute_state_hash());
+        }
+    }
+
+    #[test]
     fn checkpoint_continuation_is_bit_exact() {
         let dir = TempDir::new("checkpoint");
         for gpu in gpus() {
@@ -1376,7 +1410,7 @@ mod tests {
                 };
                 write_container(&old, CHECKPOINT_MAGIC, &json, |body| {
                     body.write_all(&state.tick.to_le_bytes())?;
-                    body.write_all(bytemuck::bytes_of(&state.stats))?;
+                    body.write_all(state.stats.checkpoint_bytes(false))?;
                     let sections = state_sections(&state);
                     let stored = || (0..8).filter(|&i| version == 2 || i != 3).map(|i| sections[i]);
                     for (len, _) in stored() {

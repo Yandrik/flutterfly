@@ -78,6 +78,11 @@ const DEFAULT_PHYSICS: Physics = {
   chirality_scale: 0,
   lenia_strength: 0.34,
   oasis_power: 0.08,
+  food_particles: false,
+  food_spawn_rate: 0.002,
+  predation: false,
+  predation_ratio: 1.5,
+  predation_efficiency: 0.7,
   ambient_energy: 0.0035,
   mutations_per_genome: 0.6,
 };
@@ -119,6 +124,10 @@ export class Drawer {
   /** Everything that needs a live stream. */
   private readonly live: HTMLFieldSetElement[] = [];
   private readonly styleSliders = new Map<NumericKey<RenderStyle>, Slider>();
+  private readonly particles = new Toggle("Food particles", false, (food_particles) =>
+    this.setPhysics({ food_particles }));
+  private readonly predation = new Toggle("Predation", false, (predation) =>
+    this.setPhysics({ predation }));
   private readonly physicsSliders = new Map<NumericKey<Physics>, Slider>();
   private readonly sensor: Segmented<SensorFrame>;
   private readonly quality: Slider;
@@ -265,12 +274,17 @@ export class Drawer {
         "Physics",
         true,
         this.sensor.el,
-        ...PHYSICS_SPECS.map((spec) => {
-          const [key] = spec;
-          const slider = makeSlider(spec, DEFAULT_PHYSICS[key], (v) => this.setPhysics({ [key]: v }));
-          this.physicsSliders.set(key, slider);
-          return slider.el;
-        }),
+        ...PHYSICS_SPECS.map((spec) => this.physicsSlider(spec)),
+      ),
+      this.section(
+        "Feeding",
+        true,
+        this.particles.el,
+        this.physicsSlider(["food_spawn_rate", "Spawn chance / tick", 0, 0.01, 0.0001, 4]),
+        this.predation.el,
+        this.physicsSlider(["predation_ratio", "Required energy ratio", 1.01, 4, 0.01, 2]),
+        this.physicsSlider(["predation_efficiency", "Energy retained", 0, 1, 0.01, 2]),
+        h("p", { class: "note" }, "Green pellets release nutrients. Cells can eat other lineages on contact."),
       ),
       this.world(),
       this.checkpointSection(),
@@ -355,6 +369,8 @@ export class Drawer {
     this.fieldAuto.sync(t.render_style.field_auto_range);
     this.fieldRange.sync(t.render_style.field_range);
     this.paintField();
+    this.particles.sync(t.physics.food_particles);
+    this.predation.sync(t.physics.predation);
     this.sensor.sync(t.physics.sensor_frame);
     for (const [key, slider] of this.physicsSliders) slider.sync(t.physics[key]);
 
@@ -577,6 +593,13 @@ export class Drawer {
   private setStyle(patch: Partial<RenderStyle>): void {
     Object.assign(this.stylePatch, patch);
     this.pushStyle();
+  }
+
+  private physicsSlider(spec: Spec<NumericKey<Physics>>): HTMLElement {
+    const [key] = spec;
+    const slider = makeSlider(spec, DEFAULT_PHYSICS[key], (v) => this.setPhysics({ [key]: v }));
+    this.physicsSliders.set(key, slider);
+    return slider.el;
   }
 
   private setPhysics(patch: Partial<Physics>): void {

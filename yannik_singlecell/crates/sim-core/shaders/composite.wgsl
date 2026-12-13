@@ -52,6 +52,7 @@ struct FrameUniforms {
 @group(0) @binding(2) var macro_hdr_tex: texture_2d<f32>;
 @group(0) @binding(3) var voronoi_hdr_tex: texture_2d<f32>;
 @group(0) @binding(4) var contour_tex: texture_2d<f32>; // holds the heatmap while it is on
+@group(0) @binding(6) var<storage, read> food: array<u32>;
 @group(0) @binding(5) var bloom_tex: texture_2d<f32>;
 
 const MODE_BRIGHTFIELD: u32 = 2u;
@@ -95,7 +96,20 @@ const FIELD_CELL_SATURATION: f32 = 0.35;
 
 // Display-linear colour of one internal pixel.
 fn shade(pixel: vec2<i32>) -> vec3<f32> {
-    let picture = shade_cells(pixel);
+    var picture = shade_cells(pixel);
+    if (arrayLength(&food) > 1u) {
+        let scale = u.world_size / (min(u.viewport.x, u.viewport.y) * max(u.zoom, 1e-3));
+        let world = u.cam + (vec2<f32>(pixel) + 0.5 - 0.5 * u.viewport) * scale;
+        let p_food = vec2<u32>(floor(fract(world / u.world_size) * f32(u.grid_size)));
+        let index = p_food.y * u.grid_size + p_food.x;
+        if (index < arrayLength(&food) && food[index] != 0u) {
+            let r = length(fract(world) - 0.5);
+            let edge = min(0.25, 0.5 * scale * u.px_scale);
+            let alpha = 1.0 - smoothstep(0.22 - edge, 0.22 + edge, r);
+            let tint = select(vec3<f32>(0.77, 1.0, 0.18), vec3<f32>(0.24, 0.49, 0.02), u.render_mode == MODE_BRIGHTFIELD);
+            picture = mix(picture, tint, alpha * (0.5 + 0.5 * f32(food[index]) / 512.0));
+        }
+    }
     if (u.field_view == 0u) {
         return picture;
     }

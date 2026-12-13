@@ -47,6 +47,11 @@ export interface Physics {
   chirality_scale: number;
   lenia_strength: number;
   oasis_power: number;
+  food_particles: boolean;
+  food_spawn_rate: number;
+  predation: boolean;
+  predation_ratio: number;
+  predation_efficiency: number;
   ambient_energy: number;
   mutations_per_genome: number;
 }
@@ -314,6 +319,8 @@ export interface Telemetry {
   pop: number;
   target_pop: number;
   births: number;
+  kills: number;
+  pellets_eaten: number;
   deaths: number;
   steps_per_sec: number;
   target_steps_per_sec: number;

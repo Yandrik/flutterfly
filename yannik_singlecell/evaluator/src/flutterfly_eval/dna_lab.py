@@ -548,10 +548,10 @@ class CheckpointCells:
 
 
 def load_checkpoint_cells(path: str | Path) -> CheckpointCells:
-    """Parses a `.flf` checkpoint (v1/v2/v3) in pure Python without launching `sim-server`."""
+    """Parses a `.flf` checkpoint (v1–v4) in pure Python without launching `sim-server`."""
     meta, body = _read_container(Path(path), CHECKPOINT_MAGIC)
     fmt_ver = int(meta.get("format_version", 1))
-    if not (1 <= fmt_ver <= FORMAT_VERSION):
+    if not (1 <= fmt_ver <= 4):  # v4 adds a grazing count and a trailing food plane
         raise ValueError(f"{path}: unsupported checkpoint format_version {fmt_ver}")
 
     cfg = meta.get("config", {})
@@ -568,7 +568,7 @@ def load_checkpoint_cells(path: str | Path) -> CheckpointCells:
         raise ValueError(f"{path}: truncated checkpoint payload")
     (tick,) = struct.unpack_from("<I", body, off)
     off += 4
-    off += SIM_STATS_BYTES  # SimStats (48 bytes)
+    off += SIM_STATS_BYTES + (4 if fmt_ver == 4 else 0)
 
     if fmt_ver == 1:
         n_cells, n_wlo, n_whi, *_ = struct.unpack_from("<7I", body, off)

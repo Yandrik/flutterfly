@@ -124,7 +124,17 @@ Click **Rewind** or press `,` to pause at the previous snapshot. Use `.` to adva
 
 Recording starts at the initial or loaded tick and repeats every 512 ticks. One frozen GPU copy is immediately usable while the engine transfers up to 8 MiB per frame or server iteration into a rolling RAM history. If a transfer is still busy at the next boundary, the engine skips that snapshot. Resets, checkpoint loads and compute shader changes clear the history. Headless runs, sweeps and video exports do not record it.
 
-History uses up to 4 GiB of RAM per live world, allocated as needed. The default 8-neuron clonal world fits 89 snapshots (11 minutes 44 seconds between oldest and newest at 64 ticks/s), with about 46 MiB of extra GPU storage plus 3 MiB of staging. Clonal with 32 neurons fits 20 snapshots and Hero 1M with 8 neurons fits 6. Worlds that fit only one snapshot keep just the latest GPU copy. Rewind is unavailable if one snapshot exceeds 4 GiB or the device buffer limit.
+History uses up to 4 GiB of RAM per live world, allocated as needed. The default 8-neuron clonal world uses about 47 MiB per snapshot with 3 MiB of staging. Clonal with 32 neurons fits 20 snapshots and Hero 1M with 8 neurons fits 6. Worlds that fit only one snapshot keep just the latest GPU copy. Rewind is unavailable if one snapshot exceeds 4 GiB or the device buffer limit.
+
+#### Feeding experiments
+
+Open **Feeding** in the dashboard or native viewer. Both switches start off and take effect live. Try the clonal preset with particles alone, then enable predation. Lower **Physics → Ambient energy** separately if you want to make grazing more important. The population thermostat still scales ambient energy and oases, while the particle spawn rate stays fixed.
+
+- **Food particles** spawn at the centres of empty food texels (default probability 0.002 per tick). A green pellet starts with 0.5 energy and leaks 1/256 per tick into the nutrient field that cells already sense. Contact gives one cell the remainder, bypassing quorum metabolism. Setting the rate to zero lets existing pellets decay over 128 ticks or get eaten. Switching particles off clears them immediately.
+- **Predation** lets a cell eat a touching cell with a different lineage ID if it has at least 1.5 times the prey’s energy. The winner keeps 70% by default, subject to the cell energy cap. Both values are adjustable. Identical lineage IDs are protected, but a daughter whose lineage ID has drifted can become prey.
+- The highest-energy eligible cell wins each meal, with stable cell IDs breaking ties. A cell targeted by a hunter cannot feed that tick. Contact is evaluated before movement. The counters show pellets eaten and kills on the last sampled tick. Kills also count as deaths.
+
+Rewind and checkpoints preserve feeding settings and pellets. Particle worlds use version 4 checkpoints, which require an updated reader. With particles off, checkpoints keep version 3. To benchmark all four combinations, run `cargo test --release -p sim-core --lib feeding_throughput -- --ignored --nocapture`.
 
 #### Field heatmap
 

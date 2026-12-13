@@ -122,6 +122,12 @@ pub struct SimConfig {
     pub oasis_drift_speed: f32,
     /// Background ambient nutrient replenishment per tick (scaled by thermostat alongside oases).
     pub ambient_energy: f32,
+    pub food_particles: bool,
+    /// Spawn probability per empty texel per tick.
+    pub food_spawn_rate: f32,
+    pub predation: bool,
+    pub predation_ratio: f32,
+    pub predation_efficiency: f32,
     /// Thermostat exponent gamma: scale = clamp((N_target / N)^gamma, 0.02, 10.0).
     pub thermostat_gamma: f32,
     /// Thermostat EMA smoothing factor per tick.
@@ -243,6 +249,11 @@ impl SimConfig {
             oasis_radius: 44.0,
             oasis_drift_speed: 0.10,
             ambient_energy: 0.006,
+            food_particles: false,
+            food_spawn_rate: 0.002,
+            predation: false,
+            predation_ratio: 1.5,
+            predation_efficiency: 0.7,
             thermostat_gamma: 1.8,
             thermostat_ema_alpha: 0.06,
 
@@ -385,6 +396,18 @@ impl SimConfig {
             "num_oases ({}) must be <= 8",
             self.num_oases
         );
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&self.food_spawn_rate)
+                && (1.01..=10.0).contains(&self.predation_ratio)
+                && (0.0..=1.0).contains(&self.predation_efficiency),
+            "invalid feeding parameters"
+        );
+        if self.food_particles || self.predation {
+            anyhow::ensure!(
+                self.cell_diameter_texels > 0.0 && self.cell_diameter_texels <= self.grid_size as f32 * 0.5,
+                "feeding requires a positive cell diameter no larger than half the world"
+            );
+        }
         self.rnn_shape()?;
         Ok(())
     }

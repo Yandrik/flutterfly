@@ -44,6 +44,7 @@ impl SimEngine {
             &self.gpu.stats,
             &self.gpu.cells,
             &self.gpu.cell_ids,
+            &self.gpu.food,
             &self.gpu.weights_lo,
             &self.gpu.weights_hi,
         ]
@@ -278,6 +279,8 @@ mod tests {
                 max_cells: 10_001, // odd split and multiple chunks
                 initial_pop: 6_000,
                 target_pop: 8_000,
+                food_particles: true,
+                predation: true,
                 rnn_hidden: 16,
                 ..SimConfig::search_default()
             };

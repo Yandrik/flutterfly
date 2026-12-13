@@ -473,6 +473,8 @@ fn run_worker_thread(
                 pop: last_stats.live_count,
                 target_pop: config.target_pop,
                 births: last_stats.births_accepted,
+                kills: last_stats.kills_this_tick,
+                pellets_eaten: last_stats.pellets_eaten,
                 deaths: last_stats.deaths_this_tick,
                 steps_per_sec: sps_ema,
                 target_steps_per_sec: target_sps,
@@ -689,6 +691,11 @@ fn handle_client_command(
             chirality_scale,
             lenia_strength,
             oasis_power,
+            food_particles,
+            food_spawn_rate,
+            predation,
+            predation_ratio,
+            predation_efficiency,
             ambient_energy,
             mutations_per_genome,
         } => {
@@ -706,6 +713,21 @@ fn handle_client_command(
             }
             if let Some(v) = oasis_power {
                 config.oasis_power = v.clamp(0.0, 2.0);
+            }
+            if let Some(v) = food_particles {
+                config.food_particles = v;
+            }
+            if let Some(v) = food_spawn_rate {
+                config.food_spawn_rate = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = predation {
+                config.predation = v;
+            }
+            if let Some(v) = predation_ratio {
+                config.predation_ratio = v.clamp(1.01, 10.0);
+            }
+            if let Some(v) = predation_efficiency {
+                config.predation_efficiency = v.clamp(0.0, 1.0);
             }
             if let Some(v) = ambient_energy {
                 config.ambient_energy = v.clamp(0.0, 0.1);

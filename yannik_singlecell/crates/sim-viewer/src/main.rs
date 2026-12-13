@@ -1212,6 +1212,27 @@ impl ViewerState {
                                     .changed();
                             });
 
+                        egui::CollapsingHeader::new("Feeding").show(ui, |ui| {
+                            config_dirty |= ui.checkbox(&mut self.config.food_particles, "Food particles").changed();
+                            config_dirty |= ui.add(
+                                egui::Slider::new(&mut self.config.food_spawn_rate, 0.0..=0.01)
+                                    .fixed_decimals(4).text("Spawn chance / tick")
+                            ).changed();
+                            config_dirty |= ui.checkbox(&mut self.config.predation, "Predation across lineages").changed();
+                            config_dirty |= ui.add(
+                                egui::Slider::new(&mut self.config.predation_ratio, 1.01..=4.0)
+                                    .text("Required energy ratio")
+                            ).changed();
+                            config_dirty |= ui.add(
+                                egui::Slider::new(&mut self.config.predation_efficiency, 0.0..=1.0)
+                                    .text("Energy retained")
+                            ).changed();
+                            ui.label(format!(
+                                "Last tick   {} pellets eaten   {} kills",
+                                self.last_stats.pellets_eaten, self.last_stats.kills_this_tick
+                            ));
+                        });
+
                         egui::CollapsingHeader::new("Fields, Oases & Metabolism")
                             .default_open(false)
                             .show(ui, |ui| {

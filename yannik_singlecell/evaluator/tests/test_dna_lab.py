@@ -307,6 +307,24 @@ def _cells_at(points: list[tuple[float, float, float]], max_cells: int = 64) -> 
     return cells
 
 
+def test_particle_checkpoint_cell_offsets(tmp_path):
+    from flutterfly_eval.dna_lab import CHECKPOINT_MAGIC, _read_container, _write_container
+
+    shape = RnnShape(8, 8)
+    cells = _cells_at([(20.5, 21.5, 30.0)])
+    weights = np.zeros((len(cells), shape.weight_words), dtype="<u4")
+    path = write_synthetic_checkpoint(
+        tmp_path / "particles.flf", cells=cells, weights_by_slot=weights, shape=shape, grid_size=64
+    )
+    meta, body = _read_container(path, CHECKPOINT_MAGIC)
+    meta["format_version"] = 4
+    meta["config"]["food_particles"] = True
+    # Extra counter after tick and v3 stats, then a trailing food plane.
+    body = body[:52] + (7).to_bytes(4, "little") + body[52:] + bytes(64 * 64 * 4)
+    _write_container(path, CHECKPOINT_MAGIC, meta, body)
+    np.testing.assert_array_equal(load_checkpoint_cells(path).cells, cells)
+
+
 def test_young_cell_share_counts_births_inside_the_body_only(tmp_path):
     from flutterfly_eval.dna_lab import young_cell_share
 

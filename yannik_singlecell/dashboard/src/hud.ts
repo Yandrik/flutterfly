@@ -30,6 +30,8 @@ export class Hud {
         "dl",
         { class: "hud-secondary" },
         ...this.row("births", "Births"),
+        ...this.row("kills", "Kills / tick"),
+        ...this.row("eaten", "Pellets eaten"),
         ...this.row("deaths", "Deaths"),
         ...this.row("energy", "Mean energy"),
         ...this.row("speed", "Mean speed"),
@@ -58,6 +60,8 @@ export class Hud {
     this.set("pop", fmtInt(t.pop), `of ${fmtCompact(t.target_pop)}`);
     this.set("sps", fmtFixed(t.steps_per_sec, 1), `of ${fmtFixed(t.target_steps_per_sec, 0)}`);
     this.set("births", fmtInt(t.births));
+    this.set("kills", fmtInt(t.kills));
+    this.set("eaten", fmtInt(t.pellets_eaten));
     this.set("deaths", fmtInt(t.deaths));
     this.set("energy", fmtFixed(t.mean_energy, 3));
     this.set("speed", fmtFixed(t.mean_speed, 3));
