@@ -603,6 +603,7 @@ class Sweep:
             except (ValueError, RuntimeError, OSError) as err:
                 log.debug("%s organism DNA harvest skipped (%s)", proposal.exp_id, err)
 
+        tissue = self._measure_tissue(proposal, mid[-1] if mid else None, last_ckpt)
         scored_at = time.monotonic()
 
         with self._lock:
@@ -620,6 +621,7 @@ class Sweep:
                 start,
                 mid_checkpoint=mid[-1] if mid else None,
                 hires=hires if hires.exists() else None,
+                tissue=tissue,
             )
 
         log.info(
@@ -630,6 +632,20 @@ class Sweep:
             scored_at - tracked,
             time.monotonic() - scored_at,
         )
+
+    def _measure_tissue(
+        self, proposal: Proposal, mid: Path | None, last: Path
+    ) -> dict | None:
+        """Tissue metrics of the run (reported, not scored); None if they cannot be measured,
+        for instance by a `sim-server` built before the `tissue-metrics` command."""
+        measure = getattr(self.sim, "tissue_metrics", None)
+        if measure is None:
+            return None
+        try:
+            return measure(last) if mid is None else measure(mid, last)
+        except SimError as err:
+            log.debug("%s tissue metrics skipped (%s)", proposal.exp_id, err)
+            return None
 
     def _archive_trial(
         self,
@@ -647,6 +663,7 @@ class Sweep:
         *,
         mid_checkpoint: Path | None = None,
         hires: Path | None = None,
+        tissue: dict | None = None,
     ) -> None:
         archive = self.archive
         # The run is represented by the organism its objective rates highest. By default that
@@ -717,6 +734,7 @@ class Sweep:
             lifeform_breakdown=best.roi.lifeform_breakdown.to_json() if best else None,
             dna_parents=dna_parents,
             dna_merge_op=proposal.dna_merge_op if proposal.dna_merge_op != "none" else None,
+            tissue=tissue,
         )
         admission = archive.submit(entry, trajectory[-1])
         if admission.admitted:

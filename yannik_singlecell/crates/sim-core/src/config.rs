@@ -60,6 +60,13 @@ pub enum RenderMode {
     StainedGlass,
     VoronoiDome,
     Brightfield,
+    /// Stained glass coloured by the three adhesion values a cell shows (red, green, blue: 0.5 +
+    /// 0.5 * value), whatever its lineage and energy.
+    Adhesion,
+    /// Stained glass coloured by how squeezed (red) or stretched by its bonds (blue) a cell is,
+    /// recomputed from the positions of its Voronoi neighbours. Needs single cells (zoom >= 5);
+    /// the overview shows cells grey.
+    Stress,
 }
 
 impl RenderMode {
@@ -68,6 +75,8 @@ impl RenderMode {
             Self::StainedGlass => 0,
             Self::VoronoiDome => 1,
             Self::Brightfield => 2,
+            Self::Adhesion => 3,
+            Self::Stress => 4,
         }
     }
 }

@@ -258,6 +258,7 @@ input[type="number"] { font-family: var(--mono); }
 
 .segmented {
   display: flex;
+  flex-wrap: wrap;
   padding: 2px;
   gap: 2px;
   background: var(--raised);

@@ -125,6 +125,8 @@ const RENDER_MODES = [
   ["stained_glass", "Stained Glass"],
   ["voronoi_dome", "Voronoi Dome"],
   ["brightfield", "Brightfield"],
+  ["adhesion", "Adhesion"],
+  ["stress", "Stress"],
 ] as const satisfies readonly (readonly [RenderMode, string])[];
 
 /** Right-hand control drawer. Every control mirrors telemetry and sends partial updates. */

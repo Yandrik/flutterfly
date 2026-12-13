@@ -1,6 +1,6 @@
 // Wire protocol shared with `sim-server` (spec.md section 6).
 
-export type RenderMode = "stained_glass" | "voronoi_dome" | "brightfield";
+export type RenderMode = "stained_glass" | "voronoi_dome" | "brightfield" | "adhesion" | "stress";
 export type FoodSpawn = "uniform" | "fixed" | "moving" | "relocating";
 export type SensorFrame = "polarity" | "cartesian";
 /** World field shown as a heatmap: food, morphogens M0..M7, cell density or corpses. */
@@ -178,6 +178,8 @@ export interface ArchiveEntry {
   /** A second checkpoint from part-way through the run, at `mid_tick`. */
   mid_checkpoint_id?: string | null;
   mid_tick?: number | null;
+  /** Tissue metrics digest of the run (`sim-server tissue-metrics --summary`); reported, not scored. */
+  tissue?: Record<string, number | string | null> | null;
   /** The whole world at the end of the run in high resolution. */
   hires_url?: string | null;
   config: Record<string, unknown>;

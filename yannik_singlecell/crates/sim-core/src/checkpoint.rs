@@ -362,11 +362,10 @@ pub fn read_checkpoint_meta(path: &Path) -> Result<CheckpointMeta> {
         .with_context(|| format!("cannot read {}", path.display()))
 }
 
-/// Restores a checkpoint, including its config. The file is fully decoded and verified against its
-/// state hash first, so a damaged checkpoint leaves the running world untouched.
-///
-/// On the same GPU model and shaders, stepping on is bit-identical to never having stopped.
-pub fn load_checkpoint(engine: &mut SimEngine, path: &Path) -> Result<CheckpointMeta> {
+/// Decodes a checkpoint on the CPU, without a GPU or an engine: the state as
+/// [`SimEngine::download_state`] would give it after [`load_checkpoint`], verified against its
+/// state hash. For tools that only measure a world.
+pub fn read_checkpoint_state(path: &Path) -> Result<(CheckpointMeta, EngineState)> {
     let (meta, mut state) = read_container(path, CHECKPOINT_MAGIC, read_state)?;
     ensure!(
         state_hash(&state, meta.format_version, stores_food(&meta)) == meta.state_hash,
@@ -374,6 +373,15 @@ pub fn load_checkpoint(engine: &mut SimEngine, path: &Path) -> Result<Checkpoint
         path.display()
     );
     upgrade_state(&mut state);
+    Ok((meta, state))
+}
+
+/// Restores a checkpoint, including its config. The file is fully decoded and verified against its
+/// state hash first, so a damaged checkpoint leaves the running world untouched.
+///
+/// On the same GPU model and shaders, stepping on is bit-identical to never having stopped.
+pub fn load_checkpoint(engine: &mut SimEngine, path: &Path) -> Result<CheckpointMeta> {
+    let (meta, state) = read_checkpoint_state(path)?;
 
     let current = engine.config();
     if (current.grid_size, current.max_cells) != (meta.grid_size, meta.max_cells)

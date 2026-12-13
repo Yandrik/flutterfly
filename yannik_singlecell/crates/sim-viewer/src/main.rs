@@ -1079,6 +1079,16 @@ impl ViewerState {
                                             RenderMode::Brightfield,
                                             "Brightfield",
                                         );
+                                        ui.selectable_value(
+                                            &mut self.render_cfg.mode,
+                                            RenderMode::Adhesion,
+                                            "Adhesion types",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.render_cfg.mode,
+                                            RenderMode::Stress,
+                                            "Stress",
+                                        );
                                     });
                                 ui.add(
                                     egui::Slider::new(&mut self.render_cfg.splat_radius_cells, 0.8..=6.0)
@@ -1698,7 +1708,9 @@ impl ApplicationHandler for ViewerApp {
                             state.render_cfg.mode = match state.render_cfg.mode {
                                 RenderMode::StainedGlass => RenderMode::VoronoiDome,
                                 RenderMode::VoronoiDome => RenderMode::Brightfield,
-                                RenderMode::Brightfield => RenderMode::StainedGlass,
+                                RenderMode::Brightfield => RenderMode::Adhesion,
+                                RenderMode::Adhesion => RenderMode::Stress,
+                                RenderMode::Stress => RenderMode::StainedGlass,
                             };
                         }
                         KeyCode::KeyH => state.show_hud = !state.show_hud,

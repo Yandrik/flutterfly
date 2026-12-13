@@ -158,7 +158,8 @@ cargo run --release -p sim-server -- run --preset adhesion_tissues --ticks 12000
 - Every cell shows three **adhesion values** and a **polarity bias**, four extra outputs of its network. What it shows follows what the network asks for slowly (a tenth of the way per tick), and a daughter starts with her mother's.
 - Two cells closer than **Reach** attract or repel with `Strongest pull × affinity`, where affinity is **Stickiness of every pair** plus the dot product of their adhesion values, kept within −1..1. Cells showing the same values stick; cells showing opposite ones part. The pull is in the units of the motor force, so a bond stronger than **Motor strength** holds a cell that swims away.
 - The polarity bias makes a cell stickier at its poles (positive) or its sides (negative). **Poles vs sides** scales how much.
-- Overlapping cells push apart with **Contact stiffness**. A cell that is held moves slowly: single cells swim, tissues creep.
+- Overlapping cells push apart with **Contact stiffness**. Bonds resist cells moving against each other, not cells moving together: a body whose cells all push the same way travels as fast as one of them alone, while a cell pushing through a tissue is held back. Cells pressed deep into each other brake.
+- A cell's polarity turns towards that of the cells it is bonded to (opposite headings count as aligned), and a cell with a polarity bias divides towards its less sticky side. Together they grow long smooth arms where the stickiness alone grows short fingers.
 - **Contact inhibition** raises the energy a squeezed cell needs to divide, so tissues grow where they have room. **Energy cost** is paid per tick for the adhesion values a cell shows.
 - Cells sense their contacts through eight extra inputs: how crowded they are, the net grip, the direction towards their neighbours, the neighbours' mean adhesion values and how well their polarities align.
 - Hue shifts with the adhesion values, so tissues of different kinds have different colours.
@@ -167,7 +168,18 @@ The network is the same in every world; with adhesion off, the extra inputs and 
 
 The contact pass costs about 13% of the tick rate (clonal preset, 45k cells, RTX 4090: 3,090 → 2,700 ticks/s; `cargo test --release -p sim-core --lib adhesion_throughput -- --ignored --nocapture`). Sweeps search it once **Contact adhesion** is set to On, or to both, under **Adhesion** in the Sweep tab (`--ranges '{"adhesion": [true]}'`).
 
-To watch the physics without evolution, `cargo run --release -p sim-core --example adhesion_demo -- sort /tmp/sort` writes checkpoints of two hand-made kinds of cells sorting out of a random mix, and `--example adhesion_stats -- world.flf` prints how the cells of a checkpoint sit and what they show.
+To watch the physics without evolution, `cargo run --release -p sim-core --example adhesion_demo -- sort /tmp/sort` writes checkpoints of two hand-made kinds of cells sorting out of a random mix, and `--example adhesion_stats -- world.flf` prints how the cells of a checkpoint sit and what they show. `--example motion_demo -- swim /tmp/swim` prints how fast hand-made bodies of 1 to 469 cells travel, `--example growth_shapes -- /tmp/shapes` grows clones with different polarity biases and prints their shapes, and `--example continue_world -- world.flf 3000 out.flf` runs a checkpoint on with this build, to compare a change on the same evolved cells.
+
+#### Seeing and measuring tissues
+
+Two render modes show what adhesion does, in the dashboard's **Render mode**, the viewer's mode list (`M` cycles) and as `"mode"` in `render-crops`:
+
+- **Adhesion** (`adhesion`) colours every cell by the three adhesion values it shows, straight to red, green and blue (`0.5 + 0.5 × value`), whatever its lineage and energy. Cells that show the same values stick, so a colour is a kind of tissue.
+- **Stress** (`stress`) colours a cell red where its neighbours overlap it and blue where stretched bonds pull on it, recomputed from the positions of its Voronoi neighbours. It needs single cells (zoom 5 and above); the overview shows them grey.
+
+`sim-server tissue-metrics world.flf [later.flf]` (CPU only, about a second for 100k cells; also `--example tissue_metrics`) writes JSON about the bodies in a checkpoint. A **bond** is two live cells within reach whose affinity (`adhesion_base + a_i·a_j`, clamped) is above a threshold; **bodies** are connected groups of bonds. It reports, for the thresholds `contact` (any contact), 0, 0.25 and 0.5: the body sizes, the share of cells alone, in bodies of 2–19, of 20–2,000 cells (organisms) and in the largest; per body the number of adhesion types and whether they hold their own regions (compartments) or mix; and how surface cells differ from inner ones. Given a later checkpoint of the same run it follows cells by their ids: how far they moved, how far bodies drifted, and which bodies persisted, split, merged or dissolved. `--summary` prints a flat digest, `--png prefix` writes pictures of the last checkpoint coloured by body, by adhesion type and by stress. Definitions are at the top of `crates/sim-core/src/tissue.rs`. Sweeps store the digest of each trial's final and mid-run checkpoints as `tissue` on its archive entry; it is reported, not scored.
+
+Evolved worlds show adhesion values near the corners of the cube, so nearly every contact has an affinity near 1, and the thresholds change little; bodies are then the groups of cells in contact.
 
 #### Field heatmap
 

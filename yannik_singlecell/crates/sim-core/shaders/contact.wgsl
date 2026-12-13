@@ -100,6 +100,13 @@ struct Contact {
     stiff: f32,
     // How far the neighbours overlap this cell, in cell diameters, summed: 0 in a relaxed tissue.
     squeeze: f32,
+    // The part of `stiff` that comes from contacts a cell can travel with: all but the hard core.
+    ride: f32,
+    // Mean pull of bonded neighbours on the polarity axis, in (-1, 1): sin of twice the angle
+    // to theirs, so opposite headings count as aligned. Positive turns counter-clockwise.
+    turn: f32,
+    // Velocities of the neighbours, each weighted like its share of `ride`, summed.
+    carry: vec2<f32>,
 }
 // END CONTACT
 
@@ -115,6 +122,8 @@ struct Contact {
 // contribution is therefore rounded to these steps first and summed as an integer.
 const FORCE_STEPS: f32 = 65536.0;
 const SENSE_STEPS: f32 = 4096.0;
+// Velocities are at most about half a cell diameter per tick, and slopes a few dozen.
+const CARRY_STEPS: f32 = 16384.0;
 // Bounds the work of one cell if a pile-up defeats the crowding wall. Only then can the result
 // depend on the list order.
 const MAX_VISITS: u32 = 192u;
@@ -149,6 +158,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var aligned = 0;
     var stiff = 0;
     var squeeze = 0;
+    var carry = vec2<i32>(0);
+    var ride = 0;
+    var turn = 0;
     var visits = 0u;
     let lo = vec2<i32>(floor(me.pos - cutoff));
     let hi = vec2<i32>(floor(me.pos + cutoff));
@@ -192,9 +204,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // fast the force grows as the cells approach.
                 var pull = -stiffness * max(1.0 - s, 0.0);
                 var slope = select(0.0, stiffness, s < 1.0);
+                var core = 0.0;
                 if (s < CORE_SIZE) {
                     pull -= stiffness * CORE_HARDNESS * (CORE_SIZE - s);
-                    slope += stiffness * CORE_HARDNESS;
+                    core = stiffness * CORE_HARDNESS;
                 }
                 if (grip < 0.0) {
                     pull += grip * near;
@@ -202,17 +215,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 } else if (s >= 1.0) {
                     let stretch = (s - 1.0) / BOND_RAMP;
                     pull += grip * min(stretch, 1.0) * (1.0 - smoothstep(0.75, 1.0, t));
-                    slope += select(0.0, grip / BOND_RAMP, stretch < 1.0);
+                    // Counted over the whole reach, not only where the pull still grows: a bond
+                    // resists its two cells moving against each other wherever it holds.
+                    slope += grip / BOND_RAMP;
                 }
 
                 force += vec2<i32>(round(dir * (pull * FORCE_STEPS)));
-                stiff += i32(round(slope * SENSE_STEPS));
+                stiff += i32(round((slope + core) * SENSE_STEPS));
+                ride += i32(round(slope * SENSE_STEPS));
+                carry += vec2<i32>(round(other.vel * (slope * CARRY_STEPS / dc)));
                 squeeze += i32(round(max(1.0 - s, 0.0) * SENSE_STEPS));
                 weight += i32(round(near * SENSE_STEPS));
                 toward += vec2<i32>(round(dir * (near * SENSE_STEPS)));
                 theirs += vec3<i32>(round(other_a.xyz * (near * SENSE_STEPS)));
                 bond += i32(round(shaped * near * SENSE_STEPS));
                 aligned += i32(round(dot(me.polarity, other.polarity) * near * SENSE_STEPS));
+                let across = me.polarity.x * other.polarity.y - me.polarity.y * other.polarity.x;
+                let held = clamp(shaped, 0.0, 1.0) * near;
+                turn += i32(round(2.0 * across * dot(me.polarity, other.polarity) * held * SENSE_STEPS));
             }
         }
     }
@@ -223,6 +243,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     c.force = vec2<f32>(force) / FORCE_STEPS;
     c.stiff = f32(stiff) / SENSE_STEPS;
     c.squeeze = f32(squeeze) / SENSE_STEPS;
+    c.ride = f32(ride) / SENSE_STEPS;
+    c.turn = f32(turn) / (SENSE_STEPS * (total + 0.5));
+    c.carry = vec2<f32>(carry) * (dc / CARRY_STEPS);
     c.toward = pack2x16snorm(vec2<f32>(toward) / (SENSE_STEPS * (total + 1.0)));
     c.neighbours = pack4x8snorm(
         vec4<f32>(vec3<f32>(theirs), f32(aligned)) / (SENSE_STEPS * (total + 0.5)),

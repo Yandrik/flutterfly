@@ -38,7 +38,7 @@ const UNIFORM_SIZE: u64 = std::mem::size_of::<SimUniforms>() as u64;
 const STATS_SIZE: u64 = std::mem::size_of::<SimStats>() as u64;
 const CELL_SIZE: u64 = std::mem::size_of::<Cell>() as u64;
 /// Bytes of `Contact` in contact.wgsl.
-const CONTACT_SIZE: u64 = 32;
+const CONTACT_SIZE: u64 = 48;
 /// Bytes per `rgba32float` texel.
 const TEXEL_SIZE: u32 = 16;
 
@@ -69,6 +69,8 @@ pub struct SimResources<'a> {
     pub config: &'a SimConfig,
     pub food_buffer: &'a wgpu::Buffer,
     pub cells_buffer: &'a wgpu::Buffer,
+    /// Adhesion values and polarity bias every cell showed on the last tick (4 x snorm8 per slot).
+    pub adhesion_buffer: &'a wgpu::Buffer,
     pub fine_a_view: &'a wgpu::TextureView,
     pub fine_b_view: &'a wgpu::TextureView,
     pub med_view: &'a wgpu::TextureView,
@@ -886,6 +888,7 @@ impl SimEngine {
             config: &self.config,
             food_buffer: &self.gpu.food,
             cells_buffer: &self.gpu.cells,
+            adhesion_buffer: &self.gpu.adhesion,
             fine_a_view: &fine_a.view,
             fine_b_view: &fine_b.view,
             med_view: &med.view,
@@ -2031,6 +2034,78 @@ mod tests {
             for (_, drift) in &gaps {
                 assert!(*drift < 1e-3, "{name} {gaps:?}");
             }
+        }
+    }
+
+    /// Cells that hold on to each other and all push the same way travel together, about as fast
+    /// as one of them would alone: a body is not held back by its own bonds.
+    #[test]
+    fn a_bonded_body_travels_as_fast_as_a_free_cell() {
+        let cfg = SimConfig {
+            adhesion: true,
+            adhesion_base: 0.5,
+            cost_basal: 0.0,
+            cost_age_factor: 0.0,
+            cost_adhesion: 0.0,
+            cost_move: 0.0,
+            polarity_relax: 0.0,
+            thermostat_gamma: 0.0,
+            ..small()
+        };
+        let dc = cfg.cell_diameter_texels;
+        // A free cell, and a cell with a ring of six around it.
+        let mut places = vec![[30.0, 20.0], [30.0, 60.0]];
+        for k in 0..6 {
+            let (sin, cos) = (std::f32::consts::TAU * k as f32 / 6.0).sin_cos();
+            places.push([30.0 + dc * cos, 60.0 + dc * sin]);
+        }
+        for gpu in gpus() {
+            let name = &gpu.info.name;
+            let mut sim = engine(&gpu, &cfg);
+            let shape = sim.rnn_shape();
+            let mut state = sim.download_state();
+            let slots = state.cells.len();
+            let lo = slots.div_ceil(2);
+            state.cells.fill(Cell::default());
+            state.weights_lo.fill(0);
+            state.weights_hi.fill(0);
+            state.hidden_ext.fill(0);
+            state.adhesion.fill(0);
+            // The bias of the thrust output: tanh(4 w / 127) = 0.9.
+            let thrust = (0.9f32.atanh() / 4.0 * 127.0).round() as i8;
+            let word = shape.core_weight_words() as usize - 4;
+            for (slot, &pos) in places.iter().enumerate() {
+                state.cells[slot] = Cell {
+                    pos,
+                    polarity: [1.0, 0.0],
+                    energy: 1.0,
+                    flags_color: pack_flags_color(0.5, 0.5, 0.5, true),
+                    traits_packed: [pack2x16snorm(0.0, 0.0), pack2x16snorm(1.0, 0.0)],
+                    ..Cell::default()
+                };
+                state.weights_lo[word * lo + slot] = pack4xi8([thrust, 0, 0, 0]);
+            }
+            state.stats.live_count = places.len() as u32;
+            state.stats.free_count = (slots - places.len()) as u32;
+            sim.upload_state(&state).unwrap();
+            sim.step(200);
+            let state = sim.download_state();
+            assert_eq!(sim.read_stats().live_count, places.len() as u32);
+
+            let free = state.cells[0].vel[0];
+            assert!(free > 0.05 * dc, "{name}: the free cell moves at {free}");
+            let size = cfg.grid_size as f32;
+            let centre = state.cells[1];
+            for cell in &state.cells[2..places.len()] {
+                assert!(cell.vel[0] > 0.9 * free, "{name}: {} against {free}", cell.vel[0]);
+                let gap = [0, 1].map(|axis| {
+                    let d = cell.pos[axis] - centre.pos[axis];
+                    d - size * (d / size).round()
+                });
+                let gap = (gap[0] * gap[0] + gap[1] * gap[1]).sqrt() / dc;
+                assert!((gap - 1.0).abs() < 0.1, "{name}: ring cell {gap} diameters from the centre");
+            }
+            assert!(centre.vel[0] > 0.9 * free, "{name}: {} against {free}", centre.vel[0]);
         }
     }
 

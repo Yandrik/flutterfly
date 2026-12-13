@@ -640,3 +640,46 @@ def test_parents_come_from_the_searched_network_size():
     # Too few of its own size: every entry may still pass on its physics.
     space = SearchSpace(overrides={"rnn_hidden": 32})
     assert _same_network(active, embs, space)[0] == active
+
+
+def test_tissue_metrics_are_reported_on_entries(tmp_path):
+    """Entries carry the simulator's tissue digest of their last and mid-run checkpoints."""
+
+    class TissueSim(FakeSim):
+        def __init__(self):
+            super().__init__()
+            self.measured = []
+
+        def tissue_metrics(self, checkpoint, later=None):
+            self.measured.append((checkpoint.name, later.name if later else None))
+            return {"organism_share": 0.5, "threshold": "0.25"}
+
+    sim = TissueSim()
+    config = sweep_config(tmp_path, trials=6, gpus=(0,))
+    Sweep(config, sim, MockEmbedder()).run()
+    data = json.loads((config.archive_dir / "archive.json").read_text())
+    assert data["entries"] and all(e["tissue"]["organism_share"] == 0.5 for e in data["entries"])
+    assert all(first.startswith("mid_t") and later.startswith("ckpt_t") for first, later in sim.measured)
+
+    # A simulator that cannot measure them leaves the field empty instead of failing the trial.
+    class Failing(FakeSim):
+        def tissue_metrics(self, checkpoint, later=None):
+            raise SimError("unknown subcommand")
+
+    config = sweep_config(tmp_path / "b", trials=4, gpus=(0,))
+    Sweep(config, Failing(), MockEmbedder()).run()
+    data = json.loads((config.archive_dir / "archive.json").read_text())
+    assert data["entries"] and all(e["tissue"] is None for e in data["entries"])
+
+
+def test_tissue_metrics_parse_the_summary(tmp_path):
+    script = tmp_path / "sim-server"
+    script.write_text('#!/bin/sh\necho "$@" > "$(dirname "$0")/args"\necho \'{"organism_share": 0.25}\'\n')
+    script.chmod(0o755)
+    sim = SimServer(script)
+    assert sim.tissue_metrics(tmp_path / "a.flf", tmp_path / "b.flf") == {"organism_share": 0.25}
+    args = (tmp_path / "args").read_text().split()
+    assert args[0] == "tissue-metrics" and args[-1] == "--summary" and args[2].endswith("b.flf")
+    script.write_text("#!/bin/sh\necho nothing\n")
+    with pytest.raises(SimError, match="no JSON"):
+        sim.tissue_metrics(tmp_path / "a.flf")

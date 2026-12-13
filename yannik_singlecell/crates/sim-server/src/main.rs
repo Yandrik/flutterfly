@@ -58,6 +58,8 @@ enum CliRenderMode {
     StainedGlass,
     VoronoiDome,
     Brightfield,
+    Adhesion,
+    Stress,
 }
 
 impl From<CliRenderMode> for RenderMode {
@@ -66,6 +68,8 @@ impl From<CliRenderMode> for RenderMode {
             CliRenderMode::StainedGlass => RenderMode::StainedGlass,
             CliRenderMode::VoronoiDome => RenderMode::VoronoiDome,
             CliRenderMode::Brightfield => RenderMode::Brightfield,
+            CliRenderMode::Adhesion => RenderMode::Adhesion,
+            CliRenderMode::Stress => RenderMode::Stress,
         }
     }
 }
@@ -355,6 +359,18 @@ enum Commands {
         /// Early-stop fraction of target_pop after tick 500 (0 = disabled).
         #[arg(long, default_value_t = 0.05)]
         early_stop_pop_frac: f32,
+    },
+
+    /// Tissue metrics of a checkpoint, or of two of the same run, as JSON on stdout (CPU only):
+    /// bodies of bonded cells, adhesion types and compartments in them, surface vs. interior,
+    /// and with two checkpoints how cells and bodies moved. `--summary` prints a flat digest.
+    /// Options: `[later.flf] [--summary] [--out x.json] [--png prefix] [--png-size N]
+    /// [--crop cx,cy,size] [--thresholds contact,0,0.25,0.5] [--png-threshold T]
+    /// [--body-range MIN,MAX]`; definitions in `sim_core::tissue`.
+    #[command(disable_help_flag = true)]
+    TissueMetrics {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        args: Vec<String>,
     },
 
     /// Render a batch of zoomed organism crops from one or more `.flf` checkpoints.
@@ -987,6 +1003,7 @@ async fn main() -> Result<()> {
             keep_checkpoint_at,
             final_image_size,
         }),
+        Commands::TissueMetrics { args } => sim_core::tissue::cli(args),
         Commands::RenderCrops {
             checkpoint,
             crops,
