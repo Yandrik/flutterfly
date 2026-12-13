@@ -8,7 +8,7 @@ use wgpu::{Buffer, BufferUsages};
 
 const INTERVAL: u32 = 128;
 const MAX_CHUNK: u64 = 8 << 20;
-const RAM_BUDGET: u64 = 1 << 30;
+const RAM_BUDGET: u64 = 4 << 30;
 
 #[derive(Default)]
 pub(super) enum Rewind {
@@ -170,7 +170,7 @@ impl History {
         let size = engine.snapshot_layout(None);
         ensure!(
             size <= engine.device.limits().max_buffer_size.min(RAM_BUDGET),
-            "snapshot exceeds the device or 1 GiB rewind limit"
+            "snapshot exceeds the device or 4 GiB rewind limit"
         );
         // Spread ordinary worlds over about 16 polls. Limit each CPU copy even
         // when a large world needs more polls than this to finish.

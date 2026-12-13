@@ -107,7 +107,7 @@ Click **Rewind** or press `,` to pause at the previous snapshot. Use `.` to adva
 
 Recording starts at the initial or loaded tick and repeats every 128 ticks. One frozen GPU copy is immediately usable while the engine transfers up to 8 MiB per frame or server iteration into a rolling RAM history. If a transfer is still busy at the next boundary, the engine skips that snapshot. Resets, checkpoint loads and compute shader changes clear the history. Headless runs, sweeps and video exports do not record it.
 
-The history holds up to 1 GiB of snapshot data per live world, allocated as needed. The default 8-neuron clonal world fits 22 snapshots (about 42 seconds between oldest and newest at 64 ticks/s), with about 46 MiB of extra GPU storage plus 3 MiB of staging. Worlds that fit only one snapshot, including Hero 1M, keep just the latest GPU copy. Rewind is unavailable if one snapshot exceeds 1 GiB or the device buffer limit.
+History uses up to 4 GiB of RAM per live world, allocated as needed. The default 8-neuron clonal world fits 89 snapshots (2 minutes 56 seconds between oldest and newest at 64 ticks/s), with about 46 MiB of extra GPU storage plus 3 MiB of staging. Clonal with 32 neurons fits 20 snapshots and Hero 1M with 8 neurons fits 6. Worlds that fit only one snapshot keep just the latest GPU copy. Rewind is unavailable if one snapshot exceeds 4 GiB or the device buffer limit.
 
 #### Field heatmap
 
