@@ -1,3 +1,5 @@
+> Historical baseline documentation. For the 0.22 single-core source candidate and its separate validation status, see [UNIFIED_CONSOLIDATION.md](UNIFIED_CONSOLIDATION.md).
+
 # Reference experiments · 12 December 2026
 
 All machine records are in [evidence/consolidation](evidence/consolidation/). The results apply to this Windows run on hardware index 0, RTX 4050 Laptop GPU, 6141 MiB, driver 591.59, Vulkan. Cargo 1.100.1, wgpu 0.19.4 for F and 24.0.5 for D/S. F reported 2,147,483,648 bytes maximum storage binding and timestamp support. D reported 2,147,483,647. These are API limits. The other DX12 entries alias the same board. No AMD or cross-vendor test. Vulkan validation layer unavailable.

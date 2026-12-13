@@ -1,0 +1,7 @@
+{
+  "cargo": null,
+  "rustc": null,
+  "hardware_gpu_nodes": false,
+  "node": "v22.16.0",
+  "python": "Python 3.13.5"
+}

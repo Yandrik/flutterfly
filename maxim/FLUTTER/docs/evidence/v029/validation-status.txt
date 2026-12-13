@@ -1,0 +1,7 @@
+PASS portable suite: tests/run_reference.py (see portable-tests.log)
+PASS Python/Node binary decoder values and identity metrics, malformed length rejection
+PASS real loopback synthetic packet HTTP binary forwarding, legacy JSON, ETag 204, JSON report ZIP conversion
+PASS Chromium: Performance tab, Development UI, binary observation fetch, fullscreen actual viewport coverage and enter/exit
+PASS synthetic Node 9-pair decode benchmark, output equality
+PASS production sim.wgsl and live.wgsl byte-identical to v0.28
+PENDING native Cargo compilation, Rust encoder unit test, real GPU publication, native exact replay and GPU benchmarking; no compiler or hardware GPU exposed

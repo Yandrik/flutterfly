@@ -10,7 +10,7 @@ with sync_playwright() as p:
     stub='<script>window.fetch=async path=>({ok:true,json:async()=>path==="/api/meta"?'+json.dumps(meta)+':{phase:"idle",message:"Ready",run:null,has_frame:false}});</script>'
     page.set_content(html_fixture(root).replace('<script>',stub+'<script>',1),wait_until='domcontentloaded',timeout=8000)
     page.wait_for_function("document.querySelector('#c_native_fields')?.value==='1'")
-    assert page.locator('#preset optgroup').evaluate('(e)=>e.disabled&&e.hidden')
+    assert page.locator('#archivePresets').is_checked() and not page.locator('#preset optgroup').evaluate('(e)=>e.disabled||e.hidden')
     assert page.locator('#c_ticks').input_value()=='0' and page.locator('#c_ticks').is_disabled()
     page.locator('#worldSetup > summary').click();page.select_option('#gridPreset','96');assert page.locator('#c_grid').input_value()=='96' and page.locator('#c_initial').input_value()=='3456' and page.locator('#c_capacity').input_value()=='6912'
     page.locator('#limitDuration').evaluate('e=>e.closest("details").open=true');page.check('#limitDuration');assert page.locator('#c_ticks').input_value()=='20000';page.uncheck('#limitDuration');assert page.locator('#c_ticks').input_value()=='0'
@@ -24,9 +24,9 @@ with sync_playwright() as p:
     page.select_option('#gridPreset','256');assert page.locator('#c_capacity').input_value()=='49152';assert 'limited to' not in page.locator('#error').text_content()
     page.select_option('#capacityPreset','0.25');assert page.locator('#c_capacity').input_value()=='16384'
     page.select_option('#initialPreset','0.25');assert page.locator('#c_initial').input_value()=='4096'
-    page.select_option('#seedPreset','101');assert page.locator('#c_seed').input_value()=='101';page.click('#random');assert 0<=int(page.locator('#c_seed').input_value())<=2147483647
+    page.locator('#worldSetup').evaluate('(e)=>e.open=false');assert page.locator('#c_seed').is_visible();page.fill('#c_seed','123456789');assert page.evaluate('form().seed')==123456789;page.click('#random');assert 0<=int(page.locator('#c_seed').input_value())<=2147483647 and page.evaluate('form().seed')!=123456789;page.locator('#worldSetup').evaluate('(e)=>e.open=true')
     page.select_option('#ticksPreset','50000');assert page.locator('#c_ticks').input_value()=='50000';page.select_option('#everyPreset','500');assert page.locator('#c_every').input_value()=='500'
-    assert page.locator('#color').input_value()=='lineage';page.select_option('#preset','0')
+    page.select_option('#preset','0');page.select_option('#renderStyle','flutter');page.select_option('#color','lineage')
     # Test actual view data production, independent of available WebGL and GPU simulation.
     result=page.evaluate("""()=>{const c=document.createElement('canvas'),layer=document.createElement('canvas'),links=document.createElement('canvas');for(const x of [c,layer,links]){x.width=x.height=320;x.style.width=x.style.height='320px';document.body.append(x)};let captured;
       const p={slot:0,born:0,founder:8,x:8,y:8,energy:4096,vx:.1,vy:0,age:10,generation:1},q={...p,slot:1,x:8.8};last={tick:200,grid:16,worlds:[{points:[p,q]}],intervention:{status:'none'}};panels=[{c,layer,links,renderer:{kind:'mock',paint(data,mode,settings){captured={data,mode,settings}}}}];view={x:.5,y:.5,z:1};$('glyph').value='bioSeams';$('color').value='lineage';paintLive(100,true);const low=captured.settings.coreData.filter((_,i)=>i%8===6)[2];const expected=rgbHue(hueFor(p,'lineage'));const tint=captured.settings.coreData.slice(2,5);view.z=10;paintLive(200,true);const high=captured.settings.coreData.filter((_,i)=>i%8===6).at(-1);view.z=1;

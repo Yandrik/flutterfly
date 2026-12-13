@@ -6,7 +6,17 @@ import launch, discover
 ROOT=launch.ROOT
 
 
-def arms(seed,ticks,every,extended=False,scale=None,cohesion=False,peer=False,polar=False,structural=False,reference=False):
+def arms(seed,ticks,every,extended=False,scale=None,cohesion=False,peer=False,polar=False,structural=False,reference=False,unified=False,development=False):
+    if development:
+        from config import DEVELOPMENT_TEMPLATE
+        base=DEVELOPMENT_TEMPLATE|dict(seed=seed,ticks=ticks,every=every,perturb='none',intervention_tick=0,target_mode=0,slot=0)
+        if scale:base.update(scale)
+        return [('enriched development',base),('identity off (same weights)',base|dict(identity_enabled=0)),('legacy lifecycle, uptake and sterics',base|dict(developmental_lifecycle=0)),('no turnover',base|dict(turnover_rate=0)),('no pressure',base|dict(pressure=0)),('legacy controller (different genome)',base|dict(developmental_controller=0))]
+    if unified:
+        from config import UNIFIED_TURNOVER
+        base=UNIFIED_TURNOVER|dict(seed=seed,ticks=ticks,every=every,perturb='none',intervention_tick=0,target_mode=0,slot=0)
+        if scale:base.update(scale)
+        return [('unified development',base),('energy-limited lifecycle',base|dict(turnover_rate=0)),('bilinear sampling',base|dict(cubic_sampling=0)),('coupled steering',base|dict(independent_steering=0)),('softsign recurrence',base|dict(neural_tanh=0)),('no pressure',base|dict(pressure=0)),('no inherited memory',base|dict(daughter_noise=-1))]
     if reference:
         from config import REFERENCE_SINGLE
         base=REFERENCE_SINGLE|dict(seed=seed,ticks=ticks,every=every,perturb='none',intervention_tick=0,target_mode=0,slot=0)
@@ -45,7 +55,7 @@ def write_report(folder,rows):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--engine',type=Path,default=ROOT/'target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe');p.add_argument('--adapters',default='auto');p.add_argument('--seeds',default='42');p.add_argument('--ticks',type=int,default=20000);p.add_argument('--every',type=int,default=200);p.add_argument('--timeout',type=int,default=1800);p.add_argument('--output',type=Path);p.add_argument('--grid',type=int);p.add_argument('--initial',type=int);p.add_argument('--capacity',type=int);p.add_argument('--extended',action='store_true',help='Add five matched controls for immigration, ambient energy, coupling, transport and directional secretion');p.add_argument('--cohesion',action='store_true',help='Focused two-arm directional secretion comparison');p.add_argument('--peer',action='store_true',help='Matched ablations of new peer-inspired ecology and compact controller');p.add_argument('--polar',action='store_true',help='Matched directional field and gradient ablations');p.add_argument('--structural',action='store_true',help='Native three-grid solver versus legacy and no alignment');p.add_argument('--reference',action='store_true',help='Frozen single-genome reference; isolate preferred density, pressure, alignment and daughter memory');a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--engine',type=Path,default=ROOT/'target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe');p.add_argument('--adapters',default='auto');p.add_argument('--seeds',default='42');p.add_argument('--ticks',type=int,default=20000);p.add_argument('--every',type=int,default=200);p.add_argument('--timeout',type=int,default=1800);p.add_argument('--output',type=Path);p.add_argument('--grid',type=int);p.add_argument('--initial',type=int);p.add_argument('--capacity',type=int);p.add_argument('--extended',action='store_true',help='Add five matched controls for immigration, ambient energy, coupling, transport and directional secretion');p.add_argument('--cohesion',action='store_true',help='Focused two-arm directional secretion comparison');p.add_argument('--peer',action='store_true',help='Matched ablations of new peer-inspired ecology and compact controller');p.add_argument('--polar',action='store_true',help='Matched directional field and gradient ablations');p.add_argument('--structural',action='store_true',help='Native three-grid solver versus legacy and no alignment');p.add_argument('--reference',action='store_true',help='Frozen single-genome reference; isolate preferred density, pressure, alignment and daughter memory');p.add_argument('--unified',action='store_true',help='Matched unified ecology mechanism ablations');p.add_argument('--development',action='store_true',help='Enriched controller, identity, lifecycle and pressure ablations');a=p.parse_args()
     seeds=list(dict.fromkeys(int(x) for x in a.seeds.split(',')))
     if not seeds or any(not 0<=s<=2147483647 for s in seeds) or a.every<1 or a.ticks//a.every<4 or a.timeout<1:p.error('Require valid seeds, positive timeout and at least four sample intervals.')
     engine=str(a.engine.resolve(strict=True));listing=subprocess.run([engine,'--list-adapters'],cwd=ROOT,capture_output=True,text=True,check=True);found=launch.parse_adapters(listing.stdout+'\n'+listing.stderr)
@@ -57,9 +67,9 @@ def main():
     for seed_index,seed in enumerate(seeds):
         # Each matched seed stays on one physical adapter; never confound arm with adapter.
         adapter=ids[seed_index%len(ids)]
-        for label,c in arms(seed,a.ticks,a.every,a.extended,scale,a.cohesion,a.peer,a.polar,a.structural,a.reference):
+        for label,c in arms(seed,a.ticks,a.every,a.extended,scale,a.cohesion,a.peer,a.polar,a.structural,a.reference,a.unified,a.development):
             launch.validate(c|{'adapters':f'{adapter},{adapter},{adapter}'},found);jobs.append((len(jobs),adapter,label,c))
-    (folder/'protocol.json').write_text(json.dumps({'template':arms(seeds[0],a.ticks,a.every,a.extended,scale,a.cohesion,a.peer,a.polar,a.structural,a.reference)[0][1],'seeds':seeds,'ticks':a.ticks,'every':a.every,'adapters':ids,'arms':[n for n,c in arms(seeds[0],a.ticks,a.every,a.extended,scale,a.cohesion,a.peer,a.polar,a.structural,a.reference)],'notes':'Same seed/adapter for each matched set. No intervention or cell fitness.'},indent=2),encoding='utf-8')
+    (folder/'protocol.json').write_text(json.dumps({'template':arms(seeds[0],a.ticks,a.every,a.extended,scale,a.cohesion,a.peer,a.polar,a.structural,a.reference,a.unified,a.development)[0][1],'seeds':seeds,'ticks':a.ticks,'every':a.every,'adapters':ids,'arms':[n for n,c in arms(seeds[0],a.ticks,a.every,a.extended,scale,a.cohesion,a.peer,a.polar,a.structural,a.reference,a.unified,a.development)],'notes':'Same seed/adapter for each matched set. No intervention or cell fitness.'},indent=2),encoding='utf-8')
     cancel=threading.Event();rows=[]
     def worker(adapter):
         for i,_,label,c in (j for j in jobs if j[1]==adapter):

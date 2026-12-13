@@ -1,0 +1,128 @@
+H8, developmental_controller=0: stored lanes=8, stride=168 B, action word=37, identity offset=20; expected shader strings match.
+H16, developmental_controller=0: stored lanes=16, stride=200 B, action word=45, identity offset=28; expected shader strings match.
+H8, developmental_controller=1: stored lanes=32, stride=264 B, action word=61, identity offset=20; expected shader strings match.
+H16, developmental_controller=1: stored lanes=40, stride=296 B, action word=69, identity offset=28; expected shader strings match.
+
+Static reproduction of shader string substitutions, not Rust or GPU execution.
+Verified src/main.rs is byte-equivalent outside the amended test.
+
+PASS: 10,000 proportional-allocation fixtures; 1,000 conservative periodic diffusion fixtures (Python formulas only).
+PASS: uniform/linear field slopes, repulsion and signed affinity, 10,000 disabled-force and bounded-velocity fixtures (Python formulas only).
+PASS: expanded ABI formulas; 10,000 reserve budget fixtures; 1,000 moving source fixtures (Python reference only).
+test_genome_only_fixed_environment (__main__.Checks.test_genome_only_fixed_environment) ... ok
+test_mutation (__main__.Checks.test_mutation) ... ok
+test_schedules (__main__.Checks.test_schedules) ... ok
+test_scores (__main__.Checks.test_scores) ... ok
+test_shader_host_layout (__main__.Checks.test_shader_host_layout) ... ok
+test_transport_conservation (__main__.Checks.test_transport_conservation) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.666s
+
+OK
+test_matched (__main__.Test.test_matched) ... ok
+test_neighbor_identity (__main__.Test.test_neighbor_identity) ... ok
+test_ring_and_wrap (__main__.Test.test_ring_and_wrap) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.004s
+
+OK
+test_contended_grants (__main__.Checks.test_contended_grants) ... ok
+test_coupling (__main__.Checks.test_coupling) ... ok
+test_immigrant_accounting (__main__.Checks.test_immigrant_accounting) ... ok
+test_mixed_geometry_and_preview (__main__.Checks.test_mixed_geometry_and_preview) ... ok
+test_separable_mass (__main__.Checks.test_separable_mass) ... ok
+test_template_and_controls (__main__.Checks.test_template_and_controls) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.859s
+
+OK
+test_moving_rim (__main__.Checks.test_moving_rim) ... ok
+test_packed_offsets (__main__.Checks.test_packed_offsets) ... ok
+test_ports_mass (__main__.Checks.test_ports_mass) ... ok
+test_quiet_preview (__main__.Checks.test_quiet_preview) ... ok
+test_template (__main__.Checks.test_template) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.012s
+
+OK
+test_controls (__main__.Checks.test_controls) ... ok
+test_density_restoring_force (__main__.Checks.test_density_restoring_force) ... ok
+test_energy (__main__.Checks.test_energy) ... ok
+test_gene_sizes (__main__.Checks.test_gene_sizes) ... ok
+test_source_abi_and_binding (__main__.Checks.test_source_abi_and_binding) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.047s
+
+OK
+test_config_and_legacy (__main__.PolarChecks.test_config_and_legacy) ... ok
+test_gradient (__main__.PolarChecks.test_gradient) ... ok
+test_retention_and_alignment (__main__.PolarChecks.test_retention_and_alignment) ... ok
+test_signed_vector_and_budget (__main__.PolarChecks.test_signed_vector_and_budget) ... ok
+test_source (__main__.PolarChecks.test_source) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.030s
+
+OK
+test_controls_and_legacy_import (__main__.CheckpointChecks.test_controls_and_legacy_import) ... ok
+test_native_gradient_units (__main__.CheckpointChecks.test_native_gradient_units) ... ok
+test_native_layout_and_flux (__main__.CheckpointChecks.test_native_layout_and_flux) ... ok
+test_source_contract (__main__.CheckpointChecks.test_source_contract) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.251s
+
+OK
+test_decay (__main__.Release14.test_decay) ... ok
+test_medium_density (__main__.Release14.test_medium_density) ... ok
+test_relative_motor_rotation (__main__.Release14.test_relative_motor_rotation) ... ok
+test_scaled_worlds_and_legacy (__main__.Release14.test_scaled_worlds_and_legacy) ... ok
+test_voids (__main__.Release14.test_voids) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.036s
+
+OK
+test_archive_novelty (__main__.Release16.test_archive_novelty) ... ok
+test_candidates (__main__.Release16.test_candidates) ... ok
+test_pairs_exact (__main__.Release16.test_pairs_exact) ... ok
+test_preview_founder (__main__.Release16.test_preview_founder) ... ok
+test_representatives (__main__.Release16.test_representatives) ... ok
+test_streaming_measurement (__main__.Release16.test_streaming_measurement) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.279s
+
+OK
+test_frozen_search (__main__.EnvironmentChecks.test_frozen_search) ... ok
+test_genome_modes (__main__.EnvironmentChecks.test_genome_modes) ... ok
+test_partition (__main__.EnvironmentChecks.test_partition) ... ok
+test_profiles (__main__.EnvironmentChecks.test_profiles) ... ok
+test_scenarios (__main__.EnvironmentChecks.test_scenarios) ... ok
+test_worlds (__main__.EnvironmentChecks.test_worlds) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 5.964s
+
+OK
+test_mapped (__main__.ReferenceChecks.test_mapped) ... ok
+test_native (__main__.ReferenceChecks.test_native) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.001s
+
+OK
+test_ablation (__main__.DevelopmentChecks.test_ablation) ... ok
+test_algebra (__main__.DevelopmentChecks.test_algebra) ... ok
+test_defaults (__main__.DevelopmentChecks.test_defaults) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.002s
+
+OK
+All portable reference checks passed.

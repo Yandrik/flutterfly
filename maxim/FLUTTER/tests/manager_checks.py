@@ -15,6 +15,11 @@ FOUND={0:('DiscreteGpu','Vulkan','0: Mock discrete Vulkan'),1:('DiscreteGpu','Vu
 def mock_engine():
     a=sys.argv[2:];a.remove('--verify-weights');record='--record-snapshots' in a
     if record:a.remove('--record-snapshots')
+    profile='--gpu-profile' in a
+    if profile:a.remove('--gpu-profile')
+    manual='--analysis-on-demand' in a;no_report='--no-report-file' in a
+    for flag in ('--analysis-on-demand','--no-report-file','--final-only-files'):
+        if flag in a:a.remove(flag)
     c=dict(zip(a[::2],a[1::2]));n=int(c['--grid']);ticks=int(c['--ticks']);out=Path(c['--out']);pop=int(c['--initial'])
     if ticks==17:print('deliberate mock failure',flush=True);return 9
     import socket,struct
@@ -29,9 +34,16 @@ def mock_engine():
         if not sock or record:
             tmp=out/'latest.tmp';tmp.write_bytes(payload);os.replace(tmp,out/'latest.json')
     frame(0)
-    if ticks==launch.SMOKE_TICKS or 0<ticks<500:frame(ticks);return 0
+    if ticks==launch.SMOKE_TICKS or 0<ticks<500:
+        frame(ticks)
+        if not no_report:(out/'performance.json').write_text(json.dumps({'ticks':ticks,'gpu_profile':[{'profile':{'requested':profile}}]}))
+        return 0
     for t in range(1,1000):
-        time.sleep(.05);frame(t)
+        time.sleep(.05)
+        request=out/'analysis.request'
+        # The manual policy's mock keeps the initial committed detail until a request,
+        # pause or stop. Existing matched-world tests retain periodic detail.
+        if not manual or request.exists() or (out/'pause.request').exists() or (out/'stop.request').exists():frame(t)
         if (out/'stop.request').exists():return 0
         flag=out/'pause.request';ack=out/'paused.ack'
         if flag.exists():
@@ -44,7 +56,7 @@ class ManagerTest(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.m=launch.Manager(str(MOCK),FOUND,launch.DEFAULT,Path(self.tmp.name));self.server=launch.ThreadingHTTPServer(('127.0.0.1',0),launch.Handler);self.server.manager=self.m;self.url=f'http://127.0.0.1:{self.server.server_port}';self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start();orig=launch.engine_args;self.patcher=patch.object(launch,'engine_args',lambda *a:[sys.executable,str(MOCK),'--mock-engine',*orig(*a)[1:]]);self.patcher.start()
     def tearDown(self):
-        self.m.stop();self.server.shutdown();self.server.server_close();self.thread.join();self.patcher.stop();self.tmp.cleanup()
+        self.m.close();self.server.shutdown();self.server.server_close();self.thread.join();self.patcher.stop();self.tmp.cleanup()
     def req(self,path,body=None,token=True,headers=None):
         h=dict(headers or {});data=None
         if body is not None:
@@ -59,8 +71,60 @@ class ManagerTest(unittest.TestCase):
             if d['phase']=='failed' and phase!='failed':self.fail(d)
             time.sleep(.05)
         self.fail(f'timed out waiting for {phase}: {self.m.status()}')
+    def test_pure_exploration_and_explicit_persistence(self):
+        c=launch.REFERENCE_TEMPLATE|dict(grid=24,initial=64,capacity=128,ticks=10000,every=50,experiment_mode=1,perturb='none')
+        a=self.req('/api/start',c);d=self.until('running');r=a['run'];temp=self.m.out.parent
+        self.assertEqual(d['analysis_policy'],'manual');self.assertFalse(d['persistent']);self.assertFalse(d['save_diagnostics'])
+        self.assertFalse((Path(self.tmp.name)/r).exists());self.assertFalse((temp/'simulation.log').exists());self.assertFalse((temp/'config.json').exists())
+        t=self.req('/api/frame?run='+r)['tick'];time.sleep(.2);self.assertEqual(self.req('/api/frame?run='+r)['tick'],t)
+        self.req('/api/analysis',{'run':r});time.sleep(.2);self.assertGreater(self.req('/api/frame?run='+r)['tick'],t)
+        self.req('/api/stop',{});self.until('stopped');self.assertIsNone(self.req('/api/performance?run='+r)['report']);self.assertFalse((self.m.out/'performance.json').exists())
+        with urlopen(self.url+'/api/report?run='+r) as resp:
+            with zipfile.ZipFile(io.BytesIO(resp.read())) as z:
+                self.assertIn('out/latest.json',z.namelist());self.assertIn('config.json',z.namelist());self.assertNotIn('simulation.log',z.namelist());self.assertEqual(json.loads(z.read('config.json'))['grid'],24)
+        a=self.req('/api/start',c|{'ticks':200,'save_diagnostics':True});d=self.until('completed')
+        self.assertFalse(temp.exists());self.assertTrue(d['persistent']);self.assertTrue((Path(self.tmp.name)/a['run']/'simulation.log').exists());self.assertIsNotNone(self.req('/api/performance?run='+a['run'])['report'])
+        with self.assertRaises(HTTPError):self.req('/api/start',c|{'save_diagnostics':'yes'})
+    def test_latest_only_long_poll(self):
+        import socket,struct
+        stream=launch.FrameStream()
+        try:
+            with socket.create_connection(('127.0.0.1',stream.port)) as conn:
+                conn.sendall(stream.token.encode())
+                def send(data):conn.sendall(struct.pack('<BI',2,len(data))+data)
+                send(b'one');tag,data=stream.newer(2,'');self.assertEqual(data,b'one')
+                result=[];t=threading.Thread(target=lambda:result.append(stream.newer(2,tag,1)));t.start();time.sleep(.03);self.assertTrue(t.is_alive())
+                send(b'two');t.join(1);self.assertFalse(t.is_alive());self.assertEqual(result[0][1],b'two');self.assertNotEqual(result[0][0],tag)
+                start=time.monotonic();self.assertEqual(stream.newer(2,result[0][0],.02),result[0]);self.assertGreaterEqual(time.monotonic()-start,.01)
+                send(b'three');self.assertEqual(stream.newer(2,result[0][0])[1],b'three')
+        finally:stream.close()
+    def test_performance_report(self):
+        c=launch.REFERENCE_TEMPLATE|dict(grid=24,initial=64,capacity=128,ticks=20,every=20,gpu_profile=True)
+        self.req('/api/start',c);d=self.until('completed')
+        self.assertTrue(d['gpu_profile']);self.assertNotIn('gpu_profile',d['config'])
+        r=self.req('/api/performance?run='+d['run']);self.assertTrue(r['report']['gpu_profile'][0]['profile']['requested'])
+        self.assertIsNone(self.req('/api/performance?run=not-current')['report'])
+        with self.assertRaises(HTTPError):self.req('/api/start',c|{'gpu_profile':'yes'})
+
+    def test_observation_policy_and_manual_refresh(self):
+        c=launch.REFERENCE_TEMPLATE|dict(grid=24,initial=64,capacity=128,ticks=10000,every=50,experiment_mode=1,analysis_policy='sparse',gpu_profile=True,profile_start_tick=5000)
+        a=self.req('/api/start',c);d=self.until('running');r=a['run'];out=Path(self.tmp.name)/r/'out'
+        self.assertEqual(d['analysis_min_ms'],5000);self.assertEqual(d['profile_start_tick'],5000)
+        self.assertNotIn('analysis_policy',d['config']);self.assertNotIn('profile_start_tick',d['config'])
+        self.assertTrue(self.req('/api/analysis',{'run':r})['requested']);self.assertTrue((out/'analysis.request').exists())
+        with self.assertRaises(HTTPError):self.req('/api/analysis',{'run':'old'})
+        self.req('/api/pause',{});self.until('paused')
+        with self.assertRaises(HTTPError):self.req('/api/analysis',{'run':r})
+        self.req('/api/stop',{});self.until('stopped')
+        for bad in ({'analysis_policy':'unknown'},{'profile_start_tick':-1},{'profile_start_tick':True}):
+            with self.assertRaises(HTTPError):self.req('/api/start',c|bad)
+        self.req('/api/start',c|{'ticks':200,'analysis_policy':'auto','gpu_profile':False});d=self.until('completed');self.assertEqual(d['analysis_min_ms'],2000)
+        with urlopen(self.url+'/api/frame?run='+d['run']) as resp:tag=resp.headers['ETag'];self.assertGreater(len(resp.read()),0)
+        with urlopen(self.url+'/api/frame?run='+d['run']+'&after='+tag) as resp:self.assertEqual(resp.status,204)
+        self.req('/api/start',c|{'ticks':200,'record_snapshots':True,'gpu_profile':False});d=self.until('completed');self.assertEqual(d['analysis_min_ms'],0)
+
     def test_presets_and_validation(self):
-        m=self.req('/api/meta');self.assertEqual(len(m['presets']),len(launch.PRESETS));self.assertEqual(m['version'],'0.21.0')
+        m=self.req('/api/meta');self.assertEqual(len(m['presets']),len(launch.PRESETS));self.assertEqual(m['version'],'0.30')
         for asset in ('/app.js','/optics.js','/morphology.js','/style.css'):
             with urlopen(self.url+asset) as res:self.assertEqual(res.status,200);self.assertGreater(len(res.read()),100)
         for p in m['presets']:launch.validate(p['config'],FOUND)
@@ -77,7 +141,7 @@ class ManagerTest(unittest.TestCase):
         import discover
         a=self.req('/api/start',dict(grid=16,initial=8,capacity=32,ticks=0,every=50,intervention_tick=2000,hidden_size=16,weight_index=8576));self.until('running')
         self.req('/api/pause',{});self.until('paused');self.req('/api/stop',{});self.until('stopped')
-        self.assertTrue((Path(self.tmp.name)/a['run']/'out'/'stop.request').exists())
+        self.assertTrue((self.m.out/'stop.request').exists())
         def fake(engine,folder,index,adapter,config,parent,timeout,cancel,checkpoint=False):
             trial=folder/f'trial-{index:04d}';trial.mkdir();(trial/'preview.png').write_bytes(b'PNG fixture')
             return dict(id=index,adapter=adapter,parent=parent,path=trial.name,config=config,valid=True,status='complete',score=.5+index*.1,descriptor=[index%8,1],population=30,generation=4,ticks_per_second=100,background_coverage=.4,dense_fraction=.3)
@@ -103,7 +167,7 @@ class ManagerTest(unittest.TestCase):
         self.req('/api/stop',{});self.until('stopped')
     def test_live_stream_and_speed(self):
         a=self.req('/api/start',dict(grid=16,initial=8,capacity=32,ticks=10000,every=50));r=a['run'];self.until('running')
-        out=Path(self.tmp.name)/r/'out';self.assertEqual((out/'view.settings').read_text(),'20 0')
+        out=self.m.out;self.assertEqual((out/'view.settings').read_text(),'20 0')
         with urlopen(self.url+'/api/live?run='+r) as res:self.assertEqual(res.status,204)
         live={'tick':12,'grid':16,'worlds':[[[0,0,0,1,2,.01,.02,2048,12,0,0]]]*3}
         (out/'live.json').write_text(json.dumps(live))

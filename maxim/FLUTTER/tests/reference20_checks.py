@@ -1,13 +1,13 @@
 import json,sys,unittest
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'tools'))
-from config import REFERENCE_TEMPLATE, REFERENCE_SINGLE, PRESETS,TEMPLATE
+from config import LEGACY_REFERENCE_TEMPLATE as REFERENCE_TEMPLATE, REFERENCE_SINGLE, ARCHIVED_PRESETS as PRESETS,TEMPLATE
 from launch import validate
 import study
 FOUND={0:('DiscreteGpu','Vulkan','Fixture')}
 class ReferenceChecks(unittest.TestCase):
     def test_native(self):
-        a=json.loads((ROOT/'web/reference/peer-512.json').read_text());b=json.loads((ROOT/'web/reference/peer-128.json').read_text())
+        a=json.loads((ROOT/'docs/archive/peer-configs/peer-512.json').read_text());b=json.loads((ROOT/'docs/archive/peer-configs/peer-128.json').read_text())
         self.assertEqual(len(a),73)
         self.assertEqual((a['preset_name'],a['num_oases'],a['ambient_energy'],a['turnover_rate'],a['rnn_hidden'],a['init_mode']),('clonal_butterfly_512',0,.006,.012,16,'clonal'))
         self.assertEqual((a['initial_pop'],a['target_pop'],a['max_cells']),(10000,45000,80000))

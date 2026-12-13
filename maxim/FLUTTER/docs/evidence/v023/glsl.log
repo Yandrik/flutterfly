@@ -1,0 +1,7 @@
+EGL software renderer: llvmpipe (LLVM 19.1.7, 256 bits) OpenGL ES 3.2 Mesa 25.0.7-2
+PASS: splat
+PASS: macro
+PASS: scene
+PASS: bright
+PASS: blur
+PASS: final
