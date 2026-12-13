@@ -1,6 +1,6 @@
 [package]
 name = "flutter-wgpu"
-version = "0.16.0"
+version = "0.22.0"
 edition = "2021"
 [dependencies]
 wgpu = "=0.19.4"

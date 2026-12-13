@@ -1,11 +1,12 @@
 """Simulation configuration schema and reproducible historical templates."""
 SCHEMA = {
     'grid': (int,8,1024,64,'Field resolution'),
+    'experiment_mode': (int,0,1,0,'Run mode (0 = matched A/B/C, 1 = observe one world)'),
     'initial': (int,1,1000000,256,'Founding cells / world'),
     'capacity': (int,1,1000000,3072,'Cell capacity / world'),
     'ticks': (int,0,2147483647,100000,'Tick limit (0 = until stopped)'),
     'every': (int,1,2147483647,100,'Snapshot interval'),
-    'seed': (int,0,2147483647,42,'Random seed'),
+    'seed': (int,0,2147483647,42,'World seed'),
     'slot': (int,0,999999,0,'Perturbed founding slot'),
     'delta': (float,-0.1,0.1,0.001,'Perturbation magnitude'),
     'supply': (int,0,400,75,'Resource supply (%)'),
@@ -17,7 +18,7 @@ SCHEMA = {
     'mutation_step': (float,0,1,0.12,'Mutation step width'),
     'signal_decay': (int,2,256,16,'Signal decay divisor'),
     'signal_diff': (int,4,128,8,'Signal diffusion divisor'),
-    'uptake': (int,1,64,64,'Maximum energy uptake'),
+    'uptake': (int,1,128,64,'Maximum energy uptake'),
     'resource_mode': (int,0,2,2,'Energy sources'),
     'donation': (int,0,1,1,'Energy reserve exchange'),
     'pressure': (int,0,200,0,'Local density pressure (%)'),
@@ -62,6 +63,16 @@ SCHEMA = {
     'medium_flow': (int,0,2,0,'Medium field (0 instant, 1 density, 2 flow)'),
     'daughter_noise': (int,-1,100,-1,'Daughter memory noise (% amplitude, -1 resets)'),
     'mutation_budget': (float,-1,64,-1,'Expected neural mutations / birth'),
+    'identity_enabled': (int,0,1,1,'Persistent identity feedback (ablation switch)'),
+    'developmental_controller': (int,0,1,0,'Persistent identity and richer neural outputs'),
+    'developmental_lifecycle': (int,0,1,0,'Crowding-aware regulated lifecycle and steric pressure'),
+    'cubic_sampling': (int,0,1,0,'Cubic B-spline sensing (0 = bilinear)'),
+    'independent_steering': (int,0,1,0,'Dedicated steering outputs (0 = legacy coupling)'),
+    'neural_tanh': (int,0,1,0,'Tanh activation (0 = softsign)'),
+    'turnover_rate': (float,0,0.25,0,'Regulated turnover probability per tick (0 = starvation)'),
+    'turnover_target': (int,1,95,56,'Turnover target (% of capacity)'),
+    'medium_lifetime': (int,0,4096,0,'Medium signal lifetime (0 = derived)'),
+    'long_lifetime': (int,0,4096,0,'Long signal lifetime (0 = derived)'),
 }
 DEFAULT = {k:v[3] for k,v in SCHEMA.items()} | {'perturb':'weight','adapters':'auto','record_snapshots':False}
 # One reference-oriented template; historical experiments remain reproducible.
@@ -103,7 +114,7 @@ REFERENCE_TEMPLATE = REFERENCE_ENV | dict(grid=128, initial=625, capacity=5000,
 REFERENCE_SINGLE = REFERENCE_TEMPLATE | dict(genome_groups=1, controller_mode=1,
     mutation_budget=0, trait_mutation=0)
 
-PRESETS = [
+ARCHIVED_PRESETS = [
     ('Reference (mapped)','Peer clonal resource schedule mapped to integer FLUTTER units, with local geometry. Physics and lifecycle differ; exact native config is downloadable.', REFERENCE_TEMPLATE),
     ('Reference · single genome','Same mapped environment, one frozen founding genome, no immigration. No intervention.', REFERENCE_SINGLE),
     ('Reference · no custom cohesion','Single-genome reference with passive density preference, pressure and direct alignment disabled. Neural motor remains active.', REFERENCE_SINGLE | dict(niche_strength=0,pressure=0,affinity=0,chemotaxis=0,alignment_strength=0)),
@@ -134,4 +145,50 @@ PRESETS = [
     ('Small microscope','Fewer cells and a smaller world for inspection.',dict(grid=32,initial=32,capacity=512,source_radius=4,every=25)),
 ]
 
+
+
+# All active templates use FLUTTER's single simulator and configuration schema.
+# Historical defaults remain available for explicit CLI controls, not another runtime.
+LEGACY_REFERENCE_TEMPLATE = REFERENCE_TEMPLATE.copy()
+LEGACY_REFERENCE_ENV = REFERENCE_ENV.copy()
+UNIFIED_ENV = REFERENCE_ENV | dict(cubic_sampling=1, independent_steering=1, neural_tanh=1,
+    memory_percent=35, pressure=12, niche_strength=0, chemistry_strength=0, signal_cost=1,
+    medium_lifetime=96, long_lifetime=256, daughter_noise=8, affinity=0, chemotaxis=0,
+    alignment_strength=0, directional_signals=0, immigration_period=0)
+UNIFIED_TEMPLATE = UNIFIED_ENV | dict(grid=128, initial=625, capacity=5000, hidden_size=16,
+    seed=42, ticks=0, perturb='none', intervention_tick=0, genome_groups=0, controller_mode=0)
+UNIFIED_SHARED = UNIFIED_TEMPLATE | dict(genome_groups=1, controller_mode=1, mutation_budget=0, trait_mutation=0)
+UNIFIED_TURNOVER = UNIFIED_SHARED | dict(turnover_rate=.02, turnover_target=56)
+V023_PRESETS = [
+    ('Evolution','Independent heritable genomes; field-mediated steering and energy-limited reproduction.',UNIFIED_TEMPLATE),
+    ('Shared genome','One immutable genome, independent recurrent memory; energy-limited reproduction.',UNIFIED_SHARED),
+    ('Development','Shared genome with explicit stochastic population feedback; energy is conserved at division.',UNIFIED_TURNOVER),
+    ('Four cohorts','Four immutable genome banks in the same regulated ecology.',UNIFIED_TURNOVER | dict(genome_groups=4)),
+    ('Resource islands','Private evolution with moving energy patches.',UNIFIED_TEMPLATE | dict(supply=100,ambient=2,source_count=6,source_radius=12)),
+    ('Quick validation','Tiny finite no-op test of the unified kernel.',UNIFIED_TEMPLATE | dict(grid=24,initial=64,capacity=128,ticks=200,every=20)),
+]
+# Peer search_default(): 512², 45,000 founders, 100,000 cap, 60,000 target.
+# Divide populations by 16 for 128², keep model coefficients at the same units.
+# We retain FLUTTER's integer nutrient/field solver and do not claim native peer parity.
+DEVELOPMENT_TEMPLATE = UNIFIED_SHARED | dict(grid=128,initial=2813,capacity=6250,
+    seed=42,experiment_mode=1,developmental_controller=1,developmental_lifecycle=1,
+    turnover_rate=.012,turnover_target=60,uptake=97,basal=11,move_cost=15,
+    pressure=175,medium_flow=1,polar_turn=10,memory_percent=50,
+    division_cost=225,signal_decay=32,medium_lifetime=96,long_lifetime=256,
+    perturb='none',intervention_tick=0,target_mode=0,slot=0)
+# Preserve useful controls as complete templates; no presets promise morphology.
+ACTIVE_PRESETS = [
+    ('Development','Default: one shared genome, persistent cellular identity and regulated turnover; peer search density.',DEVELOPMENT_TEMPLATE),
+    ('Four cohorts','Four frozen genome banks compete in the same developmental ecology.',DEVELOPMENT_TEMPLATE | dict(genome_groups=4)),
+    ('Evolution','Private genomes; energy-limited selection with the enriched controller.',DEVELOPMENT_TEMPLATE | dict(genome_groups=0,controller_mode=0,turnover_rate=0,mutation_budget=.6,trait_mutation=.06)),
+    ('Resource islands','Shared development under moving resource gradients, not preprogrammed organisms.',DEVELOPMENT_TEMPLATE | dict(supply=100,ambient=2,source_count=6,source_radius=12)),
+    ('Delayed intervention','Three matched worlds; perturb one living cell at tick 5,000.',DEVELOPMENT_TEMPLATE | dict(experiment_mode=0,perturb='position',intervention_tick=5000,target_mode=1,delta=.01)),
+    ('Quick validation','Tiny finite matched no-op control. Not a morphology preset.',DEVELOPMENT_TEMPLATE | dict(experiment_mode=0,grid=24,initial=99,capacity=220,ticks=200,every=20)),
+]
+# Archive earlier recipes rather than duplicate active labels.
+PRESETS = ACTIVE_PRESETS + [('v0.23 · '+n,d,p) for n,d,p in V023_PRESETS] + ARCHIVED_PRESETS
+REFERENCE_TEMPLATE = DEVELOPMENT_TEMPLATE
+# Profile categories remain independent of run mode and controller architecture.
+# Use the new physical defaults but keep allocation/lifecycle controls separate.
+REFERENCE_ENV = DEVELOPMENT_TEMPLATE.copy()
 

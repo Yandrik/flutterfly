@@ -1,0 +1,12 @@
+{
+  "unchanged_from": "0.22.1",
+  "files": {
+    "Cargo.lock": "4887845f00cf6b5e8fb61be6da205740534cf90b8ee6fc1736b3a9b01d686d7b",
+    "Cargo.toml": "6c962fddcb583981c02003cfa84cb6b2ee37250af57997ce3ba42b4287588b80",
+    "src/bank.rs": "75d63810427180aae47279ea5601b53692b2145a105ab4b1992e15dc862de2e5",
+    "src/checkpoint.rs": "e7831f3b5ad3f6b2d0b28982a2b60ea3bcd97eaaeeda76c67d38951017f8c904",
+    "src/live.wgsl": "3d5dfcd28dc844584350129f9523e8b5e25d2707b285019ef10a98b725258921",
+    "src/main.rs": "d6c5e9824211acd47c2a1c66c912db8fd73a1c929d16b23fd4a4ff93fb2d98a9",
+    "src/sim.wgsl": "3597af86c2da00ba9fa1cd880eb407e521ccd90ce1c260d4aea596e3ad34c99b"
+  }
+}

@@ -1,3 +1,5 @@
+> Historical baseline documentation. For the 0.22 single-core source candidate and its separate validation status, see [UNIFIED_CONSOLIDATION.md](UNIFIED_CONSOLIDATION.md).
+
 # Consolidation plan and current contracts
 
 ## One application, two numerical models

@@ -24,14 +24,49 @@ function analyze(points,grid,prev=null,tick=0){
 }
 function smoothDensity(arr,n){const out=new Float32Array(n*n);for(let y=0;y<n;y++)for(let x=0;x<n;x++){let s=0;for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++)s+=(dx===0?2:1)*(dy===0?2:1)*arr[((y+dy+n)%n)*n+(x+dx+n)%n];out[y*n+x]=s/16;}return out;}
 // Bounded nearest-neighbor sampling for the optional observational overlay. No physics.
-function nearPairs(points,grid,radius=1.4){const n=Math.max(2,Math.floor(grid/radius)),bins=new Map(),wrap=(x,m)=>((x%m)+m)%m,key=p=>`${p.slot}:${p.born}:${p.founder}`,delta=(x,y)=>wrap(y-x+grid/2,grid)-grid/2;
- const bin=p=>[Math.min(n-1,Math.floor(wrap(p.x,grid)*n/grid)),Math.min(n-1,Math.floor(wrap(p.y,grid)*n/grid))];
- for(const p of points){const [x,y]=bin(p),k=y*n+x;if(!bins.has(k))bins.set(k,[]);bins.get(k).push(p);}const pairs=new Map();
- for(const p of points){const [x,y]=bin(p),a=key(p),candidates=[],seen=new Set();for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){const id=wrap(y+dy,n)*n+wrap(x+dx,n);if(seen.has(id))continue;seen.add(id);const cell=bins.get(id)||[],step=Math.max(1,Math.ceil(cell.length/32));for(let k=0;k<cell.length;k+=step){const q=cell[k],b=key(q);if(a===b)continue;const u=delta(p.x,q.x),v=delta(p.y,q.y),d=u*u+v*v;if(d<=radius*radius)candidates.push([d,b]);}}candidates.sort((a,b)=>a[0]-b[0]||a[1].localeCompare(b[1]));for(const [,b] of candidates.slice(0,4)){const edge=a<b?[a,b]:[b,a];pairs.set(edge.join('|'),edge);}}return pairs;}
+function nearPairs(points,grid,radius=1.4){
+ // Observation-only SoA/CSR spatial bins. Stable cell order and original per-bin
+ // subsampling are preserved, including tie-breaking and toroidal seams.
+ const n=Math.max(2,Math.floor(grid/radius)),size=n*n,N=points.length;
+ const wrap=(x,m)=>((x%m)+m)%m,delta=(x,y)=>wrap(y-x+grid/2,grid)-grid/2;
+ const key=new Array(N),xs=new Float64Array(N),ys=new Float64Array(N),binOf=new Float64Array(N);
+ // Huge grids or tiny arbitrary radii use sparse bins instead of allocating a dense table.
+ const dense=size<=Math.max(65536,N*8)&&size<=4194304;
+ const bins=dense?null:new Map(),counts=dense?new Uint32Array(size+1):null;
+ for(let i=0;i<N;i++){const p=points[i],x=Math.min(n-1,Math.floor(wrap(p.x,grid)*n/grid)),y=Math.min(n-1,Math.floor(wrap(p.y,grid)*n/grid)),b=y*n+x;
+   key[i]=`${p.slot}:${p.born}:${p.founder}`;xs[i]=p.x;ys[i]=p.y;binOf[i]=b;
+   if(dense)counts[b+1]++;else{let a=bins.get(b);if(!a){a=[];bins.set(b,a);}a.push(i);}
+ }
+ let indices=null;
+ if(dense){for(let i=1;i<counts.length;i++)counts[i]+=counts[i-1];const write=counts.slice(0,-1);indices=new Uint32Array(N);for(let i=0;i<N;i++)indices[write[binOf[i]]++]=i;}
+ const pairs=new Map(),neighborCache=new Map(),r2=radius*radius;
+ for(let i=0;i<N;i++){
+   const home=binOf[i],a=key[i],x=home%n,y=Math.floor(home/n),candidates=[];let neighbors=neighborCache.get(home);
+   if(!neighbors){neighbors=[];for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){const id=wrap(y+dy,n)*n+wrap(x+dx,n);if(neighbors.includes(id))continue;if(dense?counts[id+1]!==counts[id]:bins.has(id))neighbors.push(id);}neighborCache.set(home,neighbors);}
+   for(const id of neighbors){const cell=dense?indices:bins.get(id),start=dense?counts[id]:0,end=dense?counts[id+1]:cell.length,step=Math.max(1,Math.ceil((end-start)/32));
+     for(let k=start;k<end;k+=step){const j=cell[k],b=key[j];if(a===b)continue;const u=delta(xs[i],xs[j]),v=delta(ys[i],ys[j]),d=u*u+v*v;if(d<=r2)candidates.push([d,b]);}
+   }
+   candidates.sort((a,b)=>a[0]-b[0]||a[1].localeCompare(b[1]));for(let k=0;k<Math.min(4,candidates.length);k++){const b=candidates[k][1],edge=a<b?[a,b]:[b,a];pairs.set(edge.join('|'),edge);}
+ }return pairs;
+}
 function cohesion(points,grid){const n=Math.max(1,Math.floor(grid/2)),count=new Uint32Array(n*n),sx=new Float32Array(n*n),sy=new Float32Array(n*n),speed=new Float32Array(n*n),out=new Map();const wrap=(x,m)=>((x%m)+m)%m,bin=p=>Math.min(n-1,Math.floor(wrap(p.x,grid)*n/grid))+Math.min(n-1,Math.floor(wrap(p.y,grid)*n/grid))*n;
  for(const p of points){let j=bin(p);count[j]++;sx[j]+=p.vx;sy[j]+=p.vy;speed[j]+=Math.hypot(p.vx,p.vy);}
  const cache=new Map();for(const p of points){const j=bin(p);let c=cache.get(j);if(!c){let a=0,b=0,v=0,k=0,seen=new Set();for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){let q=wrap(Math.floor(j/n)+dy,n)*n+wrap(j%n+dx,n);if(seen.has(q))continue;seen.add(q);a+=sx[q];b+=sy[q];v+=speed[q];k+=count[q];}const order=v>1e-6?Math.min(1,Math.hypot(a,b)/v):0,quality=k>=4?order*Math.min(1,(k-1)/12):0,t=Math.max(0,(quality-.6)/.4),s=Math.min(1,quality/.6);c=[.32+.16*s+.37*t,.39+.39*s+.05*t,.44+.27*s-.38*t];cache.set(j,c);}out.set(`${p.slot}:${p.born}:${p.founder}`,c);}return out;
 }
-const api={histogram,lineageDistance,components,analyze,smoothDensity,nearPairs,cohesion};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.FlutterMorphology=api;
+// Observational identity statistics from canonical analysis snapshots (all 16 lanes).
+// Pair distance via sum of squares; O(16N), not all-pairs enumeration.
+function identityStats(points,grid,hidden){
+ const d=16,m=Math.max(1,Math.floor(grid/4)),global=new Float64Array(d),bins=new Map();let n=0,sq=0,active=0;
+ for(const p of points){if(!(Array.isArray(p.hidden)||ArrayBuffer.isView(p.hidden))||p.hidden.length<hidden+d)continue;let norm=0,valid=true;for(let j=0;j<d;j++)if(!Number.isFinite(p.hidden[hidden+j]))valid=false;if(!valid)continue;
+  const wrap=v=>((v%grid)+grid)%grid,b=Math.floor(wrap(p.y)*m/grid)*m+Math.floor(wrap(p.x)*m/grid);let a=bins.get(b);if(!a){a={n:0,sq:0,sum:new Float64Array(d)};bins.set(b,a);}a.n++;n++;
+  for(let j=0;j<d;j++){const v=p.hidden[hidden+j]/1000;norm+=v*v;global[j]+=v;a.sum[j]+=v;}sq+=norm;a.sq+=norm;if(norm/d>=.01)active++;
+ }
+ if(!n)return null;
+ const sumsq=a=>a.reduce((s,v)=>s+v*v,0),variance=Math.max(0,(sq/n-sumsq(global)/(n*n))/d),pairs=n*(n-1)/2;
+ let localPairs=0,localSS=0;for(const a of bins.values())if(a.n>1){localPairs+=a.n*(a.n-1)/2;localSS+=Math.max(0,a.n*a.sq-sumsq(a.sum));}
+ const globalDistance=pairs?Math.sqrt(Math.max(0,n*sq-sumsq(global))/(pairs*d)):null,localDistance=localPairs?Math.sqrt(localSS/(localPairs*d)):null;
+ return {n,rms:Math.sqrt(sq/(n*d)),spread:Math.sqrt(variance),active:active/n,globalDistance,localDistance,localPairs,ratio:globalDistance>1e-8&&localDistance!==null?localDistance/globalDistance:null,binWidth:grid/m};
+}
+const api={histogram,lineageDistance,components,analyze,smoothDensity,nearPairs,cohesion,identityStats};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.FlutterMorphology=api;
 })(typeof globalThis!=='undefined'?globalThis:this);
 

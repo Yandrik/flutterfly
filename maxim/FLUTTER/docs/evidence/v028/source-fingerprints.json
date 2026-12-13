@@ -1,0 +1,34 @@
+{
+  "src/sim.wgsl": {
+    "sha256": "bd91f65dbc4346645e75d80f8aa37e01ec4dc918a3aa8da9cbfc5c97d35b6df6",
+    "identical_to_v027": true
+  },
+  "src/live.wgsl": {
+    "sha256": "6eaffef09c7aa669297ce730531d59f59fc5f8d7e851e476eec7fde91a476898",
+    "identical_to_v027": true
+  },
+  "src/bank.rs": {
+    "sha256": "18c80d9cbd8429e934e658486d2e4087b2a1ee9da71717e3579014f9b46156bf",
+    "identical_to_v027": true
+  },
+  "src/main.rs": {
+    "sha256": "c8a38f52c9b5d61debe47655b85b70b134cb2dd9fd3ddfaf968fee91dd573878",
+    "identical_to_v027": true
+  },
+  "src/checkpoint.rs": {
+    "sha256": "1c0cd8f9174cdba66c655cfd093b0d4bb0a730debf15908331680bf63c87cc24",
+    "identical_to_v027": true
+  },
+  "Cargo.toml": {
+    "sha256": "6c962fddcb583981c02003cfa84cb6b2ee37250af57997ce3ba42b4287588b80",
+    "identical_to_v027": true
+  },
+  "Cargo.lock": {
+    "sha256": "4887845f00cf6b5e8fb61be6da205740534cf90b8ee6fc1736b3a9b01d686d7b",
+    "identical_to_v027": true
+  },
+  "tools/config.py": {
+    "sha256": "596a8f9257d7e27b85ae5c9bcabafe4b46437a54962db0eda68ad3ca26257ea1",
+    "identical_to_v027": true
+  }
+}

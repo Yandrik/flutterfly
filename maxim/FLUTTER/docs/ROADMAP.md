@@ -1,3 +1,5 @@
+> Historical baseline documentation. For the 0.22 single-core source candidate and its separate validation status, see [UNIFIED_CONSOLIDATION.md](UNIFIED_CONSOLIDATION.md).
+
 # FLUTTER roadmap · 0.21
 
 The [consolidation plan](CONSOLIDATION_PLAN.md) owns current architecture and configuration. Read [reference fidelity](REFERENCE_FIDELITY.md) before interpreting [the measured experiments](REFERENCE_EXPERIMENTS.md). The [previous roadmap](archive/ROADMAP_v0.20.md) and previous integration notes describe earlier builds.

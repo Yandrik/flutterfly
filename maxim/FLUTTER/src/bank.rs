@@ -11,11 +11,16 @@ pub(super) fn fingerprint(record: &[f32]) -> String {
 }
 
 pub(super) fn initialize(o: &Opt, weights: &mut [f32]) -> Result<(), Box<dyn std::error::Error>> {
-    let layout = json!({"format":"flutter-bank-1","hidden":o.hidden_size,"precision":"f32",
+    let mut layout = json!({"format":"flutter-bank-1","hidden":o.hidden_size,"precision":"f32",
         "order":"Wi,Wh,bh,Wo,bo,affinity[3],density",
         "inputs":"3x16 fields,energy,velocity[2]","sensor_frame":o.sensor_frame,
         "outputs":"motor[2],uptake,birth,emissions[13] incl steering,reserve",
         "hash":"fnv1a64-le"});
+    if o.developmental_controller==1 {
+        layout["format"]=json!("flutter-bank-2");
+        layout["order"]=json!("Wi,Wh,bh,Wo,bo,leak,Widentity,extra_outputs,identity_gain,identity_bias,traits");
+        layout["outputs"]=json!("18 base,4 independent emissions,4 contour motors,16 identity drives");
+    }
     let stride = o.genome_stride();
     if let Some(path) = &o.bank_input {
         let data: serde_json::Value = serde_json::from_reader(fs::File::open(path)?)?;

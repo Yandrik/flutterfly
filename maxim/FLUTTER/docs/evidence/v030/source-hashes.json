@@ -1,0 +1,62 @@
+{
+  "src/analysis_wire.rs": {
+    "before": "3a477247181c99746ea3ec8a94d7ca5af3ae9fd099228863e724bff01c2a0857",
+    "after": "3a477247181c99746ea3ec8a94d7ca5af3ae9fd099228863e724bff01c2a0857",
+    "byte_identical": true
+  },
+  "src/bank.rs": {
+    "before": "18c80d9cbd8429e934e658486d2e4087b2a1ee9da71717e3579014f9b46156bf",
+    "after": "18c80d9cbd8429e934e658486d2e4087b2a1ee9da71717e3579014f9b46156bf",
+    "byte_identical": true
+  },
+  "src/checkpoint.rs": {
+    "before": "1c0cd8f9174cdba66c655cfd093b0d4bb0a730debf15908331680bf63c87cc24",
+    "after": "1c0cd8f9174cdba66c655cfd093b0d4bb0a730debf15908331680bf63c87cc24",
+    "byte_identical": true
+  },
+  "src/live.wgsl": {
+    "before": "6eaffef09c7aa669297ce730531d59f59fc5f8d7e851e476eec7fde91a476898",
+    "after": "6eaffef09c7aa669297ce730531d59f59fc5f8d7e851e476eec7fde91a476898",
+    "byte_identical": true
+  },
+  "src/main.rs": {
+    "before": "22ecd514373d59983aeb70988e4d9bf93fee44a7c5e054a24cfa693b026af9e9",
+    "after": "b701453568649d8154fd906164efc2ff41d42eb6ac030645bdebf0b163a3dcb6",
+    "byte_identical": false
+  },
+  "src/sim.wgsl": {
+    "before": "bd91f65dbc4346645e75d80f8aa37e01ec4dc918a3aa8da9cbfc5c97d35b6df6",
+    "after": "bd91f65dbc4346645e75d80f8aa37e01ec4dc918a3aa8da9cbfc5c97d35b6df6",
+    "byte_identical": true
+  },
+  "Cargo.toml": {
+    "before": "6c962fddcb583981c02003cfa84cb6b2ee37250af57997ce3ba42b4287588b80",
+    "after": "6c962fddcb583981c02003cfa84cb6b2ee37250af57997ce3ba42b4287588b80",
+    "byte_identical": true
+  },
+  "Cargo.lock": {
+    "before": "4887845f00cf6b5e8fb61be6da205740534cf90b8ee6fc1736b3a9b01d686d7b",
+    "after": "4887845f00cf6b5e8fb61be6da205740534cf90b8ee6fc1736b3a9b01d686d7b",
+    "byte_identical": true
+  },
+  "tools/config.py": {
+    "before": "596a8f9257d7e27b85ae5c9bcabafe4b46437a54962db0eda68ad3ca26257ea1",
+    "after": "596a8f9257d7e27b85ae5c9bcabafe4b46437a54962db0eda68ad3ca26257ea1",
+    "byte_identical": true
+  },
+  "tools/environments.py": {
+    "before": "f615d25b57a3fc725343ddb057e95366e155c1c9db1ebd53a908bc77b7ec37d2",
+    "after": "f615d25b57a3fc725343ddb057e95366e155c1c9db1ebd53a908bc77b7ec37d2",
+    "byte_identical": true
+  },
+  "web/environments.js": {
+    "before": "a9b3169873d2db68f8130e310e6a55b4c36f1ff2af15136cc86f16c94a22933e",
+    "after": "a9b3169873d2db68f8130e310e6a55b4c36f1ff2af15136cc86f16c94a22933e",
+    "byte_identical": true
+  },
+  "web/optics.js": {
+    "before": "a2fc05a9b18d408305922c30bbe4088ab865ba19424f5fdc84bb490be30709ba",
+    "after": "a2fc05a9b18d408305922c30bbe4088ab865ba19424f5fdc84bb490be30709ba",
+    "byte_identical": true
+  }
+}
