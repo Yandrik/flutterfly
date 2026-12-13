@@ -712,6 +712,7 @@ fn handle_client_command(
             adhesion_polarity,
             cost_adhesion,
             contact_inhibition,
+            adhesion_complement,
             ambient_energy,
             mutations_per_genome,
         } => {
@@ -792,6 +793,9 @@ fn handle_client_command(
             }
             if let Some(v) = contact_inhibition {
                 config.contact_inhibition = v.clamp(0.0, 16.0);
+            }
+            if let Some(v) = adhesion_complement {
+                config.adhesion_complement = v;
             }
             if let Some(v) = ambient_energy {
                 config.ambient_energy = v.clamp(0.0, 0.1);

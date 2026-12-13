@@ -149,6 +149,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cutoff = reach * dc;
     let stiffness = u.adhesion_repulsion;
     let mine = unpack4x8snorm(adhesion[i]);
+    // With `adhesion_complement`, the third value sticks to its opposite.
+    let like = vec3<f32>(1.0, 1.0, select(1.0, -1.0, (u.adhesion & 2u) != 0u));
 
     var force = vec2<i32>(0);
     var toward = vec2<i32>(0);
@@ -194,7 +196,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let cj = dot(other.polarity, dir);
                 let gi = max(1.0 + u.adhesion_polarity * mine.w * (2.0 * ci * ci - 1.0), 0.0);
                 let gj = max(1.0 + u.adhesion_polarity * other_a.w * (2.0 * cj * cj - 1.0), 0.0);
-                let affinity = clamp(u.adhesion_base + dot(mine.xyz, other_a.xyz), -1.0, 1.0);
+                let affinity = clamp(u.adhesion_base + dot(mine.xyz, other_a.xyz * like), -1.0, 1.0);
                 let shaped = affinity * gi * gj;
                 let grip = u.adhesion_strength * shaped;
 

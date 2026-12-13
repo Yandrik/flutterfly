@@ -12,6 +12,8 @@
 //! - `engulf`: a sticky and a less sticky kind, mixed at random.
 //! - `chains`: one kind that is sticky at its poles.
 //! - `sheets`: one kind that is sticky at its sides.
+//! - `weave`: two kinds that stick to each other and not to their own (`adhesion_complement`),
+//!   mixed at random.
 
 use std::f32::consts::TAU;
 use std::path::PathBuf;
@@ -36,6 +38,8 @@ struct Scenario {
     density: f32,
     base: f32,
     strength: f32,
+    /// Opposites attract on the third adhesion value.
+    complement: bool,
     ticks: Vec<u32>,
 }
 
@@ -56,6 +60,7 @@ fn scenario(name: &str) -> Result<Scenario> {
             density: 1.1,
             base: 0.45,
             strength: 0.3,
+            complement: false,
             ticks: vec![1000, 5000, 20000, 60000],
         },
         "engulf" => Scenario {
@@ -67,6 +72,7 @@ fn scenario(name: &str) -> Result<Scenario> {
             density: 1.1,
             base: 0.0,
             strength: 0.12,
+            complement: false,
             ticks: vec![1000, 5000, 20000, 60000],
         },
         "chains" => Scenario {
@@ -75,6 +81,7 @@ fn scenario(name: &str) -> Result<Scenario> {
             density: 0.25,
             base: 0.0,
             strength: 0.4,
+            complement: false,
             ticks: vec![1000, 5000, 20000],
         },
         "sheets" => Scenario {
@@ -83,9 +90,22 @@ fn scenario(name: &str) -> Result<Scenario> {
             density: 0.25,
             base: 0.0,
             strength: 0.4,
+            complement: false,
             ticks: vec![1000, 5000, 20000],
         },
-        other => bail!("unknown scenario {other:?}; try sort, engulf, chains or sheets"),
+        "weave" => Scenario {
+            kinds: vec![
+                kind([0.0, 0.0, 0.9], 0.0, 0.6, 0.3),
+                kind([0.0, 0.0, -0.9], 0.0, 0.6, 0.78),
+            ],
+            cells: 3000,
+            density: 1.1,
+            base: 0.0,
+            strength: 0.3,
+            complement: true,
+            ticks: vec![1000, 5000, 20000],
+        },
+        other => bail!("unknown scenario {other:?}; try sort, engulf, chains, sheets or weave"),
     })
 }
 
@@ -98,7 +118,7 @@ fn bias(value: f32) -> i8 {
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (Some(name), Some(out)) = (args.next(), args.next()) else {
-        bail!("usage: adhesion_demo <sort|engulf|chains|sheets> <out-dir> [gpu]");
+        bail!("usage: adhesion_demo <sort|engulf|chains|sheets|weave> <out-dir> [gpu]");
     };
     let gpu_index = args.next().map_or(Ok(0), |s| s.parse()).context("gpu index")?;
     let out = PathBuf::from(out);
@@ -114,6 +134,7 @@ fn main() -> Result<()> {
         adhesion: true,
         adhesion_base: plan.base,
         adhesion_strength: plan.strength,
+        adhesion_complement: plan.complement,
         contact_inhibition: 0.0,
         cost_adhesion: 0.0,
         cost_basal: 0.0,

@@ -1319,6 +1319,12 @@ impl ViewerState {
                                     config_dirty |=
                                         ui.add(egui::Slider::new(value, range).text(text)).changed();
                                 }
+                                config_dirty |= ui
+                                    .checkbox(
+                                        &mut self.config.adhesion_complement,
+                                        "Opposites attract (third adhesion value)",
+                                    )
+                                    .changed();
                             });
 
                         egui::CollapsingHeader::new("Fields, Oases & Metabolism")

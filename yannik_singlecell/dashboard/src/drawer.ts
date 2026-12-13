@@ -109,6 +109,7 @@ const DEFAULT_PHYSICS: Physics = {
   adhesion_polarity: 1,
   cost_adhesion: 0.0005,
   contact_inhibition: 2,
+  adhesion_complement: false,
   ambient_energy: 0.0035,
   mutations_per_genome: 0.6,
 };
@@ -177,6 +178,8 @@ export class Drawer {
     this.setPhysics({ adhesion });
     this.paintAdhesion();
   });
+  private readonly adhesionComplement = new Toggle("Opposites attract (third value)", false,
+    (adhesion_complement) => this.setPhysics({ adhesion_complement }));
   private readonly physicsSliders = new Map<NumericKey<Physics>, Slider>();
   private readonly sensor: Segmented<SensorFrame>;
   private readonly quality: Slider;
@@ -358,6 +361,7 @@ export class Drawer {
         this.physicsSlider(["adhesion_polarity", "Poles vs sides", 0, 1, 0.01, 2]),
         this.physicsSlider(["cost_adhesion", "Energy cost", 0, 0.01, 0.0001, 4]),
         this.physicsSlider(["contact_inhibition", "Contact inhibition", 0, 16, 0.1, 1]),
+        this.adhesionComplement.el,
         h("p", { class: "note" },
           "Cells hold on to the neighbours they touch, as their networks decide. Takes the place of Lenia."),
       ),
@@ -453,6 +457,7 @@ export class Drawer {
     this.paintFeeding();
     this.predation.sync(t.physics.predation);
     this.adhesion.sync(t.physics.adhesion);
+    this.adhesionComplement.sync(t.physics.adhesion_complement);
     this.paintAdhesion();
     this.sensor.sync(t.physics.sensor_frame);
     for (const [key, slider] of this.physicsSliders) slider.sync(t.physics[key]);
@@ -703,6 +708,7 @@ export class Drawer {
   private paintAdhesion(): void {
     const on = this.adhesion.current;
     for (const key of ADHESION_KEYS) this.physicsSliders.get(key)!.el.hidden = !on;
+    this.adhesionComplement.el.hidden = !on;
     this.physicsSliders.get("lenia_strength")!.disabled = on;
   }
 

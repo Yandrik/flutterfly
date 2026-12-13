@@ -41,12 +41,13 @@ struct FrameUniforms {
     field_range: f32,
     field_opacity: f32,
 
-    // Contact adhesion, for the stress view: `adhesion_base`, `adhesion_strength` and the reach
-    // in cell diameters (`adhesion_range` clamped as in contact.wgsl).
+    // Contact adhesion, for the stress view: `adhesion_base`, `adhesion_strength`, the reach in
+    // cell diameters (`adhesion_range` clamped as in contact.wgsl) and how third adhesion values
+    // combine: 1, or -1 with `adhesion_complement`.
     adhesion_base: f32,
     adhesion_strength: f32,
     adhesion_reach: f32,
-    frame_pad: f32,
+    adhesion_third: f32,
 };
 // end FrameUniforms
 
@@ -186,7 +187,8 @@ fn stress_color(p: vec2<i32>, id: u32) -> vec3<f32> {
             if (s >= reach) { continue; }
             squeeze += max(1.0 - s, 0.0);
             let theirs = unpack4x8snorm(adhesion[other - 1u]).xyz;
-            let affinity = clamp(u.adhesion_base + dot(mine, theirs), -1.0, 1.0);
+            let like = vec3<f32>(1.0, 1.0, u.adhesion_third);
+            let affinity = clamp(u.adhesion_base + dot(mine, theirs * like), -1.0, 1.0);
             if (affinity > 0.0 && s >= 1.0) {
                 let t = clamp((s - 1.0) / (reach - 1.0), 0.0, 1.0);
                 tension += u.adhesion_strength * affinity * min((s - 1.0) / BOND_RAMP, 1.0)

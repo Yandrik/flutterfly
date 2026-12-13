@@ -36,7 +36,9 @@ MIN_AMBIENT_WITHOUT_OASES = 0.004
 _INIT_MODES = ("uniform", "clonal", "genome_bank")
 _SENSOR_FRAMES = ("polarity", "cartesian")
 _FOOD_SPAWNS = ("uniform", "fixed", "moving", "relocating")
-_BOOL_FIELDS = frozenset({"food_particles", "replace_energy", "predation", "adhesion"})
+_BOOL_FIELDS = frozenset(
+    {"food_particles", "replace_energy", "predation", "adhesion", "adhesion_complement"}
+)
 _STRUCTURAL_FIELDS = frozenset({"grid_size", "target_pop", "max_cells", "initial_pop"})
 _MANAGED_FIELDS = frozenset({"preset_name", "seed"})
 _INT_FIELDS = frozenset(

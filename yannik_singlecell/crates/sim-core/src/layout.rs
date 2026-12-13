@@ -257,7 +257,8 @@ pub struct SimUniforms {
     pub food_oasis_count: u32,
     pub food_background_rate: f32,
 
-    // vec4 #19: contact adhesion (`adhesion` = 0 skips the contact pass)
+    // vec4 #19: contact adhesion. `adhesion` = 0 skips the contact pass; bit 0 is the switch and
+    // bit 1 `adhesion_complement`, so that it is 0 whenever adhesion is off.
     pub adhesion: u32,
     pub adhesion_strength: f32,
     pub adhesion_base: f32,
@@ -419,7 +420,7 @@ impl SimUniforms {
             food_oasis_count,
             food_background_rate: cfg.food_background_rate,
 
-            adhesion: u32::from(cfg.adhesion),
+            adhesion: if cfg.adhesion { 1 | u32::from(cfg.adhesion_complement) << 1 } else { 0 },
             adhesion_strength: cfg.adhesion_strength,
             adhesion_base: cfg.adhesion_base,
             adhesion_range: cfg.adhesion_range,

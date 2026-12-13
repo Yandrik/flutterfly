@@ -70,6 +70,8 @@ export interface Physics {
   adhesion_polarity: number;
   cost_adhesion: number;
   contact_inhibition: number;
+  /** Opposites attract on the third adhesion value. */
+  adhesion_complement: boolean;
   ambient_energy: number;
   mutations_per_genome: number;
 }

@@ -15,7 +15,8 @@
 //!
 //! - **Contact**: two live cells with `s < reach`, `reach = clamp(adhesion_range, 1.1, 2.0)` as in
 //!   contact.wgsl.
-//! - **Affinity** of a contact: `clamp(adhesion_base + dot(a_i.xyz, a_j.xyz), -1, 1)`, the pair
+//! - **Affinity** of a contact: `clamp(adhesion_base + dot(a_i.xyz, a_j.xyz), -1, 1)` (with
+//!   `adhesion_complement`, the product of the third values counts negative), the pair
 //!   rule of contact.wgsl without the polarity shaping.
 //! - **Bond** at threshold `θ`: a contact with affinity `> θ`. The threshold `contact` bonds every
 //!   contact (affinity ignored), which is the only meaningful choice while adhesion is off.
@@ -172,6 +173,8 @@ impl World {
 
         let base = cfg.adhesion_base;
         let strength = cfg.adhesion_strength;
+        // With `adhesion_complement`, the third value sticks to its opposite.
+        let third = if cfg.adhesion_complement { -1.0 } else { 1.0 };
         let mut offsets = Vec::with_capacity(cells.len() + 1);
         let mut contacts = Vec::new();
         let mut squeeze = vec![0.0; cells.len()];
@@ -203,7 +206,7 @@ impl World {
                         let affinity = (base
                             + me.a[0] * other.a[0]
                             + me.a[1] * other.a[1]
-                            + me.a[2] * other.a[2])
+                            + third * me.a[2] * other.a[2])
                             .clamp(-1.0, 1.0);
                         squeeze[i] += (1.0 - s).max(0.0);
                         if affinity > 0.0 && s >= 1.0 {

@@ -1949,11 +1949,19 @@ mod tests {
     }
 
     /// Pairs of cells that do nothing by themselves, each pair far from the others, `gap` cell
-    /// diameters apart and showing the given first adhesion value. Returns the gaps after `ticks`
-    /// and how far the middle of each pair has moved.
-    fn pair_gaps(gpu: &GpuContext, pairs: &[(f32, [f32; 2])], ticks: u32) -> Vec<(f32, f32)> {
+    /// diameters apart and showing the given first adhesion value, or with `complement` the third
+    /// while opposites attract there. Returns the gaps after `ticks` and how far the middle of
+    /// each pair has moved.
+    fn pair_gaps(
+        gpu: &GpuContext,
+        pairs: &[(f32, [f32; 2])],
+        ticks: u32,
+        complement: bool,
+    ) -> Vec<(f32, f32)> {
+        let shows = |value: i8| if complement { [0, 0, value, 0] } else { [value, 0, 0, 0] };
         let cfg = SimConfig {
             adhesion: true,
+            adhesion_complement: complement,
             adhesion_base: 0.5,
             cost_basal: 0.0,
             cost_age_factor: 0.0,
@@ -1989,8 +1997,8 @@ mod tests {
                 let value = shown[side];
                 let weight = (value.atanh() / 4.0 * 127.0).round() as i8;
                 let word = shape.weight_words() as usize - 1;
-                state.weights_lo[word * lo + slot] = pack4xi8([weight, 0, 0, 0]);
-                state.adhesion[slot] = pack4xi8([(value * 127.0).round() as i8, 0, 0, 0]);
+                state.weights_lo[word * lo + slot] = pack4xi8(shows(weight));
+                state.adhesion[slot] = pack4xi8(shows((value * 127.0).round() as i8));
             }
         }
         state.stats.live_count = 2 * pairs.len() as u32;
@@ -2023,9 +2031,9 @@ mod tests {
         ];
         for gpu in gpus() {
             let name = &gpu.info.name;
-            let early = pair_gaps(&gpu, &pairs, 2);
+            let early = pair_gaps(&gpu, &pairs, 2, false);
             assert!(early[0].0 < 1.25 && early[1].0 > 0.55 && early[3].0 > 1.20, "{name} {early:?}");
-            let gaps = pair_gaps(&gpu, &pairs, 150);
+            let gaps = pair_gaps(&gpu, &pairs, 150, false);
             assert!((gaps[0].0 - 1.0).abs() < 0.03, "{name} {gaps:?}");
             assert!((gaps[1].0 - 1.0).abs() < 0.03, "{name} {gaps:?}");
             assert!((gaps[2].0 - 1.8).abs() < 1e-3, "{name} {gaps:?}");
@@ -2034,6 +2042,21 @@ mod tests {
             for (_, drift) in &gaps {
                 assert!(*drift < 1e-3, "{name} {gaps:?}");
             }
+        }
+    }
+
+    /// With `adhesion_complement`, cells showing opposite third values stick and cells showing the
+    /// same ones part.
+    #[test]
+    fn opposite_third_values_stick_when_opposites_attract() {
+        let alike = [0.9, 0.9]; // affinity 0.5 - 0.81
+        let unlike = [0.9, -0.9]; // affinity 0.5 + 0.81, capped at 1
+        let pairs = [(1.25, unlike), (1.20, alike)];
+        for gpu in gpus() {
+            let name = &gpu.info.name;
+            let gaps = pair_gaps(&gpu, &pairs, 150, true);
+            assert!((gaps[0].0 - 1.0).abs() < 0.03, "{name} {gaps:?}");
+            assert!(gaps[1].0 > 1.45, "{name} {gaps:?}");
         }
     }
 

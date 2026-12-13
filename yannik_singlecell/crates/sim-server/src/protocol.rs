@@ -247,6 +247,7 @@ pub struct PhysicsSnapshot {
     pub adhesion_polarity: f32,
     pub cost_adhesion: f32,
     pub contact_inhibition: f32,
+    pub adhesion_complement: bool,
     pub ambient_energy: f32,
     pub mutations_per_genome: f32,
 }
@@ -281,6 +282,7 @@ impl PhysicsSnapshot {
         c.adhesion_polarity = self.adhesion_polarity;
         c.cost_adhesion = self.cost_adhesion;
         c.contact_inhibition = self.contact_inhibition;
+        c.adhesion_complement = self.adhesion_complement;
         c.ambient_energy = self.ambient_energy;
         c.mutations_per_genome = self.mutations_per_genome;
     }
@@ -315,6 +317,7 @@ impl From<&SimConfig> for PhysicsSnapshot {
             adhesion_polarity: c.adhesion_polarity,
             cost_adhesion: c.cost_adhesion,
             contact_inhibition: c.contact_inhibition,
+            adhesion_complement: c.adhesion_complement,
             ambient_energy: c.ambient_energy,
             mutations_per_genome: c.mutations_per_genome,
         }
@@ -460,6 +463,7 @@ pub enum ClientMessage {
         adhesion_polarity: Option<f32>,
         cost_adhesion: Option<f32>,
         contact_inhibition: Option<f32>,
+        adhesion_complement: Option<bool>,
         ambient_energy: Option<f32>,
         mutations_per_genome: Option<f32>,
     },

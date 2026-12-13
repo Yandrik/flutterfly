@@ -82,7 +82,8 @@ struct FrameUniforms {
     adhesion_base: f32,
     adhesion_strength: f32,
     adhesion_reach: f32,
-    frame_pad: f32,
+    /// How third adhesion values combine: 1, or -1 with `adhesion_complement`.
+    adhesion_third: f32,
 }
 
 const _: () = assert!(std::mem::size_of::<FrameUniforms>() == 9 * 16);
@@ -993,7 +994,7 @@ fn frame_uniforms(
         adhesion_base: resources.config.adhesion_base,
         adhesion_strength: resources.config.adhesion_strength,
         adhesion_reach: resources.config.adhesion_range.clamp(1.1, 2.0),
-        frame_pad: 0.0,
+        adhesion_third: if resources.config.adhesion_complement { -1.0 } else { 1.0 },
     }
 }
 
