@@ -1,40 +1,54 @@
 import type { ClientMessage } from "./protocol";
 import { clamp, loadPref, savePref, throttle } from "./util";
 
-export const RESOLUTIONS = [512, 768, 1024] as const;
-export const FRAME_RATES = [15, 24, 30] as const;
+/** Short side of the picture in pixels. */
+export const RESOLUTIONS = [
+  [720, "720p"],
+  [1080, "1080p"],
+  [1440, "1440p"],
+  [2160, "4K"],
+] as const;
+export const FRAME_RATES = [15, 30, 60] as const;
+export const FORMATS = [
+  ["wide", "16:9"],
+  ["square", "Square"],
+] as const;
 export const QUALITY_MIN = 78;
 export const QUALITY_MAX = 92;
 
 export interface StreamSettings {
-  resolution: (typeof RESOLUTIONS)[number];
+  resolution: (typeof RESOLUTIONS)[number][0];
+  format: (typeof FORMATS)[number][0];
   fps: (typeof FRAME_RATES)[number];
   quality: number;
   autoQuality: boolean;
 }
 
-const DEFAULTS: StreamSettings = { resolution: 768, fps: 30, quality: 88, autoQuality: true };
+const DEFAULTS: StreamSettings = { resolution: 1080, format: "wide", fps: 30, quality: 88, autoQuality: true };
 
 /** The server clamps either side to this. */
-const MAX_SIDE = 1440;
+const MAX_SIDE = 3840;
 
 /**
- * Owns `viewport_set`. The stream is square, so one whole world period fits at zoom 1, unless
- * `setAspect` asks for a picture that fills the window.
+ * Owns `viewport_set`. At zoom 1 the world's height fits the picture; a 16:9 picture then repeats
+ * the (toroidal) world to its sides, a square one shows it exactly once. `fill` overrides the
+ * format with a picture that fills the window.
  */
 export class StreamControl {
   readonly settings: StreamSettings;
-  private aspect = 1;
+  /** Width over height of a picture that replaces the chosen format. */
+  private filled: number | null = null;
   private readonly push = throttle(() => {
     const { resolution, fps, quality } = this.settings;
     // The short side keeps the chosen resolution, and with it the world span the camera shows.
-    const long = Math.max(this.aspect, 1 / this.aspect);
+    const aspect = this.filled ?? (this.settings.format === "wide" ? 16 / 9 : 1);
+    const long = Math.max(aspect, 1 / aspect);
     const short = Math.min(resolution, MAX_SIDE / long);
     const side = (scale: number) => 2 * Math.round((short * scale) / 2);
     this.send({
       type: "viewport_set",
-      width: side(Math.max(1, this.aspect)),
-      height: side(Math.max(1, 1 / this.aspect)),
+      width: side(Math.max(1, aspect)),
+      height: side(Math.max(1, 1 / aspect)),
       target_fps: fps,
       quality,
     });
@@ -43,7 +57,8 @@ export class StreamControl {
   constructor(private readonly send: (msg: ClientMessage) => void) {
     const saved = { ...DEFAULTS, ...loadPref<Partial<StreamSettings>>("stream", {}) };
     this.settings = {
-      resolution: RESOLUTIONS.includes(saved.resolution) ? saved.resolution : DEFAULTS.resolution,
+      resolution: RESOLUTIONS.some(([v]) => v === saved.resolution) ? saved.resolution : DEFAULTS.resolution,
+      format: saved.format === "square" ? "square" : "wide",
       fps: FRAME_RATES.includes(saved.fps) ? saved.fps : DEFAULTS.fps,
       quality: clamp(Math.round(saved.quality) || DEFAULTS.quality, QUALITY_MIN, QUALITY_MAX),
       autoQuality: saved.autoQuality !== false,
@@ -62,10 +77,10 @@ export class StreamControl {
     this.push();
   }
 
-  /** Width over height of the streamed picture. */
-  setAspect(aspect: number): void {
-    if (aspect === this.aspect) return;
-    this.aspect = aspect;
+  /** Streams a picture of this width over height, or with null one in the chosen format. */
+  fill(aspect: number | null): void {
+    if (aspect === this.filled) return;
+    this.filled = aspect;
     this.push();
   }
 

@@ -247,6 +247,56 @@ export interface SweepStatus {
   log: string[];
 }
 
+// --- Videos (`/api/videos`) --------------------------------------------------------------------
+
+export type VideoQuality = "compact" | "high" | "master";
+
+export interface VideoRequest {
+  gpu_id: number;
+  /** From tick 0 of the run, or the checkpoint it was loaded from, instead of now. */
+  from_start: boolean;
+  width: number;
+  height: number;
+  fps: number;
+  seconds: number;
+  ticks_per_frame: number;
+  quality: VideoQuality;
+  follow: boolean;
+}
+
+export interface VideoJob {
+  id: number;
+  gpu_id: number;
+  label: string;
+  state: "queued" | "rendering" | "cancelling" | "failed";
+  frame: number;
+  frames: number;
+  elapsed_s: number;
+  error: string | null;
+}
+
+export interface VideoEntry {
+  name: string;
+  bytes: number;
+  created_unix_ms: number;
+  /** Missing for files that were not rendered here. */
+  info: {
+    preset_name: string;
+    seed: number;
+    width: number;
+    height: number;
+    fps: number;
+    seconds: number;
+    start_tick: number;
+    end_tick: number;
+  } | null;
+}
+
+export interface VideoStatus {
+  jobs: VideoJob[];
+  videos: VideoEntry[];
+}
+
 // --- Server -> client JSON --------------------------------------------------------------------
 
 export interface Telemetry {

@@ -22,6 +22,7 @@ import { Stage } from "./stage";
 import { StreamControl } from "./stream";
 import { Toasts } from "./toasts";
 import { fmtInt, loadPref, savePref, setText } from "./util";
+import { VideoPanel } from "./videos";
 
 const GPU_POLL_MS = 4000;
 const DRAWER_WIDTH = 336;
@@ -88,6 +89,10 @@ const stage: Stage = new Stage(byId<HTMLCanvasElement>("view"), camera, {
   onViewChange: paintView,
 });
 const stream = new StreamControl((msg) => connection.send(msg));
+const videos = new VideoPanel({
+  onError: (message) => toasts.show("error", message),
+  onInfo: (message) => toasts.show("ok", message),
+});
 const drawer = new Drawer(
   drawerEl,
   {
@@ -101,6 +106,7 @@ const drawer = new Drawer(
     enterCinema: () => setCinema(true),
   },
   stream,
+  videos,
 );
 const atlas = new Atlas(byId("atlas"), {
   selectGpu,
@@ -385,7 +391,7 @@ function layoutStage(): void {
   const cinema = inCinema();
   const beside = !cinema && drawerOpen() && window.innerWidth >= OVERLAY_BREAKPOINT;
   stage.setInset(beside ? DRAWER_WIDTH : 0);
-  stream.setAspect(cinema ? window.innerWidth / Math.max(1, window.innerHeight) : 1);
+  stream.fill(cinema ? window.innerWidth / Math.max(1, window.innerHeight) : null);
 }
 
 /** Cinema mode hides every overlay of the live view and leaves only the picture. */

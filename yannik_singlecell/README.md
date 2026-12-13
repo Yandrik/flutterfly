@@ -8,7 +8,7 @@ WebGPU neural-field artificial life simulator, multi-GPU live streaming server &
 - **GPU** with Vulkan (Linux/Windows), Metal (macOS), or DX12 (Windows)
 - **Node.js + `pnpm`** (for building `dashboard/`)
 - **`uv` + Python 3.12** (optional, for automated discovery sweeps in `evaluator/`)
-- **`ffmpeg`** (optional, for `sim-server render` / `breed-hero` MP4 video export)
+- **`ffmpeg`** (optional, for videos from the dashboard, `sim-server render` and `breed-hero`)
 
 ## Quick Start
 
@@ -100,6 +100,23 @@ Measured with the `search` preset (250k target population) on an RTX 4090:
 | 64 with `--dense` | 6,800 | ~260 |
 
 Genomes are stored in two buffers of at most 2 GiB each, which limits the 1M preset to 48 neurons (40 with `--dense`).
+
+#### Live stream
+
+**Stream** sets the picture: 16:9 (default) or square, 720p to 4K, up to 60 fps. At zoom 1 the world's height fits the picture. The world wraps around, so a 16:9 picture repeats it seamlessly to the sides; from zoom 1.78 on nothing repeats. Like the camera, these settings apply to everyone watching that GPU.
+
+Frames are JPEGs, so detail costs bandwidth: a busy world at quality 88 takes about 45 MB/s at 1080p30 and 145 MB/s at 1440p60. Over Wi-Fi or a VPN, choose 720p or 15 fps. An RTX 4090 with a 32-thread CPU keeps up with 1440p60 and 4K30.
+
+#### Videos from the dashboard
+
+**Video → Render Video** renders the current view and look offline as a 2x supersampled 16:9 H.264 MP4 (1080p, 1440p or 4K) while the live world carries on. It needs `ffmpeg`.
+
+- **From**: *Now* continues from a snapshot of the live world. *Start of run* replays it from tick 0, from the checkpoint it was loaded from, or from where a bred world began. Physics changes made during the run are not replayed.
+- **Ticks per frame** sets the speed: 1 at 60 fps is close to the default live speed of 64 steps/s.
+- **Video quality**: for a busy world at 1080p60, *Compact* takes about 60 Mbit/s, *High* 95 and *Master* 155; 4K takes about 3.5 times as much.
+- **Follow organism** keeps the organism at the centre of the view in the picture.
+
+Videos are rendered one after another and stay in `./videos` (`--videos-dir`), where the dashboard lists them for download until you delete them.
 
 #### Rewind in the dashboard and native viewer
 
@@ -200,7 +217,7 @@ Changing the objective does not bring back worlds that were retired under the pr
 cargo run --release -p sim-server -- run \
   --preset clonal --gpu 0 --ticks 4000 --out-dir /tmp/trial_01 --save-checkpoint
 
-# Render a 2x supersampled H.264 MP4 from a preset or .flf checkpoint
+# Render a 2x supersampled 1920x1080 H.264 MP4 from a preset or .flf checkpoint
 cargo run --release -p sim-server -- render \
   --input clonal --output /tmp/preview.mp4 --gpu 0 --frames 360 --fps 60
 ```

@@ -983,6 +983,17 @@ impl FieldAutoRange {
         resources: &SimResources<'_>,
         render_cfg: &mut RenderConfig,
     ) -> Result<()> {
+        self.update_at(Instant::now(), renderer, resources, render_cfg)
+    }
+
+    /// Like `update` with the frame's own time, for videos that are not rendered in real time.
+    pub fn update_at(
+        &mut self,
+        now: Instant,
+        renderer: &SimRenderer,
+        resources: &SimResources<'_>,
+        render_cfg: &mut RenderConfig,
+    ) -> Result<()> {
         let field = render_cfg.field_view;
         if field == FieldView::Off || !render_cfg.field_auto_range {
             self.last = None;
@@ -990,14 +1001,14 @@ impl FieldAutoRange {
         }
         let following = match self.last {
             Some((last_field, at)) if last_field == field => {
-                if at.elapsed() < Self::PERIOD {
+                if now.duration_since(at) < Self::PERIOD {
                     return Ok(());
                 }
                 true
             }
             _ => false,
         };
-        self.last = Some((field, Instant::now()));
+        self.last = Some((field, now));
         if let Some(measured) = renderer.measure_field_range(resources, field)? {
             let current = render_cfg.field_range.max(1e-6);
             render_cfg.field_range = if following {

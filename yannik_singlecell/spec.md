@@ -229,7 +229,7 @@ Single local/LAN Axum HTTP+WebSocket server on the 3-GPU machine (`/ws/gpu/{0|1|
   - *Server → Web:* `tick`, `pop`, `steps_per_sec`, `target_steps_per_sec`, `render_fps`, `field_gini`, `non_finite_count`, tracked ROI boxes.
   - *Web → Server:* `camera_set { cx, cy, zoom, follow_roi }`, `sim_control { paused, target_steps_per_sec, step_once }`, `render_style { mode, contours, bloom }`, `frame_ack { seq }`, `load_job { preset, seed | checkpoint_id }`.
 - **Channel 2 — ACK-Gated Server-Rendered Frames (Binary WS, `15–30 fps`, adaptive `4–12 MB/s`):**
-  - **16-byte header:** `u32 magic ("FLFR") | u32 tick | u32 seq | u16 width | u16 height` + JPEG payload encoded via **`turbojpeg`** (or `jpeg-encoder` — note `zune-jpeg` is decode-only!) with adaptive quality (`78–92`) to keep Voronoi seams sharp without saturating LAN/Tailscale links.
+  - **16-byte header:** `u32 magic ("FLFR") | u32 tick | u32 seq | u16 width | u16 height` + JPEG payload encoded via **`jpeg-encoder`** in parallel strips joined by restart markers with adaptive quality (`78–92`) to keep Voronoi seams sharp without saturating LAN/Tailscale links.
   - **Strict backpressure:** Server enforces **at most 2 frames in flight** using client `frame_ack { seq }`, preventing TCP/WS kernel buffer latency buildup. Zero streaming render cost when no browser is attached.
 
 ---

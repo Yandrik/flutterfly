@@ -14,8 +14,9 @@ import type {
   SensorFrame,
   Telemetry,
 } from "./protocol";
-import { FRAME_RATES, QUALITY_MAX, QUALITY_MIN, RESOLUTIONS, type StreamControl } from "./stream";
+import { FORMATS, FRAME_RATES, QUALITY_MAX, QUALITY_MIN, RESOLUTIONS, type StreamControl } from "./stream";
 import { clamp, fmtCompact, fmtFixed, fmtInt, h, setText, throttle } from "./util";
+import type { VideoPanel } from "./videos";
 
 export const MAX_STEPS = 512;
 
@@ -170,6 +171,7 @@ export class Drawer {
     private readonly root: HTMLElement,
     private readonly actions: DrawerActions,
     private readonly stream: StreamControl,
+    private readonly videos: VideoPanel,
   ) {
     const pushSteps = throttle((v: number) => {
       actions.send({ type: "sim_control", target_steps_per_sec: v });
@@ -257,6 +259,8 @@ export class Drawer {
       this.playback(),
       this.streamSection(),
       this.visualization(),
+      this.section("Video", true, ...videos.order),
+      videos.list,
       this.section(
         "Physics",
         true,
@@ -339,6 +343,7 @@ export class Drawer {
     this.rewindButton.title = t.rewind_tick == null
       ? "No earlier snapshot"
       : `Pause at tick ${t.rewind_tick} (,)`;
+    this.videos.setTelemetry(t);
     this.steps.sync(t.target_steps_per_sec);
     if (this.stream.settings.autoQuality) this.quality.sync(this.stream.settings.quality);
 
@@ -442,9 +447,12 @@ export class Drawer {
     const { settings } = this.stream;
     const resolution = new Segmented(
       "Resolution",
-      RESOLUTIONS.map((r) => [r, `${r}`] as const),
+      RESOLUTIONS,
       settings.resolution,
       (v) => this.stream.update({ resolution: v }),
+    );
+    const format = new Segmented("Format", FORMATS, settings.format, (v) =>
+      this.stream.update({ format: v }),
     );
     const fps = new Segmented(
       "Max FPS",
@@ -457,7 +465,7 @@ export class Drawer {
       this.stream.update({ autoQuality });
     });
     this.quality.disabled = settings.autoQuality;
-    return this.section("Stream", false, resolution.el, fps.el, auto.el, this.quality.el);
+    return this.section("Stream", false, format.el, resolution.el, fps.el, auto.el, this.quality.el);
   }
 
   private visualization(): HTMLElement {

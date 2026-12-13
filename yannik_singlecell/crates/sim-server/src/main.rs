@@ -1,7 +1,9 @@
+mod jpeg;
 mod protocol;
 mod sweep;
 mod synthetic;
 mod video;
+mod videos;
 mod worker;
 
 use std::collections::HashMap;
@@ -18,7 +20,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::{SinkExt, StreamExt};
 use sim_core::GpuContext;
@@ -38,6 +40,7 @@ use crate::video::{
     BreedHeroArgs, HeadlessRunArgs, RenderVideoArgs, breed_hero_cli, export_specimen_cli,
     export_video, run_headless_trial,
 };
+use crate::videos::{VideoManager, VideoRequest};
 use crate::worker::{GpuWorkerHandle, WorkerCommand};
 
 #[derive(Parser, Debug)]
@@ -105,6 +108,10 @@ enum Commands {
         #[arg(long, default_value = "./archive")]
         archive_dir: PathBuf,
 
+        /// Directory for videos rendered from the dashboard.
+        #[arg(long, default_value = "./videos")]
+        videos_dir: PathBuf,
+
         /// Static web dashboard build directory (`dashboard/dist`).
         #[arg(long)]
         dashboard_dir: Option<PathBuf>,
@@ -149,7 +156,7 @@ enum Commands {
         fps: u32,
 
         /// Output video width.
-        #[arg(long, default_value_t = 1080)]
+        #[arg(long, default_value_t = 1920)]
         width: u32,
 
         /// Output video height.
@@ -384,6 +391,7 @@ struct AppState {
     checkpoints_dir: PathBuf,
     archive_dir: PathBuf,
     sweeps: Arc<SweepManager>,
+    videos: Arc<VideoManager>,
 }
 
 fn parse_gpu_indices(spec: &str) -> Result<Vec<usize>> {
@@ -560,6 +568,54 @@ async fn api_sweep_steer(
     match state.sweeps.steer(&steer) {
         Ok(()) => axum::Json(state.sweeps.status()).into_response(),
         Err(e) => api_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+async fn api_videos(State(state): State<Arc<AppState>>) -> Response {
+    let videos = state.videos.clone();
+    match tokio::task::spawn_blocking(move || videos.status()).await {
+        Ok(status) => axum::Json(status).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_video_start(
+    State(state): State<Arc<AppState>>,
+    axum::Json(request): axum::Json<VideoRequest>,
+) -> Response {
+    if let Err(e) = request.validate() {
+        return api_error(StatusCode::BAD_REQUEST, e);
+    }
+    let Some(worker) = state.workers.get(&request.gpu_id) else {
+        return api_error(StatusCode::NOT_FOUND, format!("Unknown GPU {}", request.gpu_id));
+    };
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let from_start = request.from_start;
+    let _ = worker.cmd_tx.send(WorkerCommand::CaptureScene { from_start, reply_tx });
+    let Ok(scene) = reply_rx.await else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "GPU worker offline");
+    };
+    let videos = state.videos.clone();
+    let started = tokio::task::spawn_blocking(move || {
+        videos.start(request, scene)?;
+        anyhow::Ok(videos.status())
+    });
+    match started.await {
+        Ok(Ok(status)) => axum::Json(status).into_response(),
+        Ok(Err(e)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_video_cancel(Path(id): Path<u32>, State(state): State<Arc<AppState>>) -> Response {
+    state.videos.cancel(id);
+    axum::Json(state.videos.status()).into_response()
+}
+
+async fn api_video_delete(Path(name): Path<String>, State(state): State<Arc<AppState>>) -> Response {
+    match state.videos.delete(&name) {
+        Ok(()) => axum::Json(state.videos.status()).into_response(),
+        Err(e) => api_error(StatusCode::NOT_FOUND, format!("{e:#}")),
     }
 }
 
@@ -934,10 +990,12 @@ async fn main() -> Result<()> {
             target_sps,
             checkpoints_dir,
             archive_dir,
+            videos_dir,
             dashboard_dir,
             eval_launcher,
         } => {
             std::fs::create_dir_all(&checkpoints_dir)?;
+            let videos = Arc::new(VideoManager::new(videos_dir.clone())?);
             let gpu_indices = parse_gpu_indices(&gpus)?;
             let mut workers = HashMap::new();
             for &gpu_id in &gpu_indices {
@@ -950,6 +1008,7 @@ async fn main() -> Result<()> {
                     cfg,
                     checkpoints_dir.clone(),
                     archive_dir.clone(),
+                    videos_dir.clone(),
                     target_sps,
                 )?);
                 workers.insert(gpu_id, handle);
@@ -973,6 +1032,7 @@ async fn main() -> Result<()> {
                 checkpoints_dir,
                 archive_dir,
                 sweeps,
+                videos,
             });
 
             let mut app = Router::new()
@@ -985,6 +1045,11 @@ async fn main() -> Result<()> {
                 .route("/api/sweep/start", post(api_sweep_start))
                 .route("/api/sweep/stop", post(api_sweep_stop))
                 .route("/api/sweep/steer", put(api_sweep_steer))
+                .route("/api/videos", get(api_videos).post(api_video_start))
+                .route("/api/videos/{name}", delete(api_video_delete))
+                .route("/api/videos/jobs/{id}", delete(api_video_cancel))
+                // Answers range requests, which browsers need to seek.
+                .nest_service("/api/videos/file", ServeDir::new(&videos_dir))
                 .route("/api/gpu/{id}/eval-map", get(api_eval_map))
                 .route("/ws/gpu/{id}", get(ws_gpu))
                 .layer(CorsLayer::permissive())
