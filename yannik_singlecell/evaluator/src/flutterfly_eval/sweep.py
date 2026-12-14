@@ -109,6 +109,8 @@ class SweepConfig:
     search_space: SearchSpace = field(default_factory=SearchSpace)
     #: What to optimize, unless `steer.json` in the archive directory names another objective.
     objective: Objective = DEFAULT_OBJECTIVE
+    #: Tags given to every entry this sweep adds (`--tags`).
+    run_tags: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.gpus:
@@ -371,6 +373,7 @@ class Sweep:
             "gpus": list(self.config.gpus),
             "workers_per_gpu": self.config.workers_per_gpu,
             "objective": asdict(self.archive.objective),
+            "run_tags": list(self.config.run_tags),
             "steering": self._steering.to_json(),
             "running": list(self._running.values()),
         }
@@ -735,6 +738,7 @@ class Sweep:
             dna_parents=dna_parents,
             dna_merge_op=proposal.dna_merge_op if proposal.dna_merge_op != "none" else None,
             tissue=tissue,
+            run_tags=list(self.config.run_tags),
         )
         admission = archive.submit(entry, trajectory[-1])
         if admission.admitted:

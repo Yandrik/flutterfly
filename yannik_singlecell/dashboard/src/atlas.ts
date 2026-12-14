@@ -2,6 +2,7 @@ import { fetchArchive } from "./api";
 import { AtlasPanel, fmtTime, picture, statusTag, type PanelActions } from "./atlas-panel";
 import type { LinkState } from "./connection";
 import { Marks, hasNote } from "./marks";
+import { tagCounts, tagPills } from "./tags";
 import { Segmented, Toggle } from "./controls";
 import { ColorScale, METRICS, isActive, leadMetric, usableMetric, type MetricKey } from "./metrics";
 import type { ArchiveEntry, ArchiveResponse, CheckpointInfo, GpuInfo } from "./protocol";
@@ -38,16 +39,18 @@ export class Atlas {
   private readonly status = h("p", { class: "atlas-status", role: "status" });
   private readonly search = h("input", {
     type: "text",
-    placeholder: "Filter by ID, preset, note",
+    placeholder: "Filter by ID, preset, tag, note",
     autocomplete: "off",
     spellcheck: false,
-    "aria-label": "Filter by experiment ID, preset or note",
+    "aria-label": "Filter by experiment ID, preset, tag or note",
   });
   private readonly refreshButton = h("button", { type: "button" }, "Refresh");
   private readonly colorBy: Segmented<MetricKey>;
   private readonly retired: Toggle;
   private readonly auto: Toggle;
   private readonly markedOnly: Toggle;
+  /** "" for every world, UNTAGGED, or a tag. */
+  private readonly tagFilter = h("select", { "aria-label": "Show worlds with this tag" });
   private readonly marks: Marks;
 
   private archive: ArchiveResponse | null = null;
@@ -111,6 +114,14 @@ export class Atlas {
       this.paintList();
     });
     this.markedOnly.el.title = "Show only favourites and worlds with notes";
+    this.tagFilter.dataset.want = loadPref("atlas.tag", "");
+    this.tagFilter.addEventListener("change", () => {
+      this.tagFilter.dataset.want = this.tagFilter.value;
+      savePref("atlas.tag", this.tagFilter.value);
+      this.hover(null, 0, 0);
+      this.paintList();
+    });
+    this.paintTagFilter();
     this.auto = new Toggle("Auto-refresh", loadPref("atlas.auto", true), (on) => {
       savePref("atlas.auto", on);
       if (on) void this.poll();
@@ -133,6 +144,7 @@ export class Atlas {
       this.retired.el,
       lineage.el,
       this.markedOnly.el,
+      h("label", { class: "atlas-tag-filter" }, h("span", {}, "Tag"), this.tagFilter),
     );
     const button = (label: string, title: string, run: () => void) => {
       const el = h("button", { type: "button", title }, label);
@@ -168,6 +180,7 @@ export class Atlas {
       onInfo: (message) => actions.onInfo(message),
       // The first report can only arrive after this constructor, once the panel exists.
       onSteer: () => this.panel.refreshSteering(),
+      knownTags: () => this.knownTags(),
     });
     this.panel = new AtlasPanel(
       side,
@@ -178,6 +191,7 @@ export class Atlas {
       },
       sweep,
       this.marks,
+      () => this.knownTags(),
     );
     this.empty.append(
       h("h2", {}, "No discoveries yet"),
@@ -267,6 +281,7 @@ export class Atlas {
         this.archiveKey = key;
         this.archive = archive;
         this.panel.prune(new Set(archive.entries.map((e) => e.exp_id)));
+        this.paintTagFilter();
         this.repaint();
         this.actions.onArchive(archive.entries.filter(isActive).length);
       }
@@ -283,7 +298,36 @@ export class Atlas {
     this.scatter.setMarks((id) => this.marks.get(id));
     this.panel.refreshMarks();
     this.tipFor = null;
-    if (this.markedOnly.current || this.search.value.trim()) this.paintList();
+    this.paintTagFilter();
+    if (this.markedOnly.current || this.search.value.trim() || this.tagFilter.value) this.paintList();
+  }
+
+  /** Tags of the archive's worlds, most used first. */
+  private tagUse(): [string, number][] {
+    return tagCounts((this.archive?.entries ?? []).map((e) => this.marks.tags(e)));
+  }
+
+  private knownTags(): string[] {
+    return this.tagUse().map(([tag]) => tag);
+  }
+
+  /** Keeps the chosen tag across refreshes, even while no world has it. */
+  private paintTagFilter(): void {
+    const want = this.tagFilter.dataset.want ?? "";
+    const use = this.tagUse();
+    if (want && want !== UNTAGGED && !use.some(([tag]) => tag === want)) use.push([want, 0]);
+    const options: [string, string][] = [
+      ["", "All"],
+      [UNTAGGED, "Untagged"],
+      ...use.map(([tag, n]): [string, string] => [tag, `${tag} (${fmtInt(n)})`]),
+    ];
+    const key = JSON.stringify(options);
+    if (this.tagFilter.dataset.key !== key) {
+      this.tagFilter.dataset.key = key;
+      this.tagFilter.replaceChildren(...options.map(([value, label]) => h("option", { value }, label)));
+    }
+    this.tagFilter.value = want;
+    this.tagFilter.classList.toggle("is-set", want !== "");
   }
 
   // --- Selection and hover ----------------------------------------------------------------------
@@ -312,7 +356,7 @@ export class Atlas {
     if (entry !== this.tipFor) {
       this.tipFor = entry;
       const mark = this.marks.get(entry.exp_id);
-      tip.replaceChildren(...tipContent(entry, mark.star, mark.note.trim()));
+      tip.replaceChildren(...tipContent(entry, mark.star, mark.note.trim(), this.marks.tags(entry)));
     }
     // Beside the cursor, flipped at the right edge and clamped to the window.
     const { offsetWidth: w, offsetHeight: hgt } = tip;
@@ -362,12 +406,16 @@ export class Atlas {
     const all = this.archive?.entries ?? [];
     const query = this.search.value.trim().toLowerCase();
     const markedOnly = this.markedOnly.current;
+    const tag = this.tagFilter.value;
     const matches = (e: ArchiveEntry) => {
       const mark = this.marks.get(e.exp_id);
       if (markedOnly && !mark.star && !hasNote(mark)) return false;
+      const tags = this.marks.tags(e);
+      if (tag === UNTAGGED ? tags.length > 0 : tag !== "" && !tags.includes(tag)) return false;
       return (
         e.exp_id.toLowerCase().includes(query) ||
         (e.preset_name ?? "").toLowerCase().includes(query) ||
+        tags.some((t) => t.toLowerCase().includes(query)) ||
         mark.note.toLowerCase().includes(query)
       );
     };
@@ -378,7 +426,11 @@ export class Atlas {
         ? ""
         : query
           ? `Nothing matches “${this.search.value.trim()}”.`
-          : markedOnly
+          : tag
+            ? tag === UNTAGGED
+              ? "Every shown world has a tag."
+              : `No shown world is tagged “${tag}”.`
+            : markedOnly
             ? "No favourites or notes yet. Select a world and mark it in the Inspector."
             : "Every entry is retired.";
     this.panel.setEntries(shown, this.scale, note);
@@ -406,7 +458,10 @@ export class Atlas {
   }
 }
 
-function tipContent(e: ArchiveEntry, star: boolean, note: string): HTMLElement[] {
+/** Tag filter value for worlds without tags; tags cannot contain commas, so no tag is called this. */
+const UNTAGGED = ",untagged";
+
+function tipContent(e: ArchiveEntry, star: boolean, note: string, tags: readonly string[]): HTMLElement[] {
   const row = (label: string, value: string, note = "") => [
     h("dt", {}, label),
     h("dd", {}, value, note && h("span", {}, note)),
@@ -421,6 +476,7 @@ function tipContent(e: ArchiveEntry, star: boolean, note: string): HTMLElement[]
       statusTag(e),
       h("span", {}, `gen ${e.generation}`),
     ),
+    ...(tags.length ? [h("div", { class: "leader-tags" }, ...tagPills(tags))] : []),
     ...(note ? [h("p", { class: "tip-note" }, note)] : []),
     h(
       "div",

@@ -175,6 +175,8 @@ export interface ArchiveEntry {
   best_roi: ArchiveRoiSummary | null;
   thumb_url: string | null;
   best_crop_url: string | null;
+  /** Tags of the sweep that made this entry. Absent in archives from before them. */
+  run_tags?: string[];
   motion_strip_url: string | null;
   checkpoint_id: string | null;
   /** A second checkpoint from part-way through the run, at `mid_tick`. */
@@ -264,6 +266,8 @@ export interface SweepRequest {
   final_image_size?: number;
   /** Share of the run after which a second checkpoint is kept, 0 for none. */
   mid_checkpoint?: number;
+  /** Tags given to every entry the sweep adds. */
+  tags?: string[];
 }
 
 export interface WorldSize {
@@ -310,6 +314,8 @@ export interface SweepProgress {
   failed: number;
   out_of_range?: number;
   objective?: ObjectiveSpec;
+  /** Tags the sweep gives every entry it adds. */
+  run_tags?: string[];
   running: { exp_id: string; gpu: number; generation: number; parent_exp_id: string | null }[];
 }
 

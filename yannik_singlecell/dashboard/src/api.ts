@@ -99,8 +99,13 @@ export const deleteTries = (id: string) => request<TriesList>("DELETE", `/api/tr
 export interface Mark {
   star: boolean;
   note: string;
+  /** Null until edited here: until then the entry shows the tags of the sweep that made it. */
+  tags?: string[] | null;
 }
 
 export const fetchMarks = () => request<Record<string, Mark>>("GET", "/api/archive/marks");
 export const putMark = (id: string, mark: Mark) =>
   request<Record<string, Mark>>("PUT", `/api/archive/marks/${encodeURIComponent(id)}`, mark);
+/** Sets several entries' marks at once. */
+export const postMarks = (marks: Record<string, Mark>) =>
+  request<Record<string, Mark>>("POST", "/api/archive/marks", { marks })
