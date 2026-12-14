@@ -19,10 +19,12 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{error, info, warn};
 
 use crate::fork::{self, ExperimentFile};
+use crate::h264::{self, H264Encoder};
 use crate::jpeg::encode_rgba;
 use crate::protocol::{
     ClientMessage, ExperimentTelemetry, ForkView, FrameLayout, GpuWorkerSummary, NetworkArgs,
-    PhysicsSnapshot, RenderStyleSnapshot, ServerMessage, World, resolve_preset, sanitize_name,
+    PhysicsSnapshot, RenderStyleSnapshot, ServerMessage, StreamCodec, World, resolve_preset,
+    sanitize_name,
 };
 use crate::video::{scale_config_to_hero, specimen_ring_centers};
 use crate::videos::{
@@ -35,14 +37,17 @@ const STREAM_SIZE: (u16, u16) = (1280, 720);
 /// Largest side of the streamed picture (4K).
 const MAX_STREAM_SIDE: u16 = 3840;
 
-/// Single encoded JPEG frame shared (zero-copy) across all connected WS clients on one GPU.
+/// One encoded frame shared (zero-copy) across all WS clients of one GPU that use its codec.
 #[derive(Clone, Debug)]
 pub struct EncodedFrame {
     pub tick: u32,
     pub width: u16,
     pub height: u16,
     pub layout: FrameLayout,
-    pub jpeg: Vec<u8>,
+    pub codec: StreamCodec,
+    /// Always true for JPEG.
+    pub keyframe: bool,
+    pub data: Vec<u8>,
 }
 
 /// The second world of a running experiment, as the live view shows it.
@@ -93,7 +98,10 @@ pub struct GpuWorkerHandle {
     pub summary: Arc<RwLock<GpuWorkerSummary>>,
     pub latest_telemetry: Arc<RwLock<Option<ServerMessage>>>,
     pub active_viewers: Arc<AtomicUsize>,
-    pub ready_viewers: Arc<AtomicUsize>,
+    /// Viewers with room for another frame, by the codec they receive.
+    pub ready_jpeg: Arc<AtomicUsize>,
+    pub ready_h264: Arc<AtomicUsize>,
+    pub h264: Arc<H264Encoder>,
 }
 
 impl GpuWorkerHandle {
@@ -106,18 +114,25 @@ impl GpuWorkerHandle {
         initial_target_sps: f32,
     ) -> Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (frame_tx, _) = broadcast::channel(4);
+        // JPEG and H.264 frames share the channel.
+        let (frame_tx, _) = broadcast::channel(8);
         let (telemetry_tx, _) = broadcast::channel(16);
         let active_viewers = Arc::new(AtomicUsize::new(0));
-        let ready_viewers = Arc::new(AtomicUsize::new(0));
+        let ready_jpeg = Arc::new(AtomicUsize::new(0));
+        let ready_h264 = Arc::new(AtomicUsize::new(0));
+        let h264 = H264Encoder::new();
 
         // Probe GPU metadata synchronously on the worker thread so startup fails fast if GPU index is invalid.
         let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<GpuWorkerSummary>>();
 
         let frame_tx_w = frame_tx.clone();
         let telemetry_tx_w = telemetry_tx.clone();
-        let active_w = active_viewers.clone();
-        let ready_w = ready_viewers.clone();
+        let gate_w = StreamGate {
+            active: active_viewers.clone(),
+            ready_jpeg: ready_jpeg.clone(),
+            ready_h264: ready_h264.clone(),
+            h264: h264.clone(),
+        };
         let summary_slot: Arc<RwLock<GpuWorkerSummary>> = Arc::new(RwLock::new(GpuWorkerSummary {
             gpu_id,
             name: String::new(),
@@ -153,8 +168,7 @@ impl GpuWorkerHandle {
                     telemetry_tx_w,
                     summary_w,
                     latest_w,
-                    active_w,
-                    ready_w,
+                    gate_w,
                     init_tx,
                 );
             })
@@ -172,7 +186,9 @@ impl GpuWorkerHandle {
             summary: summary_slot,
             latest_telemetry,
             active_viewers,
-            ready_viewers,
+            ready_jpeg,
+            ready_h264,
+            h264,
         })
     }
 
@@ -185,6 +201,14 @@ impl GpuWorkerHandle {
     pub fn latest_telemetry(&self) -> Option<ServerMessage> {
         self.latest_telemetry.read().unwrap().clone()
     }
+}
+
+/// Viewer counts and the H.264 encoder, as the worker thread sees them.
+struct StreamGate {
+    active: Arc<AtomicUsize>,
+    ready_jpeg: Arc<AtomicUsize>,
+    ready_h264: Arc<AtomicUsize>,
+    h264: Arc<H264Encoder>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -200,8 +224,7 @@ fn run_worker_thread(
     telemetry_tx: broadcast::Sender<ServerMessage>,
     summary_lock: Arc<RwLock<GpuWorkerSummary>>,
     latest_telemetry_lock: Arc<RwLock<Option<ServerMessage>>>,
-    active_viewers: Arc<AtomicUsize>,
-    ready_viewers: Arc<AtomicUsize>,
+    gate: StreamGate,
     init_tx: std::sync::mpsc::Sender<Result<GpuWorkerSummary>>,
 ) {
     let init_res = (|| -> Result<(GpuContext, SimEngine, SimRenderer, EvalMapExtractor)> {
@@ -252,6 +275,8 @@ fn run_worker_thread(
         preset = %config.preset_name,
         "GPU worker ready"
     );
+    gate.h264.start(gpu_id, &GpuContext::list_adapters(), frame_tx.clone());
+    let active_viewers = &gate.active;
 
     // Presets are launched by name with the network size this server was started with.
     let network = NetworkArgs {
@@ -427,6 +452,7 @@ fn run_worker_thread(
         }
         if shutdown {
             info!(gpu = gpu_id, "GPU worker shutting down");
+            gate.h264.shutdown();
             break;
         }
 
@@ -465,12 +491,14 @@ fn run_worker_thread(
             sps_ema *= 0.85;
         }
 
-        // 3. Zero-overhead streaming gate: ONLY render & JPEG-encode when at least one
-        //    browser client is attached AND has < 2 frames in flight (ACK-gated!).
+        // 3. Zero-overhead streaming gate: ONLY render & encode when at least one browser
+        //    client is attached AND has < 2 frames in flight (ACK-gated!), and only encode in
+        //    the codecs such viewers receive.
         let viewers = active_viewers.load(Ordering::Relaxed);
-        let ready = ready_viewers.load(Ordering::Relaxed);
+        let ready_jpeg = gate.ready_jpeg.load(Ordering::Relaxed);
+        let ready_h264 = gate.ready_h264.load(Ordering::Relaxed);
         let frame_interval = Duration::from_secs_f64(1.0 / (target_fps.clamp(5, 60) as f64));
-        if viewers > 0 && ready > 0 && (force_render || Instant::now() >= frame_due) {
+        if viewers > 0 && ready_jpeg + ready_h264 > 0 && (force_render || Instant::now() >= frame_due) {
             let frame_dt = last_frame_at.elapsed().as_secs_f32().max(1e-4);
             last_frame_at = Instant::now();
             // Due times advance by whole intervals, so the time a frame takes to render does not
@@ -496,33 +524,50 @@ fn run_worker_thread(
                 (stream_w, stream_h),
             ) {
                 Ok((rgba, width, layout)) => {
-                    match encode_rgba(&rgba, width, stream_h, quality) {
-                        Err(e) => warn!(gpu = gpu_id, "JPEG encode error: {e}"),
-                        Ok(jpeg) => {
-                            let byte_len = jpeg.len();
-                            let frame = Arc::new(EncodedFrame {
-                                tick: engine.tick(),
-                                width,
-                                height: stream_h,
-                                layout,
-                                jpeg,
-                            });
-                            let _ = frame_tx.send(frame);
+                    let inst_fps = (1.0 / frame_dt).min(target_fps as f32 * 1.5);
+                    render_fps_ema = render_fps_ema * 0.82 + inst_fps * 0.18;
+                    if ready_jpeg > 0 {
+                        match encode_rgba(&rgba, width, stream_h, quality) {
+                            Err(e) => warn!(gpu = gpu_id, "JPEG encode error: {e}"),
+                            Ok(jpeg) => {
+                                let byte_len = jpeg.len();
+                                let frame = Arc::new(EncodedFrame {
+                                    tick: engine.tick(),
+                                    width,
+                                    height: stream_h,
+                                    layout,
+                                    codec: StreamCodec::Jpeg,
+                                    keyframe: true,
+                                    data: jpeg,
+                                });
+                                let _ = frame_tx.send(frame);
 
-                            let inst_fps = (1.0 / frame_dt).min(target_fps as f32 * 1.5);
-                            render_fps_ema = render_fps_ema * 0.82 + inst_fps * 0.18;
-                            let kbps = (byte_len as f32 / 1024.0) * render_fps_ema;
-                            stream_kbps_ema = stream_kbps_ema * 0.82 + kbps * 0.18;
+                                let kbps = (byte_len as f32 / 1024.0) * render_fps_ema;
+                                stream_kbps_ema = stream_kbps_ema * 0.82 + kbps * 0.18;
 
-                            // Adaptive quality in [78, 92] targeting ~4-10 MB/s max on LAN/Tailscale.
-                            if pinned_quality.is_none() {
-                                if kbps > 9500.0 && adaptive_quality > 78 {
-                                    adaptive_quality -= 1;
-                                } else if kbps < 4500.0 && adaptive_quality < 92 {
-                                    adaptive_quality += 1;
+                                // Adaptive quality in [78, 92] targeting ~4-10 MB/s max on LAN/Tailscale.
+                                if pinned_quality.is_none() {
+                                    if kbps > 9500.0 && adaptive_quality > 78 {
+                                        adaptive_quality -= 1;
+                                    } else if kbps < 4500.0 && adaptive_quality < 92 {
+                                        adaptive_quality += 1;
+                                    }
                                 }
                             }
                         }
+                    }
+                    if ready_h264 > 0 {
+                        // An adaptive JPEG quality is no measure for H.264; it gets the default.
+                        let quality = pinned_quality.unwrap_or(88).clamp(70, 96);
+                        gate.h264.submit(h264::Job {
+                            rgba,
+                            width,
+                            height: stream_h,
+                            fps: target_fps,
+                            bitrate_bps: h264::bitrate_bps(width, stream_h, target_fps, quality),
+                            tick: engine.tick(),
+                            layout,
+                        });
                     }
                 }
                 Err(e) => {
@@ -606,6 +651,8 @@ fn run_worker_thread(
                 render_fps: render_fps_ema,
                 jpeg_quality: pinned_quality.unwrap_or(adaptive_quality),
                 stream_kbps: stream_kbps_ema,
+                h264_available: gate.h264.available(),
+                h264_kbps: gate.h264.bitrate_kbps(),
                 field_gini: last_field_gini,
                 mean_speed,
                 mean_energy,
@@ -690,7 +737,8 @@ fn handle_client_command(
     network: &NetworkArgs,
 ) -> Option<ServerMessage> {
     match msg {
-        ClientMessage::FrameAck { .. } => None,
+        // The WebSocket session handles these.
+        ClientMessage::FrameAck { .. } | ClientMessage::StreamKeyframe => None,
         ClientMessage::CameraSet { cx, cy, zoom } => {
             camera.cx = cx;
             camera.cy = cy;
@@ -704,6 +752,7 @@ fn handle_client_command(
             height,
             target_fps: fps,
             quality,
+            codec: _,
         } => {
             if let Some(w) = width {
                 *stream_w = w.clamp(256, MAX_STREAM_SIDE) & !1;
@@ -1185,6 +1234,7 @@ fn keeps_snapshot(msg: &ClientMessage) -> bool {
     matches!(
         msg,
         ClientMessage::FrameAck { .. }
+            | ClientMessage::StreamKeyframe
             | ClientMessage::CameraSet { .. }
             | ClientMessage::ViewportSet { .. }
             | ClientMessage::RenderStyle { .. }

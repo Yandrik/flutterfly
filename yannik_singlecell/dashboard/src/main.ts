@@ -85,9 +85,13 @@ const inspector = new Inspector(byId("inspector"), {
 const connection = new Connection({
   onState: onLinkState,
   onMessage,
-  onFrame: (header, bitmap) => {
-    stage.present(header, bitmap);
+  onFrame: (header, source) => {
+    stage.present(header, source);
     paintNotice();
+  },
+  onVideoFail: (reason) => {
+    toasts.show("error", `H.264 stream failed (${reason}); using JPEG`);
+    stream.h264Failed(reason);
   },
 });
 const camera = new CameraLink((cam) => connection.send({ type: "camera_set", ...cam }));
@@ -106,7 +110,11 @@ const stage: Stage = new Stage(byId<HTMLCanvasElement>("view"), camera, {
 });
 const population = new PopulationGraph(() => layoutStage());
 document.body.append(population.root);
-const stream = new StreamControl((msg) => connection.send(msg));
+const stream = new StreamControl((msg) => {
+  if (msg.type === "viewport_set") connection.setFrameRate(msg.target_fps);
+  connection.send(msg);
+});
+stream.onDecoder = (kind) => connection.setDecoder(kind);
 const videos = new VideoPanel({
   onError: (message) => toasts.show("error", message),
   onInfo: (message) => toasts.show("ok", message),
@@ -672,7 +680,8 @@ setHud(loadPref("hud", true));
 setMode(location.hash === "#atlas" ? "atlas" : "live");
 
 window.setInterval(() => {
-  hud.setStream(connection.stats(), telemetry?.render_fps, telemetry?.jpeg_quality);
+  const note = streamNote();
+  hud.setStream(connection.stats(), telemetry?.render_fps, note.label, note.detail);
 }, 250);
 window.setInterval(() => {
   const streaming = mode === "live" && performance.now() - resumedAt > RESUME_SETTLE_MS;
@@ -680,5 +689,21 @@ window.setInterval(() => {
     stream.adapt(connection.stats().fps, telemetry.render_fps);
   }
 }, 2000);
+
+/** What the HUD says about the stream's codec: a short label and a tooltip. */
+function streamNote(): { label: string; detail: string } {
+  const { codec } = connection.stats();
+  if (codec === "webcodecs" || codec === "mse") {
+    const kbps = telemetry?.h264_kbps ?? 0;
+    const cap = kbps > 0 ? `, averaging at most ${(kbps / 1000).toFixed(kbps < 10_000 ? 1 : 0)} Mbit/s` : "";
+    const how = codec === "mse" ? "through a <video> element (plain HTTP)" : "with WebCodecs";
+    return { label: "H.264", detail: `H.264${cap}, decoded ${how}` };
+  }
+  const label = telemetry ? `q${telemetry.jpeg_quality}` : "";
+  const why =
+    stream.h264Note() ??
+    (stream.codec() === "h264" && telemetry?.h264_available === false ? "this GPU has no H.264 encoder" : null);
+  return { label: why ? `JPEG ${label}`.trim() : label, detail: why ? `JPEG: ${why}` : "JPEG" };
+}
 
 void pollGpus();

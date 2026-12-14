@@ -228,9 +228,12 @@ Single local/LAN Axum HTTP+WebSocket server on the 3-GPU machine (`/ws/gpu/{0|1|
 - **Channel 1 — JSON Control & Telemetry (`5–10 Hz`, ~2 KB/s):**
   - *Server → Web:* `tick`, `pop`, `steps_per_sec`, `target_steps_per_sec`, `render_fps`, `field_gini`, `non_finite_count`, tracked ROI boxes.
   - *Web → Server:* `camera_set { cx, cy, zoom, follow_roi }`, `sim_control { paused, target_steps_per_sec, step_once }`, `render_style { mode, contours, bloom }`, `frame_ack { seq }`, `load_job { preset, seed | checkpoint_id }`.
-- **Channel 2 — ACK-Gated Server-Rendered Frames (Binary WS, `15–30 fps`, adaptive `4–12 MB/s`):**
-  - **16-byte header:** `u32 magic ("FLFR") | u32 tick | u32 seq | u16 width | u16 height` + JPEG payload encoded via **`jpeg-encoder`** in parallel strips joined by restart markers with adaptive quality (`78–92`) to keep Voronoi seams sharp without saturating LAN/Tailscale links.
-  - **Strict backpressure:** Server enforces **at most 2 frames in flight** using client `frame_ack { seq }`, preventing TCP/WS kernel buffer latency buildup. Zero streaming render cost when no browser is attached.
+- **Channel 2 — ACK-Gated Server-Rendered Frames (Binary WS, `15–60 fps`):**
+  - **20-byte header:** `u32 magic ("FLFR") | u32 tick | u32 seq | u16 width | u16 height | u8 layout | u8 codec | u8 flags | u8 0` + payload. `layout`: 0 the world, 1 the altered world, 2 both side by side. `codec`: 0 JPEG, 1 H.264. `flags` bit 0: H.264 keyframe. (The last four bytes were once `u32 layout`, which JPEG frames still match.)
+  - **JPEG:** encoded via **`jpeg-encoder`** in parallel strips joined by restart markers, quality `70–96`.
+  - **H.264:** one Annex B access unit per frame from the GPU's Vulkan Video encoder (`gpu-video`, on its own wgpu device on the simulation's GPU), High profile, no B-frames, BT.709 limited range. Keyframes start with SPS and PPS, so a decoder can start at any of them; the server corrects the SPS level to the stream's size, rate and bitrate. Bitrate (VBR, peaks 1.5×): 45 Mbit/s at 1080p30 and quality 88, scaled by (pixels × fps)^0.8, doubling every 4 quality steps. A new size, rate or bitrate rebuilds the encoder (~2 ms), which starts with a keyframe; a higher bitrate waits for the next periodic keyframe (every 6 s).
+  - *Web → Server:* `viewport_set { width, height, target_fps, quality, codec }` (`codec` per viewer: `"jpeg"` or `"h264"`; H.264 falls back to JPEG on GPUs without an encoder, and telemetry reports `h264_available` and `h264_kbps`). `stream_keyframe` asks for a keyframe (at most one per second per GPU) after a decoder error or pause.
+  - **Strict backpressure:** Server enforces **at most 2 frames in flight** using client `frame_ack { seq }`, preventing TCP/WS kernel buffer latency buildup. Zero streaming render cost when no browser is attached, and each codec is only encoded while one of its viewers has room for a frame. H.264 viewers cannot skip frames: one that falls 4 frames behind, or misses frames in the server's queue, gets nothing until the next keyframe, which it asks for. Browsers ACK an H.264 frame once the decoder has taken it in (WebCodecs) or it has been appended to the `<video>` buffer (Media Source Extensions, used over plain HTTP).
 
 ---
 
@@ -294,4 +297,4 @@ Instead of a GPU ROI shader, `sim-server` dumps a tiny `256²` coarse map of `(d
 - Cross-vendor bit-exact float64 determinism or compute-only A100/H100 rasterizers.
 - Short-range $O(k^2)$ pairwise contact/collision sweeps (replaced by Particle-Lenia density preference + Voronoi cone shading).
 - Unstable moving-PCA MAP-Elites binning or blocking auto-VLM calls in the hot loop.
-- WebRTC / H.264 streaming (upgrade path only if ACK-gated JPEG hits LAN bandwidth limits).
+- WebRTC streaming (H.264 over the WebSocket is in place; WebRTC would only add NAT traversal).

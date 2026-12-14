@@ -1,6 +1,7 @@
 mod comparison;
 mod experiment;
 mod fork;
+mod h264;
 mod jpeg;
 mod marks;
 mod protocol;
@@ -37,8 +38,8 @@ use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
 
 use crate::protocol::{
-    ClientMessage, NetworkArgs, ServerMessage, builtin_presets, list_checkpoints, pack_binary_frame,
-    resolve_preset,
+    ClientMessage, NetworkArgs, ServerMessage, StreamCodec, builtin_presets, list_checkpoints,
+    pack_binary_frame, resolve_preset,
 };
 use crate::marks::{Mark, MarksStore};
 use crate::tries_runs::{ContinueRequest, TriesManager, TriesRequest};
@@ -49,7 +50,7 @@ use crate::video::{
     export_video, run_headless_trial,
 };
 use crate::videos::{VideoManager, VideoRequest};
-use crate::worker::{GpuWorkerHandle, WorkerCommand};
+use crate::worker::{EncodedFrame, GpuWorkerHandle, WorkerCommand};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -793,6 +794,112 @@ async fn ws_gpu(
     ws.on_upgrade(move |socket| handle_ws_session(socket, worker))
 }
 
+/// H.264 viewers may fall this far behind before they drop frames until the next keyframe. The
+/// worker stops rendering for a viewer at 2 in flight; the slack covers a frame already on its
+/// way, which a JPEG viewer simply skips but an H.264 viewer could only skip with a keyframe.
+const H264_MAX_IN_FLIGHT: u32 = 4;
+
+/// One viewer's place in the worker's per-codec ready counts.
+struct ViewerSlot {
+    worker: Arc<GpuWorkerHandle>,
+    counted: Option<StreamCodec>,
+}
+
+impl ViewerSlot {
+    fn set(&mut self, ready: Option<StreamCodec>) {
+        if self.counted == ready {
+            return;
+        }
+        if let Some(c) = self.counted {
+            self.counter(c).fetch_sub(1, Ordering::Relaxed);
+        }
+        if let Some(c) = ready {
+            self.counter(c).fetch_add(1, Ordering::Relaxed);
+        }
+        self.counted = ready;
+    }
+
+    fn counter(&self, codec: StreamCodec) -> &std::sync::atomic::AtomicUsize {
+        match codec {
+            StreamCodec::Jpeg => &self.worker.ready_jpeg,
+            StreamCodec::H264 => &self.worker.ready_h264,
+        }
+    }
+}
+
+impl Drop for ViewerSlot {
+    fn drop(&mut self) {
+        self.set(None);
+    }
+}
+
+/// One viewer's frame flow: ACK window, codec, and whether its H.264 decoder needs a keyframe.
+struct ViewerStream {
+    slot: ViewerSlot,
+    /// What the viewer asked for.
+    wants: StreamCodec,
+    /// What it gets: JPEG while this GPU has no H.264 encoder.
+    codec: StreamCodec,
+    need_keyframe: bool,
+    next_seq: u32,
+    last_sent_seq: u32,
+    last_acked_seq: u32,
+    last_send_time: Instant,
+}
+
+impl ViewerStream {
+    fn in_flight(&self) -> u32 {
+        self.last_sent_seq.saturating_sub(self.last_acked_seq)
+    }
+
+    fn want_keyframe(&mut self) {
+        self.need_keyframe = true;
+        self.slot.worker.h264.request_keyframe();
+    }
+
+    /// Brings codec and ready count up to date after anything changed.
+    fn refresh(&mut self) {
+        let worker = &self.slot.worker;
+        let codec = if self.wants == StreamCodec::H264 && worker.h264.available() {
+            StreamCodec::H264
+        } else {
+            StreamCodec::Jpeg
+        };
+        if codec != self.codec {
+            self.codec = codec;
+            if codec == StreamCodec::H264 {
+                self.want_keyframe();
+            }
+            let _ = self.slot.worker.cmd_tx.send(WorkerCommand::ForceFrame);
+        }
+        let ready = self.in_flight() < 2;
+        self.slot.set(ready.then_some(self.codec));
+    }
+
+    /// Whether to send this frame, given what the viewer can decode and how far behind it is.
+    fn accept(&mut self, frame: &EncodedFrame) -> bool {
+        if frame.codec != self.codec {
+            return false;
+        }
+        match self.codec {
+            StreamCodec::Jpeg => self.in_flight() < 2,
+            StreamCodec::H264 => {
+                if self.in_flight() >= H264_MAX_IN_FLIGHT {
+                    // Skipping a frame breaks the chain of references.
+                    self.want_keyframe();
+                    false
+                } else if self.need_keyframe && !frame.keyframe {
+                    self.slot.worker.h264.request_keyframe();
+                    false
+                } else {
+                    self.need_keyframe = false;
+                    true
+                }
+            }
+        }
+    }
+}
+
 /// Manages one browser client's bidirectional WebSocket session with strict ACK backpressure
 /// (max 2 frames in flight per spec.md Section 6).
 async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
@@ -801,9 +908,18 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
     let mut telemetry_rx = worker.telemetry_tx.subscribe();
 
     worker.active_viewers.fetch_add(1, Ordering::Relaxed);
-    worker.ready_viewers.fetch_add(1, Ordering::Relaxed);
+    let mut view = ViewerStream {
+        slot: ViewerSlot { worker: worker.clone(), counted: None },
+        wants: StreamCodec::Jpeg,
+        codec: StreamCodec::Jpeg,
+        need_keyframe: true,
+        next_seq: 1,
+        last_sent_seq: 0,
+        last_acked_seq: 0,
+        last_send_time: Instant::now(),
+    };
+    view.refresh();
     let _ = worker.cmd_tx.send(WorkerCommand::ForceFrame);
-    let mut is_ready_counted = true;
 
     // Immediately send latest telemetry snapshot on connect so UI populates without delay.
     if let Some(msg) = worker.latest_telemetry() {
@@ -812,10 +928,6 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
         }
     }
 
-    let mut next_seq: u32 = 1;
-    let mut last_sent_seq: u32 = 0;
-    let mut last_acked_seq: u32 = 0;
-    let mut last_send_time = Instant::now();
     let mut stall_check = tokio::time::interval(Duration::from_millis(500));
 
     loop {
@@ -829,16 +941,21 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
                     Message::Text(text) => {
                         match serde_json::from_str::<ClientMessage>(&text) {
                             Ok(ClientMessage::FrameAck { seq }) => {
-                                if seq > last_acked_seq {
-                                    last_acked_seq = seq;
+                                if seq > view.last_acked_seq {
+                                    view.last_acked_seq = seq;
                                 }
-                                let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
-                                if in_flight < 2 && !is_ready_counted {
-                                    worker.ready_viewers.fetch_add(1, Ordering::Relaxed);
-                                    is_ready_counted = true;
+                                view.refresh();
+                            }
+                            Ok(ClientMessage::StreamKeyframe) => {
+                                if view.codec == StreamCodec::H264 {
+                                    view.want_keyframe();
                                 }
                             }
                             Ok(cmd) => {
+                                if let ClientMessage::ViewportSet { codec: Some(codec), .. } = &cmd {
+                                    view.wants = *codec;
+                                    view.refresh();
+                                }
                                 if cmd.needs_reply() {
                                     let (reply_tx, reply_rx) = oneshot::channel();
                                     let _ = worker.cmd_tx.send(WorkerCommand::Client {
@@ -880,35 +997,38 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
                 }
             }
 
-            // 2. Outgoing Channel 2 binary JPEG frames (strict max 2 in flight!)
+            // 2. Outgoing Channel 2 binary frames (strict max 2 in flight!)
             frame_res = frame_rx.recv() => {
                 match frame_res {
                     Ok(frame) => {
-                        let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
-                        if in_flight >= 2 {
+                        if !view.accept(&frame) {
                             continue;
                         }
-                        let seq = next_seq;
-                        next_seq = next_seq.wrapping_add(1).max(1);
+                        let seq = view.next_seq;
+                        view.next_seq = view.next_seq.wrapping_add(1).max(1);
                         let payload = pack_binary_frame(
                             frame.tick,
                             seq,
                             frame.width,
                             frame.height,
                             frame.layout,
-                            &frame.jpeg,
+                            frame.codec,
+                            frame.keyframe,
+                            &frame.data,
                         );
                         if ws_tx.send(Message::Binary(Bytes::from(payload))).await.is_err() {
                             break;
                         }
-                        last_sent_seq = seq;
-                        last_send_time = Instant::now();
-                        if last_sent_seq.saturating_sub(last_acked_seq) >= 2 && is_ready_counted {
-                            worker.ready_viewers.fetch_sub(1, Ordering::Relaxed);
-                            is_ready_counted = false;
+                        view.last_sent_seq = seq;
+                        view.last_send_time = Instant::now();
+                        view.refresh();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Frames were lost, so an H.264 decoder has to start over.
+                        if view.codec == StreamCodec::H264 {
+                            view.want_keyframe();
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -928,23 +1048,18 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
                 }
             }
 
-            // 4. Safety recovery if a browser tab throttled background JS timers and dropped an ACK.
+            // 4. Safety recovery if a browser tab throttled background JS timers and dropped an
+            //    ACK. Also notices the H.264 encoder becoming ready or failing.
             _ = stall_check.tick() => {
-                let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
-                if in_flight >= 2 && last_send_time.elapsed() > Duration::from_secs(3) {
-                    last_acked_seq = last_sent_seq.saturating_sub(1);
-                    if !is_ready_counted {
-                        worker.ready_viewers.fetch_add(1, Ordering::Relaxed);
-                        is_ready_counted = true;
-                    }
+                if view.in_flight() >= 2 && view.last_send_time.elapsed() > Duration::from_secs(3) {
+                    view.last_acked_seq = view.last_sent_seq.saturating_sub(1);
                 }
+                view.refresh();
             }
         }
     }
 
-    if is_ready_counted {
-        worker.ready_viewers.fetch_sub(1, Ordering::Relaxed);
-    }
+    drop(view);
     worker.active_viewers.fetch_sub(1, Ordering::Relaxed);
 }
 

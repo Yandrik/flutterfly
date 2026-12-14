@@ -1,4 +1,6 @@
+import { createVideoSink, type DecoderKind, type VideoSink } from "./h264";
 import {
+  CODEC_H264,
   parseFrameHeader,
   type ClientMessage,
   type FrameHeader,
@@ -11,13 +13,17 @@ export interface StreamStats {
   fps: number;
   kBps: number;
   lastSeq: number | null;
+  /** How the newest frame came: "jpeg", or the H.264 decoder in use. */
+  codec: "jpeg" | DecoderKind | null;
 }
 
 export interface ConnectionHandlers {
   onState(state: LinkState): void;
   onMessage(msg: ServerMessage): void;
-  /** Must draw synchronously: the bitmap is closed as soon as this returns. */
-  onFrame(header: FrameHeader, bitmap: ImageBitmap): void;
+  /** Must draw synchronously: the source is closed (or moves on) as soon as this returns. */
+  onFrame(header: FrameHeader, source: CanvasImageSource): void;
+  /** H.264 cannot be decoded here after all; the stream should switch to JPEG. */
+  onVideoFail(reason: string): void;
 }
 
 const BACKOFF_MIN_MS = 500;
@@ -45,6 +51,11 @@ export class Connection {
   private paused = false;
   /** Newest frame received but not ACKed while paused. */
   private heldSeq: number | null = null;
+  /** H.264 decoder this page uses, or null for JPEG only. */
+  private decoderKind: DecoderKind | null = null;
+  private video: VideoSink | null = null;
+  private lastCodec: StreamStats["codec"] = null;
+  private frameRate = 30;
 
   constructor(private readonly handlers: ConnectionHandlers) {
     window.setInterval(() => {
@@ -66,6 +77,19 @@ export class Connection {
     this.open();
   }
 
+  /** Which H.264 decoder to use for H.264 frames; null closes it. */
+  setDecoder(kind: DecoderKind | null): void {
+    if (kind === this.decoderKind) return;
+    this.decoderKind = kind;
+    this.closeVideo();
+  }
+
+  /** The rate the stream was asked for. */
+  setFrameRate(fps: number): void {
+    this.frameRate = fps;
+    if (this.video) this.video.frameRate = fps;
+  }
+
   send(msg: ClientMessage): boolean {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
     this.ws.send(JSON.stringify(msg));
@@ -81,6 +105,11 @@ export class Connection {
     if (paused === this.paused) return;
     this.paused = paused;
     this.arrivals = [];
+    if (!paused && this.video) {
+      // H.264 frames were skipped while paused.
+      this.video.resync();
+      this.send({ type: "stream_keyframe" });
+    }
     if (!paused && this.heldSeq !== null) {
       this.send({ type: "frame_ack", seq: this.heldSeq });
       this.heldSeq = null;
@@ -91,11 +120,16 @@ export class Connection {
     const now = performance.now();
     while (this.arrivals[0] && now - this.arrivals[0].t > STATS_WINDOW_MS) this.arrivals.shift();
     const first = this.arrivals[0];
-    if (!first) return { fps: 0, kBps: 0, lastSeq: this.lastSeq };
+    if (!first) return { fps: 0, kBps: 0, lastSeq: this.lastSeq, codec: this.lastCodec };
     // Until the window has filled (just connected), divide by the time actually covered.
     const span = clampSpan(now - first.t) / 1000;
     const bytes = this.arrivals.reduce((sum, a) => sum + a.bytes, 0);
-    return { fps: this.arrivals.length / span, kBps: bytes / 1000 / span, lastSeq: this.lastSeq };
+    return {
+      fps: this.arrivals.length / span,
+      kBps: bytes / 1000 / span,
+      lastSeq: this.lastSeq,
+      codec: this.lastCodec,
+    };
   }
 
   private open(): void {
@@ -147,6 +181,11 @@ export class Connection {
       return;
     }
     this.arrivals.push({ t: performance.now(), bytes: buf.byteLength });
+    if (header.codec === CODEC_H264) {
+      this.receiveVideo(ws, header, new Uint8Array(buf, header.bytes));
+      return;
+    }
+    this.lastCodec = "jpeg";
     try {
       const jpeg = new Uint8Array(buf, header.bytes);
       const bitmap = await createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }));
@@ -166,6 +205,45 @@ export class Connection {
         ws.send(JSON.stringify({ type: "frame_ack", seq: header.seq } satisfies ClientMessage));
       }
     }
+  }
+
+  private receiveVideo(ws: WebSocket, header: FrameHeader, au: Uint8Array): void {
+    const ack = (seq: number) => {
+      if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "frame_ack", seq } satisfies ClientMessage));
+      }
+    };
+    if (!this.decoderKind) {
+      // Asked for JPEG, but frames still in flight from before.
+      ack(header.seq);
+      return;
+    }
+    if (!this.video) {
+      const video = createVideoSink(this.decoderKind, {
+        onFrame: (h, source) => {
+          if (this.video !== video) return;
+          this.lastDrawnSeq = h.seq;
+          this.handlers.onFrame(h, source);
+        },
+        onAck: ack,
+        onNeedKeyframe: () => this.send({ type: "stream_keyframe" }),
+        onFail: (reason) => {
+          if (this.video !== video) return;
+          this.closeVideo();
+          this.decoderKind = null;
+          this.handlers.onVideoFail(reason);
+        },
+      });
+      video.frameRate = this.frameRate;
+      this.video = video;
+    }
+    this.lastCodec = this.video.kind;
+    this.video.push(header, au);
+  }
+
+  private closeVideo(): void {
+    this.video?.close();
+    this.video = null;
   }
 
   private retryNow(): void {
@@ -193,6 +271,9 @@ export class Connection {
     this.heldSeq = null;
     this.lastSeq = null;
     this.lastDrawnSeq = -1;
+    this.lastCodec = null;
+    // A new socket starts a new stream (and its sequence numbers) from a keyframe.
+    this.closeVideo();
   }
 
   private setState(state: LinkState): void {

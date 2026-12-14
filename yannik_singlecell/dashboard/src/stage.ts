@@ -102,7 +102,8 @@ export class Stage {
     this.layout();
   }
 
-  present(header: FrameHeader, bitmap: ImageBitmap): void {
+  /** Draws a decoded frame: an `ImageBitmap` (JPEG), `VideoFrame` or `<video>` (H.264). */
+  present(header: FrameHeader, source: CanvasImageSource): void {
     if (this.frame.width !== header.width || this.frame.height !== header.height) {
       this.frame.width = header.width;
       this.frame.height = header.height;
@@ -112,7 +113,7 @@ export class Stage {
       this.frameLayout = header.layout;
       this.handlers.onViewChange();
     }
-    this.frameCtx.drawImage(bitmap, 0, 0, header.width, header.height);
+    this.frameCtx.drawImage(source, 0, 0, header.width, header.height);
     this.frameCam = this.camera.frameCamera();
     this.invalidate();
   }

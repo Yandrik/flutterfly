@@ -23,23 +23,45 @@ pub enum FrameLayout {
     SideBySide = 2,
 }
 
-/// Encode the 20-byte binary header (`FLFR | tick | seq | width | height | layout`) + JPEG payload.
+/// How a streamed frame is compressed. Each viewer picks one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum StreamCodec {
+    /// One JPEG per frame; works everywhere.
+    #[default]
+    Jpeg = 0,
+    /// One Annex B access unit per frame. Keyframes start with SPS and PPS.
+    H264 = 1,
+}
+
+/// Header flag: the H.264 frame is a keyframe a decoder can start from.
+pub const FRAME_FLAG_KEYFRAME: u8 = 1;
+
+/// Encode the 20-byte binary header + payload:
+/// `FLFR | tick u32 | seq u32 | width u16 | height u16 | layout u8 | codec u8 | flags u8 | 0u8`.
+/// The last four bytes used to be `layout` as a u32, which reads the same for JPEG frames.
+#[allow(clippy::too_many_arguments)]
 pub fn pack_binary_frame(
     tick: u32,
     seq: u32,
     width: u16,
     height: u16,
     layout: FrameLayout,
-    jpeg: &[u8],
+    codec: StreamCodec,
+    keyframe: bool,
+    payload: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + jpeg.len());
+    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
     out.extend_from_slice(&FRAME_MAGIC.to_le_bytes());
     out.extend_from_slice(&tick.to_le_bytes());
     out.extend_from_slice(&seq.to_le_bytes());
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
-    out.extend_from_slice(&(layout as u32).to_le_bytes());
-    out.extend_from_slice(jpeg);
+    // Only H.264 sets flags, so JPEG frames keep reading right in dashboards that predate them.
+    let flags = if keyframe && codec == StreamCodec::H264 { FRAME_FLAG_KEYFRAME } else { 0 };
+    out.extend_from_slice(&[layout as u8, codec as u8, flags, 0]);
+    out.extend_from_slice(payload);
     out
 }
 
@@ -421,6 +443,10 @@ pub enum ServerMessage {
         render_fps: f32,
         jpeg_quality: u8,
         stream_kbps: f32,
+        /// This GPU can stream H.264 (`viewport_set` with `codec: "h264"`).
+        h264_available: bool,
+        /// Average bitrate of the H.264 encoder in kbit/s; 0 while none runs.
+        h264_kbps: u32,
         field_gini: f32,
         mean_speed: f32,
         mean_energy: f32,
@@ -504,8 +530,15 @@ pub enum ClientMessage {
         width: Option<u16>,
         height: Option<u16>,
         target_fps: Option<u8>,
+        /// 70–96. JPEG quality, and for H.264 the bitrate: 88 is about 45 Mbit/s at 1080p30,
+        /// each 4 steps double it.
         quality: Option<u8>,
+        /// For this viewer only. H.264 falls back to JPEG on GPUs without an encoder.
+        #[serde(default)]
+        codec: Option<StreamCodec>,
     },
+    /// This viewer's H.264 decoder needs a keyframe (it failed, or was paused).
+    StreamKeyframe,
     Rewind,
     SimControl {
         paused: Option<bool>,
@@ -652,4 +685,24 @@ pub fn sanitize_name(name: &str) -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_header_layout() {
+        let frame = pack_binary_frame(7, 9, 640, 360, FrameLayout::SideBySide, StreamCodec::H264, true, &[0xaa]);
+        assert_eq!(frame.len(), FRAME_HEADER_LEN + 1);
+        assert_eq!(&frame[0..4], b"FLFR");
+        assert_eq!(u32::from_le_bytes(frame[4..8].try_into().unwrap()), 7);
+        assert_eq!(u32::from_le_bytes(frame[8..12].try_into().unwrap()), 9);
+        assert_eq!(u16::from_le_bytes(frame[12..14].try_into().unwrap()), 640);
+        assert_eq!(u16::from_le_bytes(frame[14..16].try_into().unwrap()), 360);
+        assert_eq!(&frame[16..21], &[2, 1, FRAME_FLAG_KEYFRAME, 0, 0xaa]);
+        // A JPEG frame reads as the old header, whose last field was the layout as a u32.
+        let jpeg = pack_binary_frame(1, 1, 2, 2, FrameLayout::Fork, StreamCodec::Jpeg, true, &[]);
+        assert_eq!(&jpeg[16..20], &[1, 0, 0, 0]);
+    }
 }

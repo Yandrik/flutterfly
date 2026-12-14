@@ -86,10 +86,13 @@ export class Hud {
     if (!this.alarm.hidden) setText(this.alarm, `${fmtInt(t.non_finite_count)} non-finite values`);
   }
 
-  setStream(s: StreamStats, renderFps: number | undefined, quality: number | undefined): void {
+  /** `codec` is a short label (e.g. "H.264", "q88"), `detail` its tooltip. */
+  setStream(s: StreamStats, renderFps: number | undefined, codec: string, detail: string): void {
     const rendered = renderFps === undefined ? "" : `of ${fmtFixed(renderFps, 0)} fps`;
     this.set("fps", fmtFixed(s.fps, 1), rendered || "fps");
-    this.set("rate", fmtRate(s.kBps), quality === undefined ? "" : `q${fmtFixed(quality, 0)}`);
+    this.set("rate", fmtRate(s.kBps), codec);
+    const cell = this.cells.get("rate");
+    if (cell && cell.value.parentElement) cell.value.parentElement.title = detail;
     this.set("seq", s.lastSeq === null ? "–" : `#${s.lastSeq}`);
   }
 

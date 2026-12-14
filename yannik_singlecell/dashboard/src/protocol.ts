@@ -590,6 +590,10 @@ export interface Telemetry {
   render_fps: number;
   jpeg_quality: number;
   stream_kbps: number;
+  /** This GPU can stream H.264. */
+  h264_available?: boolean;
+  /** Average bitrate of the running H.264 encoder in kbit/s; 0 while none runs. */
+  h264_kbps?: number;
   field_gini: number;
   mean_speed: number;
   mean_energy: number;
@@ -676,7 +680,15 @@ export interface BreedSpecimen {
 export type ClientMessage =
   | { type: "frame_ack"; seq: number }
   | ({ type: "camera_set" } & Camera)
-  | { type: "viewport_set"; width: number; height: number; target_fps: number; quality: number }
+  | {
+      type: "viewport_set";
+      width: number;
+      height: number;
+      target_fps: number;
+      quality: number;
+      codec: StreamCodecName;
+    }
+  | { type: "stream_keyframe" }
   | { type: "rewind" }
   | { type: "sim_control"; paused?: boolean; target_steps_per_sec?: number; step_once?: boolean }
   | ({ type: "render_style" } & Partial<RenderStyle>)
@@ -702,9 +714,14 @@ export const FRAME_HEADER_BYTES = 20;
 const LEGACY_HEADER_BYTES = 16;
 /** The first two bytes of every JPEG, read as a little-endian u16. */
 const JPEG_SOI = 0xd8ff;
+const FLAG_KEYFRAME = 1;
 
 /** 0: the world (or the original), 1: only the altered world, 2: original left, altered right. */
 export type FrameLayout = 0 | 1 | 2;
+export type StreamCodecName = "jpeg" | "h264";
+/** Header byte 17. */
+export const CODEC_JPEG = 0;
+export const CODEC_H264 = 1;
 
 export interface FrameHeader {
   tick: number;
@@ -712,7 +729,11 @@ export interface FrameHeader {
   width: number;
   height: number;
   layout: FrameLayout;
-  /** Where the JPEG starts. */
+  /** `CODEC_JPEG` or `CODEC_H264`. */
+  codec: number;
+  /** An H.264 frame a decoder can start from. */
+  keyframe: boolean;
+  /** Where the payload (JPEG, or an H.264 access unit in Annex B) starts. */
   bytes: number;
 }
 
@@ -723,13 +744,17 @@ export function parseFrameHeader(buf: ArrayBuffer): FrameHeader | null {
   if (view.getUint32(0, true) !== FRAME_MAGIC) return null;
   const legacy = view.getUint16(LEGACY_HEADER_BYTES, true) === JPEG_SOI;
   if (!legacy && buf.byteLength <= FRAME_HEADER_BYTES) return null;
-  const layout = legacy ? 0 : view.getUint32(16, true);
+  // Bytes 16-19: layout, codec, flags, reserved (once a u32 layout, which reads the same).
+  const layout = legacy ? 0 : view.getUint8(16);
+  const codec = legacy ? CODEC_JPEG : view.getUint8(17);
   return {
     tick: view.getUint32(4, true),
     seq: view.getUint32(8, true),
     width: view.getUint16(12, true),
     height: view.getUint16(14, true),
     layout: layout === 1 || layout === 2 ? layout : 0,
+    codec,
+    keyframe: !legacy && (view.getUint8(18) & FLAG_KEYFRAME) !== 0,
     bytes: legacy ? LEGACY_HEADER_BYTES : FRAME_HEADER_BYTES,
   };
 }

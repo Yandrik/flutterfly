@@ -105,7 +105,24 @@ Genomes are stored in two buffers of at most 2 GiB each, which limits the 1M pre
 
 **Stream** sets the picture: 16:9 (default) or square, 720p to 4K, up to 60 fps. At zoom 1 the world's height fits the picture. The world wraps around, so a 16:9 picture repeats it seamlessly to the sides; from zoom 1.78 on nothing repeats. Like the camera, these settings apply to everyone watching that GPU.
 
-Frames are JPEGs, so detail costs bandwidth: a busy world at quality 88 takes about 45 MB/s at 1080p30 and 145 MB/s at 1440p60. Over Wi-Fi or a VPN, choose 720p or 15 fps. An RTX 4090 with a 32-thread CPU keeps up with 1440p60 and 4K30.
+**Codec** picks how frames travel:
+
+- **H.264** (the default) needs about a tenth of JPEG's bandwidth: quality 88 averages 45 Mbit/s (about 5.6 MB/s) at 1080p30, and 4 quality steps double or halve that. The GPU encodes it (Vulkan Video, on NVIDIA, and on AMD and Intel with recent Linux drivers). Auto quality only lowers the bitrate when the link cannot keep up; set by hand, it goes up to 4 times the default.
+- **JPEG** costs much more: a busy world at quality 88 takes about 45 MB/s at 1080p30 and 145 MB/s at 1440p60. Over Wi-Fi or a VPN, choose 720p or 15 fps. An RTX 4090 with a 32-thread CPU keeps up with 1440p60 and 4K30.
+
+Each viewer chooses for themselves. H.264 falls back to JPEG on a GPU without an encoder (set `FLUTTERFLY_NO_H264=1` to turn it off), in a browser without an H.264 decoder, and when decoding fails, for example at square 4K, which needs more than most hardware decoders handle.
+
+How the browser decodes H.264 depends on the address:
+
+- Over **HTTPS or `localhost`** it uses WebCodecs: each frame is shown as soon as it arrives.
+- Over **plain HTTP** (e.g. `http://192.168.1.20:8080`) browsers withhold WebCodecs, so the dashboard plays the stream through a hidden `<video>` instead. Chrome then shows frames about 50–100 ms later; Firefox may stutter. The HUD's tooltip on **Bandwidth** says which way is in use.
+
+For HTTPS without certificates of your own, put the server behind [Tailscale Serve](https://tailscale.com/kb/1312/serve) on the machine running it:
+
+```bash
+tailscale serve --bg 8080
+# then open https://<machine>.<tailnet>.ts.net/ from any device on the tailnet
+```
 
 #### Videos from the dashboard
 

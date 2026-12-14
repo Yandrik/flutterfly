@@ -15,7 +15,15 @@ import type {
   SensorFrame,
   Telemetry,
 } from "./protocol";
-import { FORMATS, FRAME_RATES, QUALITY_MAX, QUALITY_MIN, RESOLUTIONS, type StreamControl } from "./stream";
+import {
+  CODECS,
+  FORMATS,
+  FRAME_RATES,
+  QUALITY_MAX,
+  QUALITY_MIN,
+  RESOLUTIONS,
+  type StreamControl,
+} from "./stream";
 import { clamp, fmtCompact, fmtFixed, fmtInt, h, setText, throttle } from "./util";
 import type { TriesPanel } from "./tries";
 import type { VideoPanel } from "./videos";
@@ -318,7 +326,7 @@ export class Drawer {
       (sensor_frame) => this.setPhysics({ sensor_frame }),
     );
     this.quality = new Slider({
-      label: "JPEG quality",
+      label: "Quality",
       min: QUALITY_MIN,
       max: QUALITY_MAX,
       step: 1,
@@ -613,12 +621,26 @@ export class Drawer {
       settings.fps,
       (v) => this.stream.update({ fps: v }),
     );
+    const codec = new Segmented("Codec", CODECS, settings.codec, (v) => this.stream.update({ codec: v }));
+    codec.el.title =
+      "H.264 needs a tenth of JPEG's bandwidth. Browsers without a decoder for it, and GPUs " +
+      "without an encoder, get JPEG.";
     const auto = new Toggle("Auto quality", settings.autoQuality, (autoQuality) => {
       this.quality.disabled = autoQuality;
       this.stream.update({ autoQuality });
     });
     this.quality.disabled = settings.autoQuality;
-    return this.section("Stream", false, format.el, resolution.el, fps.el, auto.el, this.quality.el);
+    this.quality.el.title = "JPEG quality; for H.264 the bitrate, which doubles every 4 steps.";
+    return this.section(
+      "Stream",
+      false,
+      codec.el,
+      format.el,
+      resolution.el,
+      fps.el,
+      auto.el,
+      this.quality.el,
+    );
   }
 
   private visualization(): HTMLElement {

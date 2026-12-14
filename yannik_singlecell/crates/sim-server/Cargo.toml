@@ -11,7 +11,9 @@ axum.workspace = true
 blake3.workspace = true
 clap.workspace = true
 futures-util.workspace = true
+gpu-video = "0.5.0"
 jpeg-encoder.workspace = true
+pollster.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sim-core = { path = "../sim-core" }
@@ -21,3 +23,5 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 wgpu.workspace = true
+# The H.264 encoder (gpu-video) needs a newer wgpu than the simulation; both coexist.
+wgpu30 = { package = "wgpu", version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }
