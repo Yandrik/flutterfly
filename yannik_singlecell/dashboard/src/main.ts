@@ -85,8 +85,8 @@ const inspector = new Inspector(byId("inspector"), {
 const connection = new Connection({
   onState: onLinkState,
   onMessage,
-  onFrame: (header, bitmap) => {
-    stage.present(header, bitmap);
+  onFrame: (header, strips) => {
+    stage.present(header, strips);
     paintNotice();
   },
 });
@@ -509,7 +509,11 @@ function layoutStage(): void {
   const cinema = inCinema();
   const beside = !cinema && drawerOpen() && window.innerWidth >= OVERLAY_BREAKPOINT;
   const right = beside ? DRAWER_WIDTH : 0;
-  stage.setInsets(right, cinema ? 0 : population.inset);
+  const bottom = cinema ? 0 : population.inset;
+  stage.setInsets(right, bottom);
+  // Beyond 2x (phones at 3x) more pixels are hardly visible but cost the device decoding.
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  stream.setDisplay((window.innerWidth - right) * dpr, (window.innerHeight - bottom) * dpr);
   stream.fill(cinema ? window.innerWidth / Math.max(1, window.innerHeight) : null);
   lastSplit = telemetry ? splitAspect(telemetry) : null;
   stream.split(lastSplit);

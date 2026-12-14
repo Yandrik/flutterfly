@@ -102,7 +102,8 @@ export class Stage {
     this.layout();
   }
 
-  present(header: FrameHeader, bitmap: ImageBitmap): void {
+  /** Draws a frame from its strips, stacked top to bottom (one for a single JPEG). */
+  present(header: FrameHeader, strips: ImageBitmap[]): void {
     if (this.frame.width !== header.width || this.frame.height !== header.height) {
       this.frame.width = header.width;
       this.frame.height = header.height;
@@ -112,7 +113,11 @@ export class Stage {
       this.frameLayout = header.layout;
       this.handlers.onViewChange();
     }
-    this.frameCtx.drawImage(bitmap, 0, 0, header.width, header.height);
+    let y = 0;
+    for (const strip of strips) {
+      this.frameCtx.drawImage(strip, 0, y);
+      y += strip.height;
+    }
     this.frameCam = this.camera.frameCamera();
     this.invalidate();
   }

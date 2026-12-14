@@ -23,23 +23,40 @@ pub enum FrameLayout {
     SideBySide = 2,
 }
 
-/// Encode the 20-byte binary header (`FLFR | tick | seq | width | height | layout`) + JPEG payload.
+/// Payload of a frame of JPEG strips: their byte lengths (`u32` LE each), then the JPEGs, which
+/// stack top to bottom into the picture.
+pub fn pack_strips(strips: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(strips.len() * 4 + strips.iter().map(Vec::len).sum::<usize>());
+    for s in strips {
+        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    }
+    for s in strips {
+        out.extend_from_slice(s);
+    }
+    out
+}
+
+/// Encode the 20-byte binary header + payload:
+/// `FLFR | tick u32 | seq u32 | width u16 | height u16 | layout u8 | strips u8 | 0u16`.
+/// With `strips` 0 the payload is one JPEG, otherwise it is [`pack_strips`] of that many.
+/// (The last four bytes were once `layout` as a u32, which reads the same for one JPEG.)
 pub fn pack_binary_frame(
     tick: u32,
     seq: u32,
     width: u16,
     height: u16,
     layout: FrameLayout,
-    jpeg: &[u8],
+    strips: u8,
+    payload: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + jpeg.len());
+    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
     out.extend_from_slice(&FRAME_MAGIC.to_le_bytes());
     out.extend_from_slice(&tick.to_le_bytes());
     out.extend_from_slice(&seq.to_le_bytes());
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
-    out.extend_from_slice(&(layout as u32).to_le_bytes());
-    out.extend_from_slice(jpeg);
+    out.extend_from_slice(&[layout as u8, strips, 0, 0]);
+    out.extend_from_slice(payload);
     out
 }
 
@@ -652,4 +669,26 @@ pub fn sanitize_name(name: &str) -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_header_layout() {
+        let payload = pack_strips(&[vec![1, 2], vec![3]]);
+        assert_eq!(payload, [2, 0, 0, 0, 1, 0, 0, 0, 1, 2, 3]);
+        let frame = pack_binary_frame(7, 9, 640, 360, FrameLayout::SideBySide, 2, &payload);
+        assert_eq!(frame.len(), FRAME_HEADER_LEN + payload.len());
+        assert_eq!(&frame[0..4], b"FLFR");
+        assert_eq!(u32::from_le_bytes(frame[4..8].try_into().unwrap()), 7);
+        assert_eq!(u32::from_le_bytes(frame[8..12].try_into().unwrap()), 9);
+        assert_eq!(u16::from_le_bytes(frame[12..14].try_into().unwrap()), 640);
+        assert_eq!(u16::from_le_bytes(frame[14..16].try_into().unwrap()), 360);
+        assert_eq!(&frame[16..20], &[2, 2, 0, 0]);
+        // One JPEG reads as the old header, whose last field was the layout as a u32.
+        let one = pack_binary_frame(1, 1, 2, 2, FrameLayout::Fork, 0, &[]);
+        assert_eq!(u32::from_le_bytes(one[16..20].try_into().unwrap()), 1);
+    }
 }

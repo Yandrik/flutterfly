@@ -718,7 +718,9 @@ export interface FrameHeader {
   width: number;
   height: number;
   layout: FrameLayout;
-  /** Where the JPEG starts. */
+  /** 0: the payload is one JPEG. Otherwise that many JPEG strips, stacked top to bottom. */
+  strips: number;
+  /** Where the payload starts. */
   bytes: number;
 }
 
@@ -729,13 +731,15 @@ export function parseFrameHeader(buf: ArrayBuffer): FrameHeader | null {
   if (view.getUint32(0, true) !== FRAME_MAGIC) return null;
   const legacy = view.getUint16(LEGACY_HEADER_BYTES, true) === JPEG_SOI;
   if (!legacy && buf.byteLength <= FRAME_HEADER_BYTES) return null;
-  const layout = legacy ? 0 : view.getUint32(16, true);
+  // Bytes 16-19: layout, strips, reserved (once a u32 layout, which reads the same).
+  const layout = legacy ? 0 : view.getUint8(16);
   return {
     tick: view.getUint32(4, true),
     seq: view.getUint32(8, true),
     width: view.getUint16(12, true),
     height: view.getUint16(14, true),
     layout: layout === 1 || layout === 2 ? layout : 0,
+    strips: legacy ? 0 : view.getUint8(17),
     bytes: legacy ? LEGACY_HEADER_BYTES : FRAME_HEADER_BYTES,
   };
 }
