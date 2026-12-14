@@ -190,6 +190,8 @@ pub(crate) fn specialize(name: &str, source: &str, shape: RnnShape) -> Result<St
         "lifecycle_apply.wgsl" => apply_block(shape),
         _ => return Ok(source.to_owned()),
     };
+    // Checkouts on Windows may turn the shaders' line endings into CRLF, which the markers would miss.
+    let source = &source.replace("\r\n", "\n");
     let start = source
         .find(BEGIN)
         .with_context(|| format!("{name} has no `{BEGIN}` marker"))?;
