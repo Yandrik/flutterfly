@@ -117,7 +117,7 @@ const atlas = new AtlasView({
     setView("microscope");
     void restart();
   },
-  look: () => lookChoice.current,
+  look: () => renderLook(),
 });
 const viewChoice = new Segmented<View>(
   "View",
@@ -164,6 +164,12 @@ const lookChoice = new Segmented<Look>(
   },
 );
 
+const contoursToggle = new Toggle("Field contours", loadPref("local.contours", true), (on) => {
+  savePref("local.contours", on);
+  applyLook();
+});
+contoursToggle.el.title = "Lines of equal morphogen level, over the cells (C)";
+
 const microscope = h(
   "div",
   { class: "local-section" },
@@ -175,6 +181,7 @@ const microscope = h(
   rateSlider.el,
   unlimitedToggle.el,
   lookChoice.el,
+  contoursToggle.el,
   h(
     "dl",
     { class: "local-hud" },
@@ -245,6 +252,7 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     setPlaying(!playing);
   } else if (e.key === "f" || e.key === "F") resetCamera();
+  else if (e.key === "c" || e.key === "C") contoursToggle.commit(!contoursToggle.current);
 });
 
 function setPlaying(on: boolean): void {
@@ -308,8 +316,13 @@ async function restart(): Promise<void> {
   }
 }
 
+/** The look as a partial render config, for the microscope and for trial pictures. */
+function renderLook(): Record<string, unknown> {
+  return { mode: lookChoice.current, contours_enabled: contoursToggle.current };
+}
+
 function applyLook(): void {
-  world?.set_render(JSON.stringify({ mode: lookChoice.current }));
+  world?.set_render(JSON.stringify(renderLook()));
 }
 
 function showNotice(title: string, text: string): void {

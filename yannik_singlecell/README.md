@@ -412,7 +412,7 @@ pnpm wasm && pnpm dev:browser   # or develop against Vite's dev server
 
 The page has two views:
 
-- **Microscope**: a preset at full, ¼ or 1⁄16 of its area (same density, fewer cells, for weaker GPUs), with play/pause, speed, look, pan and zoom, live stats and a benchmark. **Add to atlas** runs the world shown as a trial.
+- **Microscope**: a preset at full, ¼ or 1⁄16 of its area (same density, fewer cells, for weaker GPUs), with play/pause, speed, look, field contours (`C`), pan and zoom, live stats and a benchmark. **Add to atlas** runs the world shown as a trial.
 - **Atlas**: every world tried in this browser on a map of live cells, mean speed, turnover or generation, drawn by the server atlas's scatter plot. Experiments add to it, each trial a world run for 1k–8k ticks without a canvas, measured over its second half and pictured at the end:
   - **Random**: physics drawn from the sweeps' ranges (`search_ranges.json`, ported in `src/local/space.ts`);
   - **Fill the map**: mutates worlds from thinly filled parts of the map, plus some random ones;

@@ -33,7 +33,7 @@ export interface AtlasViewActions {
   /** Shows a world in the microscope from tick 0. */
   watch(entry: LocalEntry): void;
   /** The look of new pictures. */
-  look(): string;
+  look(): Record<string, unknown>;
 }
 
 /** Trial world size by grid side. */

@@ -23,7 +23,7 @@ export interface TrialJob {
   count: number;
   ticks: number;
   /** The look of the pictures. */
-  look: string;
+  look: Record<string, unknown>;
   next(index: number): Trial;
 }
 
@@ -76,7 +76,7 @@ export class Runner {
         );
         if (!result) break;
         const w = this.world!;
-        w.set_render(JSON.stringify({ mode: job.look }));
+        w.set_render(JSON.stringify(job.look));
         const picture = result.extinct ? null : await pictureOf(w);
         const entry = await saveEntry(
           newEntry(this.nextIndex(), trial.config, result, trial.generation, trial.parent, this.adapter),
