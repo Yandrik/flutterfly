@@ -19,7 +19,8 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{error, info, warn};
 
 use crate::fork::{self, ExperimentFile};
-use crate::jpeg::encode_rgba;
+use crate::jpeg::encode_rgba_strips;
+use crate::protocol::pack_strips;
 use crate::protocol::{
     ClientMessage, ExperimentTelemetry, ForkView, FrameLayout, GpuWorkerSummary, NetworkArgs,
     PhysicsSnapshot, RenderStyleSnapshot, ServerMessage, World, resolve_preset, sanitize_name,
@@ -35,14 +36,16 @@ const STREAM_SIZE: (u16, u16) = (1280, 720);
 /// Largest side of the streamed picture (4K).
 const MAX_STREAM_SIDE: u16 = 3840;
 
-/// Single encoded JPEG frame shared (zero-copy) across all connected WS clients on one GPU.
+/// Single encoded frame shared (zero-copy) across all connected WS clients on one GPU.
 #[derive(Clone, Debug)]
 pub struct EncodedFrame {
     pub tick: u32,
     pub width: u16,
     pub height: u16,
     pub layout: FrameLayout,
-    pub jpeg: Vec<u8>,
+    /// Number of JPEG strips in `payload` (see `protocol::pack_strips`).
+    pub strips: u8,
+    pub payload: Vec<u8>,
 }
 
 /// The second world of a running experiment, as the live view shows it.
@@ -466,7 +469,7 @@ fn run_worker_thread(
         }
 
         // 3. Zero-overhead streaming gate: ONLY render & JPEG-encode when at least one
-        //    browser client is attached AND has < 2 frames in flight (ACK-gated!).
+        //    browser client is attached AND has room for another frame (ACK-gated!).
         let viewers = active_viewers.load(Ordering::Relaxed);
         let ready = ready_viewers.load(Ordering::Relaxed);
         let frame_interval = Duration::from_secs_f64(1.0 / (target_fps.clamp(5, 60) as f64));
@@ -496,16 +499,18 @@ fn run_worker_thread(
                 (stream_w, stream_h),
             ) {
                 Ok((rgba, width, layout)) => {
-                    match encode_rgba(&rgba, width, stream_h, quality) {
+                    match encode_rgba_strips(&rgba, width, stream_h, quality) {
                         Err(e) => warn!(gpu = gpu_id, "JPEG encode error: {e}"),
-                        Ok(jpeg) => {
-                            let byte_len = jpeg.len();
+                        Ok(strips) => {
+                            let payload = pack_strips(&strips);
+                            let byte_len = payload.len();
                             let frame = Arc::new(EncodedFrame {
                                 tick: engine.tick(),
                                 width,
                                 height: stream_h,
                                 layout,
-                                jpeg,
+                                strips: strips.len() as u8,
+                                payload,
                             });
                             let _ = frame_tx.send(frame);
 

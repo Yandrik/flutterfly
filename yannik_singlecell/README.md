@@ -103,9 +103,16 @@ Genomes are stored in two buffers of at most 2 GiB each, which limits the 1M pre
 
 #### Live stream
 
-**Stream** sets the picture: 16:9 (default) or square, 720p to 4K, up to 60 fps. At zoom 1 the world's height fits the picture. The world wraps around, so a 16:9 picture repeats it seamlessly to the sides; from zoom 1.78 on nothing repeats. Like the camera, these settings apply to everyone watching that GPU.
+**Stream** sets the picture: 16:9 (default) or square, Auto (default) or 720p to 4K, up to 60 fps. *Auto* streams as many pixels as the picture covers on your screen, in steps of 120 lines up to 4K: more would only cost bandwidth and decoding, since zooming renders afresh on the server. At zoom 1 the world's height fits the picture. The world wraps around, so a 16:9 picture repeats it seamlessly to the sides; from zoom 1.78 on nothing repeats. Like the camera, these settings apply to everyone watching that GPU.
 
 Frames are JPEGs, so detail costs bandwidth: a busy world at quality 88 takes about 45 MB/s at 1080p30 and 145 MB/s at 1440p60. Over Wi-Fi or a VPN, choose 720p or 15 fps. An RTX 4090 with a 32-thread CPU keeps up with 1440p60 and 4K30.
+
+Each frame is sent as 8 JPEG strips, which browsers decode in parallel (one 4K JPEG takes a single core 45–60 ms). Firefox only does so over HTTPS or on `localhost`, where it reaches 4K at about 28 fps and 1440p at about 48 fps; over plain HTTP it decodes one strip after another and manages about 14 fps at 4K. Browsers also receive at most about 130 MB/s over a WebSocket, about 26 fps of 4K at quality 88. For HTTPS without certificates of your own, put the server behind [Tailscale Serve](https://tailscale.com/kb/1312/serve):
+
+```bash
+tailscale serve --bg 8080
+# then open https://<machine>.<tailnet>.ts.net/ from any device on the tailnet
+```
 
 #### Videos from the dashboard
 

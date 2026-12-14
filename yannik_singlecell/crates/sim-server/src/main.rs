@@ -793,8 +793,12 @@ async fn ws_gpu(
     ws.on_upgrade(move |socket| handle_ws_session(socket, worker))
 }
 
+/// Frames a viewer may have unacknowledged. Three let sending one frame overlap decoding the two
+/// before it, which big (1440p, 4K) frames need; when the link keeps up, frames never queue.
+const MAX_IN_FLIGHT: u32 = 3;
+
 /// Manages one browser client's bidirectional WebSocket session with strict ACK backpressure
-/// (max 2 frames in flight per spec.md Section 6).
+/// (max [`MAX_IN_FLIGHT`] frames in flight per spec.md Section 6).
 async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut frame_rx = worker.frame_tx.subscribe();
@@ -833,7 +837,7 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
                                     last_acked_seq = seq;
                                 }
                                 let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
-                                if in_flight < 2 && !is_ready_counted {
+                                if in_flight < MAX_IN_FLIGHT && !is_ready_counted {
                                     worker.ready_viewers.fetch_add(1, Ordering::Relaxed);
                                     is_ready_counted = true;
                                 }
@@ -885,7 +889,7 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
                 match frame_res {
                     Ok(frame) => {
                         let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
-                        if in_flight >= 2 {
+                        if in_flight >= MAX_IN_FLIGHT {
                             continue;
                         }
                         let seq = next_seq;
@@ -896,14 +900,15 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
                             frame.width,
                             frame.height,
                             frame.layout,
-                            &frame.jpeg,
+                            frame.strips,
+                            &frame.payload,
                         );
                         if ws_tx.send(Message::Binary(Bytes::from(payload))).await.is_err() {
                             break;
                         }
                         last_sent_seq = seq;
                         last_send_time = Instant::now();
-                        if last_sent_seq.saturating_sub(last_acked_seq) >= 2 && is_ready_counted {
+                        if last_sent_seq.saturating_sub(last_acked_seq) >= MAX_IN_FLIGHT && is_ready_counted {
                             worker.ready_viewers.fetch_sub(1, Ordering::Relaxed);
                             is_ready_counted = false;
                         }
@@ -931,7 +936,7 @@ async fn handle_ws_session(socket: WebSocket, worker: Arc<GpuWorkerHandle>) {
             // 4. Safety recovery if a browser tab throttled background JS timers and dropped an ACK.
             _ = stall_check.tick() => {
                 let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
-                if in_flight >= 2 && last_send_time.elapsed() > Duration::from_secs(3) {
+                if in_flight >= MAX_IN_FLIGHT && last_send_time.elapsed() > Duration::from_secs(3) {
                     last_acked_seq = last_sent_seq.saturating_sub(1);
                     if !is_ready_counted {
                         worker.ready_viewers.fetch_add(1, Ordering::Relaxed);

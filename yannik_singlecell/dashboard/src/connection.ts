@@ -16,8 +16,8 @@ export interface StreamStats {
 export interface ConnectionHandlers {
   onState(state: LinkState): void;
   onMessage(msg: ServerMessage): void;
-  /** Must draw synchronously: the bitmap is closed as soon as this returns. */
-  onFrame(header: FrameHeader, bitmap: ImageBitmap): void;
+  /** Must draw synchronously: the strips, top to bottom, are closed as soon as this returns. */
+  onFrame(header: FrameHeader, strips: ImageBitmap[]): void;
 }
 
 const BACKOFF_MIN_MS = 500;
@@ -74,7 +74,7 @@ export class Connection {
 
   /**
    * Pauses frames without giving up the socket: telemetry and commands keep flowing. Frames are
-   * neither decoded nor ACKed, so the server's 2-in-flight window closes and it stops rendering
+   * neither decoded nor ACKed, so the server's in-flight window fills and it stops rendering
    * for this viewer, apart from one probe frame every few seconds.
    */
   setPaused(paused: boolean): void {
@@ -148,20 +148,20 @@ export class Connection {
     }
     this.arrivals.push({ t: performance.now(), bytes: buf.byteLength });
     try {
-      const jpeg = new Uint8Array(buf, header.bytes);
-      const bitmap = await createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }));
+      // Strips decode in parallel; one JPEG would take a single core.
+      const bitmaps = await Promise.all(jpegParts(buf, header).map(decodeJpeg));
       // Decodes can finish out of order, or after switching GPU. A large step back is the server
       // restarting its counter (e.g. after load_job), not a late frame.
       const behind = this.lastDrawnSeq - header.seq;
       if (this.ws === ws && (behind < 0 || behind > SEQ_RESET_GAP)) {
         this.lastDrawnSeq = header.seq;
-        this.handlers.onFrame(header, bitmap);
+        this.handlers.onFrame(header, bitmaps);
       }
-      bitmap.close();
+      for (const b of bitmaps) b.close();
     } catch (err) {
       console.warn(`Frame ${header.seq} failed to decode`, err);
     } finally {
-      // Always ACK, even a bad frame: an unacknowledged one would stall the 2-in-flight window.
+      // Always ACK, even a bad frame: an unacknowledged one would stall the in-flight window.
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "frame_ack", seq: header.seq } satisfies ClientMessage));
       }
@@ -200,6 +200,43 @@ export class Connection {
     this.state = state;
     this.handlers.onState(state);
   }
+}
+
+/**
+ * Firefox decodes images one at a time through `createImageBitmap`, but several at once through
+ * WebCodecs' `ImageDecoder` (4K: 25 instead of 14 fps). Chromium is the other way round. Browsers
+ * offer `ImageDecoder` only over HTTPS and on localhost.
+ */
+const USE_IMAGE_DECODER = typeof ImageDecoder !== "undefined" && /Firefox\//.test(navigator.userAgent);
+
+async function decodeJpeg(jpeg: Uint8Array<ArrayBuffer>): Promise<ImageBitmap> {
+  if (!USE_IMAGE_DECODER) return createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }));
+  const decoder = new ImageDecoder({ data: jpeg, type: "image/jpeg" });
+  try {
+    const { image } = await decoder.decode();
+    try {
+      return await createImageBitmap(image);
+    } finally {
+      image.close();
+    }
+  } finally {
+    decoder.close();
+  }
+}
+
+/** The JPEG, or JPEG strips, of a frame. */
+function jpegParts(buf: ArrayBuffer, header: FrameHeader): Uint8Array<ArrayBuffer>[] {
+  if (header.strips === 0) return [new Uint8Array(buf, header.bytes)];
+  const view = new DataView(buf);
+  const parts: Uint8Array<ArrayBuffer>[] = [];
+  let at = header.bytes + 4 * header.strips;
+  for (let i = 0; i < header.strips; i++) {
+    const len = view.getUint32(header.bytes + 4 * i, true);
+    if (at + len > buf.byteLength) throw new Error("truncated strip");
+    parts.push(new Uint8Array(buf, at, len));
+    at += len;
+  }
+  return parts;
 }
 
 const clampSpan = (ms: number): number => Math.min(STATS_WINDOW_MS, Math.max(250, ms));

@@ -228,9 +228,10 @@ Single local/LAN Axum HTTP+WebSocket server on the 3-GPU machine (`/ws/gpu/{0|1|
 - **Channel 1 — JSON Control & Telemetry (`5–10 Hz`, ~2 KB/s):**
   - *Server → Web:* `tick`, `pop`, `steps_per_sec`, `target_steps_per_sec`, `render_fps`, `field_gini`, `non_finite_count`, tracked ROI boxes.
   - *Web → Server:* `camera_set { cx, cy, zoom, follow_roi }`, `sim_control { paused, target_steps_per_sec, step_once }`, `render_style { mode, contours, bloom }`, `frame_ack { seq }`, `load_job { preset, seed | checkpoint_id }`.
-- **Channel 2 — ACK-Gated Server-Rendered Frames (Binary WS, `15–30 fps`, adaptive `4–12 MB/s`):**
-  - **16-byte header:** `u32 magic ("FLFR") | u32 tick | u32 seq | u16 width | u16 height` + JPEG payload encoded via **`jpeg-encoder`** in parallel strips joined by restart markers with adaptive quality (`78–92`) to keep Voronoi seams sharp without saturating LAN/Tailscale links.
-  - **Strict backpressure:** Server enforces **at most 2 frames in flight** using client `frame_ack { seq }`, preventing TCP/WS kernel buffer latency buildup. Zero streaming render cost when no browser is attached.
+- **Channel 2 — ACK-Gated Server-Rendered Frames (Binary WS, `15–60 fps`):**
+  - **20-byte header:** `u32 magic ("FLFR") | u32 tick | u32 seq | u16 width | u16 height | u8 layout | u8 strips | u16 0`. `layout`: 0 the world, 1 the altered world, 2 both side by side. With `strips` 0 the payload is one JPEG; otherwise it is `strips` × `u32` byte lengths followed by that many standalone JPEGs of whole MCU rows, stacked top to bottom (the server sends 8). Browsers decode separate images in parallel but one JPEG on a single core. (The last four bytes were once `u32 layout`, which a single-JPEG frame still matches.)
+  - JPEGs are encoded via **`jpeg-encoder`**, each strip by several threads joined by restart markers, quality `70–96` (4:4:4 chroma from 90), to keep Voronoi seams sharp.
+  - **Strict backpressure:** Server enforces **at most 3 frames in flight** using client `frame_ack { seq }`, sent once a frame is decoded, preventing TCP/WS kernel buffer latency buildup. Three let sending one frame overlap decoding the ones before it; when the link keeps up, frames never queue. Zero streaming render cost when no browser is attached.
 
 ---
 
