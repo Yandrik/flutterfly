@@ -3,6 +3,7 @@ import { Segmented, Slider, Toggle } from "./controls";
 import type { EnergySource, ObjectiveSpec, SearchRange, Steer, SweepRequest, SweepStatus } from "./protocol";
 import { OutputControls, type OutputSettings } from "./sweep-output";
 import { SearchRanges } from "./sweep-ranges";
+import { TagEditor } from "./tags";
 import { WorldControls, type WorldSettings } from "./sweep-world";
 import { clamp, fmtCompact, fmtInt, h, loadPref, savePref, setText } from "./util";
 
@@ -60,6 +61,8 @@ export interface SweepActions {
   onInfo(message: string): void;
   /** The steering of an archive entry changed, or the sweep status first arrived. */
   onSteer(): void;
+  /** Tags already in use, to suggest for a new sweep. */
+  knownTags(): readonly string[];
 }
 
 export interface EntrySteer {
@@ -108,6 +111,8 @@ export class SweepPanel {
   private readonly pause: Toggle;
   private readonly searchRanges = new SearchRanges();
   private readonly output: OutputControls;
+  /** Given to every world the next sweep adds; starts empty each time. */
+  private readonly runTags: TagEditor;
   private gpus: Set<number> | null;
 
   private readonly steerBox: HTMLFieldSetElement;
@@ -139,6 +144,7 @@ export class SweepPanel {
     for (const el of [this.trials, this.workers]) {
       el.addEventListener("change", () => this.saveLaunch());
     }
+    this.runTags = new TagEditor("Tags for every world of this sweep", () => actions.knownTags(), () => undefined);
     this.startButton.addEventListener("click", () => void this.start());
     this.stopButton.addEventListener("click", () => void this.stop());
 
@@ -150,6 +156,7 @@ export class SweepPanel {
       h("div", { class: "field" }, h("span", { class: "field-label" }, "GPUs"), this.gpuPills),
       this.world.el,
       this.pause.el,
+      this.runTags.el,
       h("h4", {}, "Trials, network and saved results"),
       this.output.el,
       this.searchRanges.el,
@@ -408,6 +415,7 @@ export class SweepPanel {
       pause_live: this.pause.current,
       ...this.searchRanges.request(),
       ...this.output.request(),
+      tags: [...this.runTags.current],
     };
     if (!(request.trials >= 1) || !(request.workers_per_gpu >= 1)) {
       this.actions.onError("Trials and workers per GPU must be at least 1.");
@@ -425,6 +433,7 @@ export class SweepPanel {
       }
       this.take(await startSweep(request));
       this.actions.onInfo(`Sweep started: ${fmtInt(request.trials)} trials on GPU ${gpus.join(", ")}.`);
+      this.runTags.set([]);
     });
   }
 
@@ -617,6 +626,7 @@ export class SweepPanel {
         if (p.failed) parts.push(`${fmtInt(p.failed)} failed`);
         if (p.out_of_range) parts.push(`${fmtInt(p.out_of_range)} outside the population range`);
         if (p.objective) parts.push(`optimizing ${p.objective.name.replace("_", "-")}`);
+        if (p.run_tags?.length) parts.push(`tagging ${p.run_tags.map((t) => `“${t}”`).join(", ")}`);
         if (p.running.length) parts.push(p.running.map((t) => `${t.exp_id} on GPU ${t.gpu}`).join(", "));
         detail = parts.join(" · ");
       } else if (s.running) headline = s.stopping ? "Stopping…" : "Starting: loading models…";

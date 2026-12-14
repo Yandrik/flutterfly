@@ -2,6 +2,7 @@ import { mediaUrl } from "./api";
 import type { LinkState } from "./connection";
 import { Segmented, Toggle } from "./controls";
 import { hasNote, type Marks } from "./marks";
+import { TagEditor, TagInput, tagPills } from "./tags";
 import { METRICS, isActive, rankValue, usableMetric, type ColorScale, type MetricKey } from "./metrics";
 import type { ArchiveEntry, ArchiveRoiSummary, CheckpointInfo, GpuInfo } from "./protocol";
 import { BOOST_STEP, type SweepPanel } from "./sweep-panel";
@@ -83,6 +84,9 @@ export class AtlasPanel {
   /** The entry the note field currently holds. */
   private noteFor: string | null = null;
   private noteTimer: number | undefined;
+  private readonly tagEditor: TagEditor;
+  private readonly bulkNote = h("p", { class: "panel-note" });
+  private readonly bulkLabel = h("summary", {});
 
   private entries: readonly ArchiveEntry[] = [];
   private selected: ArchiveEntry | null = null;
@@ -99,6 +103,7 @@ export class AtlasPanel {
     private readonly actions: PanelActions,
     private readonly sweep: SweepPanel,
     private readonly marks: Marks,
+    knownTags: () => readonly string[],
   ) {
     const tab = (name: Tab, ...label: (string | HTMLElement)[]) => {
       const button = h(
@@ -138,10 +143,28 @@ export class AtlasPanel {
         this.board.scrollTop = 0;
       },
     );
+    // Tags every world the filters leave, e.g. all of one preset or all starred ones.
+    const bulk = (add: boolean) =>
+      new TagInput(
+        add ? "Tag to add…" : "Tag to remove…",
+        knownTags,
+        (tag) => {
+          const count = this.marks.tagAll(this.entries, tag, add);
+          setText(
+            this.bulkNote,
+            count
+              ? `${add ? "Added" : "Removed"} “${tag}” ${add ? "to" : "from"} ${fmtInt(count)} world${count === 1 ? "" : "s"}.`
+              : `Every shown world ${add ? "already has" : "is without"} “${tag}”.`,
+          );
+        },
+        add ? "Add to all" : "Remove from all",
+      );
+    const bulkBox = h("details", { class: "tag-bulk" }, this.bulkLabel, bulk(true).el, bulk(false).el, this.bulkNote);
     this.board = h(
       "div",
       { id: "panel-leaderboard", class: "panel-body", role: "tabpanel", "aria-labelledby": "tab-leaderboard" },
       this.sort.el,
+      bulkBox,
       this.listNote,
       this.list,
     );
@@ -199,7 +222,10 @@ export class AtlasPanel {
       this.noteTimer = window.setTimeout(() => this.saveNote(), 700);
     });
     this.noteInput.addEventListener("blur", () => this.saveNote());
-    this.markBox.append(this.starButton, this.noteInput);
+    this.tagEditor = new TagEditor("Tags", knownTags, (tags) => {
+      if (this.selected) this.marks.setTags(this.selected, tags);
+    });
+    this.markBox.append(this.starButton, this.tagEditor.el, this.noteInput);
 
     this.footer = h(
       "footer",
@@ -241,12 +267,13 @@ export class AtlasPanel {
   setEntries(entries: readonly ArchiveEntry[], scale: ColorScale, note: string): void {
     this.entries = entries;
     setText(this.count, fmtInt(entries.length));
+    setText(this.bulkLabel, `Tag the ${fmtInt(entries.length)} shown world${entries.length === 1 ? "" : "s"}`);
     setText(this.listNote, note);
     this.listNote.hidden = note === "";
     for (const entry of entries) {
       let row = this.rows.get(entry.exp_id);
       if (!row) {
-        row = new Row(entry.exp_id, this.actions, this.marks);
+        row = new Row(entry, this.actions, this.marks);
         this.rows.set(entry.exp_id, row);
       }
       row.update(entry, scale.color(entry));
@@ -263,6 +290,7 @@ export class AtlasPanel {
   refreshMarks(): void {
     for (const row of this.rows.values()) row.paintMark();
     this.paintMark();
+    this.tagEditor.refresh();
   }
 
   /** The sweep's steering changed. */
@@ -441,6 +469,7 @@ export class AtlasPanel {
     this.starButton.setAttribute("aria-pressed", String(mark.star));
     this.starButton.classList.toggle("is-on", mark.star);
     setText(this.starButton, mark.star ? "★ Favourite" : "☆ Mark as favourite");
+    this.tagEditor.set(this.marks.tags(entry));
     this.starButton.title = mark.star
       ? "Marked as a favourite or interesting. Click to unmark. (S)"
       : "Mark this world as a favourite or interesting. (S)";
@@ -583,13 +612,19 @@ class Row {
   private readonly shots = h("span", { class: "leader-shots" });
   private readonly star = h("span", { class: "mark-icon mark-icon-star", title: "Favourite", hidden: true }, "★");
   private readonly note = h("span", { class: "mark-icon mark-icon-note", hidden: true });
-  private entry: ArchiveEntry | null = null;
+  private readonly tags = h("span", { class: "leader-tags", hidden: true });
+  private entry: ArchiveEntry;
+  /** The entry last painted, null before the first paint. */
+  private rendered: ArchiveEntry | null = null;
+  private readonly id: string;
 
   constructor(
-    private readonly id: string,
+    entry: ArchiveEntry,
     actions: PanelActions,
     private readonly marks: Marks,
   ) {
+    this.entry = entry;
+    const id = (this.id = entry.exp_id);
     this.button.append(
       this.rank,
       this.shots,
@@ -599,6 +634,7 @@ class Row {
         h("span", { class: "leader-name" }, this.swatch, h("strong", {}, id), this.star, this.note, this.retired),
         this.job,
         this.scores,
+        this.tags,
         this.verdict,
       ),
       this.value,
@@ -616,6 +652,13 @@ class Row {
     this.star.hidden = !mark.star;
     this.note.hidden = !hasNote(mark);
     this.note.title = mark.note.trim();
+    const tags = this.marks.tags(this.entry);
+    const key = tags.join("\n");
+    if (this.tags.dataset.key !== key) {
+      this.tags.dataset.key = key;
+      this.tags.replaceChildren(...tagPills(tags));
+    }
+    this.tags.hidden = tags.length === 0;
   }
 
   set selected(on: boolean) {
@@ -624,8 +667,9 @@ class Row {
   }
 
   update(entry: ArchiveEntry, color: string): void {
-    const old = this.entry;
-    this.entry = entry;
+    const old = this.rendered;
+    this.entry = this.rendered = entry;
+    this.paintMark();
     if (!old || old.thumb_url !== entry.thumb_url || old.best_crop_url !== entry.best_crop_url) {
       this.shots.replaceChildren(
         ...[entry.thumb_url, entry.best_crop_url].flatMap((url) => (url ? [picture(url, "", "", "")] : [])),
@@ -650,7 +694,6 @@ class Row {
   }
 
   place(rank: number, sort: SortKey): void {
-    if (!this.entry) return;
     setText(this.rank, String(rank));
     setText(
       this.value,

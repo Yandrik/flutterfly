@@ -139,6 +139,9 @@ pub struct SweepRequest {
     /// Share of the run after which a second checkpoint is kept, 0 for none; none keeps the default.
     #[serde(default)]
     pub mid_checkpoint: Option<f64>,
+    /// Tags given to every entry the sweep adds (`--tags`).
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -528,6 +531,7 @@ impl SweepManager {
     }
 
     fn validate(&self, request: &mut SweepRequest) -> Result<()> {
+        request.tags = crate::marks::clean_tags(&request.tags)?;
         ensure!(
             (1..=1_000_000).contains(&request.trials),
             "trials must be within 1..1000000"
@@ -700,6 +704,9 @@ impl SweepManager {
         }
         if let Some(share) = request.mid_checkpoint {
             args.extend(["--mid-checkpoint".into(), share.to_string()]);
+        }
+        if !request.tags.is_empty() {
+            args.extend(["--tags".into(), request.tags.join(",")]);
         }
         if self.network.dense {
             args.push("--dense".into());

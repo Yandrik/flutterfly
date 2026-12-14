@@ -200,6 +200,9 @@ class ArchiveEntry:
     #: bonded cells, adhesion types, persistence; see `SimServer.tissue_metrics`). Reported only,
     #: not scored. None when they could not be measured.
     tissue: dict | None = None
+    #: Tags of the sweep that made this entry (`--tags`); the dashboard shows them as its tags
+    #: until someone edits the entry's tags there.
+    run_tags: list[str] = field(default_factory=list)
 
     @property
     def selection_score(self) -> float:

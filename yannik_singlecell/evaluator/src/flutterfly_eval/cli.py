@@ -35,6 +35,24 @@ def _gpu_list(text: str) -> list[int]:
     return gpus
 
 
+#: Longest tag `--tags` accepts; the dashboard and sim-server use the same limit.
+MAX_TAG_CHARS = 40
+
+
+def _tag_list(text: str) -> list[str]:
+    """Comma-separated tags, trimmed, without empties or repeats."""
+    tags: list[str] = []
+    for part in text.split(","):
+        tag = " ".join(part.split())
+        if not tag:
+            continue
+        if len(tag) > MAX_TAG_CHARS:
+            raise argparse.ArgumentTypeError(f"tags are limited to {MAX_TAG_CHARS} characters: {tag!r}")
+        if tag not in tags:
+            tags.append(tag)
+    return tags
+
+
 def _positive(text: str) -> int:
     value = int(text)
     if value < 1:
@@ -73,6 +91,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--workers-per-gpu", type=_positive, default=1, help="parallel trials per GPU"
     )
     sweep.add_argument("--trials", type=_positive, default=100, help="trials to add to the archive")
+    sweep.add_argument(
+        "--tags",
+        type=_tag_list,
+        default=[],
+        help="comma-separated tags for every entry this sweep adds, e.g. 'food,2m test'",
+    )
     sweep.add_argument("--ticks", type=_positive, default=4000)
     sweep.add_argument("--eval-interval", type=_positive, default=200)
     sweep.add_argument("--macro-interval", type=_positive, default=800)
@@ -577,6 +601,7 @@ def _sweep(args: argparse.Namespace) -> int:
         roi=roi,
         search_space=search_space,
         objective=OBJECTIVES[args.objective],
+        run_tags=tuple(args.tags),
     )
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     sim = SimServer(args.sim_server)

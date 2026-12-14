@@ -683,3 +683,27 @@ def test_tissue_metrics_parse_the_summary(tmp_path):
     script.write_text("#!/bin/sh\necho nothing\n")
     with pytest.raises(SimError, match="no JSON"):
         sim.tissue_metrics(tmp_path / "a.flf")
+
+
+def test_run_tags_reach_every_entry_and_the_status(tmp_path):
+    """`--tags` labels every entry a sweep adds; later sweeps tag only their own."""
+    config = sweep_config(tmp_path, trials=4, gpus=(0,), run_tags=("food", "2m test"))
+    Sweep(config, FakeSim(), MockEmbedder()).run()
+    data = json.loads((config.archive_dir / "archive.json").read_text())
+    assert data["entries"] and all(e["run_tags"] == ["food", "2m test"] for e in data["entries"])
+    status = json.loads((config.archive_dir / "sweep_status.json").read_text())
+    assert status["run_tags"] == ["food", "2m test"]
+    first = {e["exp_id"] for e in data["entries"]}
+
+    Sweep(sweep_config(tmp_path, trials=3, gpus=(0,)), FakeSim(), MockEmbedder()).run()
+    data = json.loads((config.archive_dir / "archive.json").read_text())
+    for e in data["entries"]:
+        assert e["run_tags"] == (["food", "2m test"] if e["exp_id"] in first else [])
+
+
+def test_tags_flag_parsing():
+    parse = lambda *flags: cli.build_parser().parse_args(["sweep", *flags]).tags  # noqa: E731
+    assert parse() == []
+    assert parse("--tags", " food , 2m   test,,food") == ["food", "2m test"]
+    with pytest.raises(SystemExit):
+        parse("--tags", "x" * 41)

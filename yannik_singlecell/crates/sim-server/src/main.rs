@@ -597,6 +597,23 @@ async fn api_mark_set(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct MarksBatch {
+    marks: crate::marks::Marks,
+}
+
+async fn api_marks_batch(
+    State(state): State<Arc<AppState>>,
+    axum::Json(batch): axum::Json<MarksBatch>,
+) -> Response {
+    let marks = state.marks.clone();
+    match tokio::task::spawn_blocking(move || marks.set_many(batch.marks)).await {
+        Ok(Ok(all)) => axum::Json(all).into_response(),
+        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 fn api_error(status: StatusCode, message: impl ToString) -> Response {
     (status, axum::Json(serde_json::json!({ "error": message.to_string() }))).into_response()
 }
@@ -1190,7 +1207,7 @@ async fn main() -> Result<()> {
                 .route("/api/tries/{id}/continue", post(api_tries_continue))
                 .route("/api/archive", get(api_archive))
                 .route("/api/archive/media/{*path}", get(api_archive_media))
-                .route("/api/archive/marks", get(api_marks))
+                .route("/api/archive/marks", get(api_marks).post(api_marks_batch))
                 .route("/api/archive/marks/{id}", put(api_mark_set))
                 .route("/api/sweep", get(api_sweep))
                 .route("/api/sweep/space", get(api_sweep_space))
