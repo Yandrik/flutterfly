@@ -4,9 +4,13 @@ import { MAX_ZOOM, MIN_ZOOM, wrap } from "../camera";
 import { Segmented, Select, Slider, Toggle } from "../controls";
 import { Pointers } from "../gesture";
 import { clamp, fmtCompact, fmtFixed, fmtInt, h, loadPref, savePref, setText } from "../util";
+import { AtlasView, scaleOf } from "./atlas-view";
+import { presetTrial, simConfig, type TrialScale } from "./space";
+import type { LocalEntry } from "./store";
 import {
   PRESETS,
   configFor,
+  presetConfig,
   createWorld,
   hasWebGpu,
   loadSimulation,
@@ -26,6 +30,7 @@ const STATS_INTERVAL_MS = 250;
 const BENCH_STEPS = 512;
 
 type Look = "stained_glass" | "voronoi_dome" | "brightfield" | "adhesion";
+type View = "microscope" | "atlas";
 
 const root = document.getElementById("local") as HTMLElement;
 const canvas = h("canvas", { class: "local-view", "aria-label": "The simulated world" });
@@ -54,6 +59,8 @@ let stepsPerFrame = 16;
 let statsPending = false;
 let lastStatsAt = 0;
 let benchmarking = false;
+/** The atlas world the microscope shows instead of a preset, if any. */
+let watching: LocalEntry | null = null;
 /** Smoothed births + deaths per live cell and tick. */
 let turnover = 0;
 const rate = rateMeter();
@@ -67,6 +74,7 @@ const presetChoice = new Select<PresetName>(
   loadPref<PresetName>("local.preset", "clonal"),
   (name) => {
     savePref("local.preset", name);
+    watching = null;
     void restart();
   },
 );
@@ -80,6 +88,7 @@ const scaleChoice = new Segmented<string>(
   loadPref("local.scale", "0.25"),
   (scale) => {
     savePref("local.scale", scale);
+    watching = null;
     void restart();
   },
 );
@@ -95,6 +104,31 @@ const playButton = h("button", { type: "button", class: "primary" });
 const restartButton = h("button", { type: "button", title: "Start the world again from tick 0" }, "Restart");
 const randomButton = h("button", { type: "button", title: "Restart with a new random seed" }, "New seed");
 const benchButton = h("button", { type: "button", title: "Measure how many ticks per second this GPU manages" }, "Benchmark");
+const addButton = h(
+  "button",
+  { type: "button", title: "Run this world as a trial, measure it and put it on the atlas" },
+  "Add to atlas",
+);
+const watchLine = h("p", { class: "local-watching", hidden: true });
+
+const atlas = new AtlasView({
+  watch: (entry) => {
+    watching = entry;
+    setView("microscope");
+    void restart();
+  },
+  look: () => lookChoice.current,
+});
+const viewChoice = new Segmented<View>(
+  "View",
+  [
+    ["microscope", "Microscope"],
+    ["atlas", "Atlas"],
+  ],
+  loadPref<View>("local.view", "microscope"),
+  (view) => setView(view),
+);
+viewChoice.el.classList.add("local-views");
 const rateSlider = new Slider({
   label: "Speed",
   min: 0,
@@ -130,10 +164,10 @@ const lookChoice = new Segmented<Look>(
   },
 );
 
-const panel = h(
-  "aside",
-  { class: "local-panel", "aria-label": "Controls" },
-  h("h1", {}, "Flutterfly ", h("span", {}, "in your browser")),
+const microscope = h(
+  "div",
+  { class: "local-section" },
+  watchLine,
   presetChoice.el,
   scaleChoice.el,
   h("div", { class: "local-row" }, h("label", { class: "field" }, h("span", { class: "field-label" }, "Seed"), seedInput), randomButton),
@@ -157,13 +191,47 @@ const panel = h(
     h("dt", {}, "Frames/s"),
     hud.fps,
   ),
-  h("div", { class: "local-row" }, benchButton),
+  h("div", { class: "local-row" }, addButton, benchButton),
   adapterLine,
 );
-root.append(canvas, panel, notice);
+const panel = h(
+  "aside",
+  { class: "local-panel", "aria-label": "Controls" },
+  h("h1", {}, "Flutterfly ", h("span", {}, "in your browser")),
+  viewChoice.el,
+  microscope,
+  atlas.panel,
+);
+root.append(canvas, atlas.el, panel, notice);
 
-seedInput.addEventListener("change", () => void restart());
+function setView(view: View): void {
+  if (viewChoice.current !== view) viewChoice.commit(view);
+  savePref("local.view", view);
+  const onAtlas = view === "atlas";
+  microscope.hidden = onAtlas;
+  canvas.hidden = onAtlas;
+  atlas.setVisible(onAtlas);
+  if (onAtlas) notice.hidden = true;
+  else if (!world) void restart();
+}
+
+addButton.addEventListener("click", () => {
+  if (atlas.busy) return;
+  const scale = Number(scaleChoice.current) as TrialScale;
+  const seed = Math.max(0, Math.floor(Number(seedInput.value) || 0));
+  const trial = watching
+    ? { config: watching.config, generation: watching.generation, parent: watching.parent_exp_id }
+    : { config: presetTrial(presetConfig(presetChoice.current, seed), scale), generation: 0, parent: null };
+  setView("atlas");
+  void atlas.addTrial(trial);
+});
+
+seedInput.addEventListener("change", () => {
+  watching = null;
+  void restart();
+});
 randomButton.addEventListener("click", () => {
+  watching = null;
   seedInput.value = String(Math.floor(Math.random() * 2 ** 31));
   void restart();
 });
@@ -172,6 +240,7 @@ playButton.addEventListener("click", () => setPlaying(!playing));
 benchButton.addEventListener("click", () => void benchmark());
 window.addEventListener("keydown", (e) => {
   if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+  if (viewChoice.current !== "microscope") return;
   if (e.key === " ") {
     e.preventDefault();
     setPlaying(!playing);
@@ -198,7 +267,22 @@ async function restart(): Promise<void> {
   const seed = Math.max(0, Math.floor(Number(seedInput.value) || 0));
   savePref("local.seed", seed);
   await loadSimulation();
-  const cfg = configFor(presetChoice.current, seed, Number(scaleChoice.current) as WorldScale);
+  const cfg = watching
+    ? (simConfig(watching.config) as ReturnType<typeof configFor>)
+    : configFor(presetChoice.current, seed, Number(scaleChoice.current) as WorldScale);
+  watchLine.hidden = !watching;
+  if (watching) {
+    const back = h("button", { type: "button" }, "Back to presets");
+    back.addEventListener("click", () => {
+      watching = null;
+      void restart();
+    });
+    watchLine.replaceChildren(
+      h("span", {}, "Watching ", h("strong", {}, watching.exp_id), ` · gen ${watching.generation} · ${scaleLabel(scaleOf(watching))}`),
+      back,
+    );
+  }
+  addButton.disabled = Boolean(watching);
   showNotice("Starting the world…", `${fmtInt(cfg.grid_size)}² texels, up to ${fmtInt(cfg.max_cells)} cells`);
   const previous = world;
   world = null;
@@ -241,7 +325,7 @@ function frame(now: number): void {
   const dt = Math.min(0.25, (now - lastFrame) / 1000);
   lastFrame = now;
   const w = world;
-  if (w && !benchmarking) {
+  if (w && !benchmarking && viewChoice.current === "microscope") {
     // Time owed to the target rate keeps adding up while the GPU is busy; a slow GPU then runs
     // larger batches instead of falling behind.
     if (playing && !unlimited) owed = Math.min(owed + targetRate * dt, 2 * MAX_STEPS_PER_FRAME);
@@ -435,5 +519,10 @@ onDeviceLost((reason) => {
   world = null;
   showNotice("The GPU dropped the world", `${reason} Press Restart to start it again.`);
 });
-void restart();
+function scaleLabel(scale: TrialScale): string {
+  return scale === 1 ? "full size" : scale === 0.25 ? "¼ size" : "1⁄16 size";
+}
+
+setView(viewChoice.current);
+if (viewChoice.current === "atlas") void loadSimulation();
 requestAnimationFrame(frame);

@@ -78,7 +78,15 @@ export const hasWebGpu = (): boolean => "gpu" in navigator;
  * the same look and behaviour, only fewer cells: the way to run on a weaker GPU.
  */
 export function configFor(name: PresetName, seed: number, scale: WorldScale): Config {
-  const cfg = JSON.parse(preset(name)) as Config;
+  return scaled(JSON.parse(preset(name)) as Config, seed, scale);
+}
+
+/** The full-size config of a preset, with `seed`. */
+export function presetConfig(name: PresetName, seed: number): Config {
+  return { ...(JSON.parse(preset(name)) as Config), seed };
+}
+
+function scaled(cfg: Config, seed: number, scale: WorldScale): Config {
   cfg.seed = seed;
   if (scale !== 1) {
     const base = cfg.grid_size;
@@ -91,7 +99,8 @@ export function configFor(name: PresetName, seed: number, scale: WorldScale): Co
   return cfg;
 }
 
-export async function createWorld(canvas: HTMLCanvasElement, cfg: Config): Promise<World> {
+/** A world drawn into `canvas`, or with `null` one only pictured by snapshots. */
+export async function createWorld(canvas: HTMLCanvasElement | null, cfg: Record<string, unknown>): Promise<World> {
   await loadSimulation();
   return World.create(canvas, JSON.stringify(cfg));
 }

@@ -7,6 +7,7 @@ export type AxisKey =
   | "pc2"
   | "live_count"
   | "mean_speed"
+  | "turnover"
   | "field_gini"
   | "lifeform_score"
   | "butterfly_score"
@@ -19,6 +20,8 @@ export interface AxisSpec {
   label: string;
   /** Spread over orders of magnitude, so plotted as log10(1 + v). */
   log?: boolean;
+  /** Only the browser version records it so far. */
+  browserOnly?: boolean;
   format(v: number): string;
 }
 
@@ -27,6 +30,7 @@ export const AXES: Record<AxisKey, AxisSpec> = {
   pc2: { key: "pc2", label: "Similarity PC2", format: (v) => fmtFixed(v, 2) },
   live_count: { key: "live_count", label: "Live cells", log: true, format: fmtCompact },
   mean_speed: { key: "mean_speed", label: "Mean speed", format: (v) => fmtFixed(v, 3) },
+  turnover: { key: "turnover", label: "Turnover ‰", browserOnly: true, format: (v) => fmtFixed(v * 1000, 2) },
   field_gini: { key: "field_gini", label: "Density Gini", format: (v) => fmtFixed(v, 2) },
   lifeform_score: { key: "lifeform_score", label: "Lifeform", format: (v) => fmtFixed(v, 2) },
   butterfly_score: { key: "butterfly_score", label: "Butterfly", format: (v) => fmtFixed(v, 2) },

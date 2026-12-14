@@ -69,82 +69,107 @@ pub fn preset(name: &str) -> Result<String, JsError> {
     serde_json::to_string(&cfg).map_err(js_error)
 }
 
-/// A world on the browser's GPU, drawn into one canvas.
+/// A world on the browser's GPU, drawn into one canvas, or into none for background runs.
 #[wasm_bindgen]
 pub struct World {
     gpu: GpuContext,
     engine: SimEngine,
     renderer: SimRenderer,
-    surface: wgpu::Surface<'static>,
-    surface_config: wgpu::SurfaceConfiguration,
+    canvas: Option<Canvas>,
     camera: CameraState,
     render: RenderConfig,
 }
 
+struct Canvas {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+}
+
+fn parse_config(json: &str) -> Result<SimConfig, JsError> {
+    let cfg: SimConfig = serde_json::from_str(json).map_err(js_error)?;
+    cfg.validate().map_err(js_error)?;
+    Ok(cfg)
+}
+
 #[wasm_bindgen]
 impl World {
-    /// Starts the world described by `config` (a `SimConfig` as JSON, e.g. from [`preset`])
-    /// at tick 0, drawing into `canvas`: an `HTMLCanvasElement` or an `OffscreenCanvas`.
+    /// Starts the world described by `config` (a `SimConfig` as JSON, e.g. from [`preset`]; left
+    /// out fields keep the search defaults) at tick 0. It draws into `canvas`, an
+    /// `HTMLCanvasElement` or an `OffscreenCanvas`, or with `null` only into snapshots.
     pub async fn create(canvas: JsValue, config: String) -> Result<World, JsError> {
-        let cfg: SimConfig = serde_json::from_str(&config).map_err(js_error)?;
+        let cfg = parse_config(&config)?;
         let gpu = GpuContext::new_browser().await.map_err(js_error)?;
         gpu.device.on_uncaptured_error(Box::new(|error| {
             tracing::error!("WebGPU error: {error}");
         }));
-        let (target, width, height) =
-            if let Some(canvas) = canvas.dyn_ref::<web_sys::HtmlCanvasElement>() {
-                (
-                    wgpu::SurfaceTarget::Canvas(canvas.clone()),
-                    canvas.width(),
-                    canvas.height(),
-                )
-            } else if let Some(canvas) = canvas.dyn_ref::<web_sys::OffscreenCanvas>() {
-                let (w, h) = (canvas.width(), canvas.height());
-                (wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone()), w, h)
-            } else {
-                return Err(JsError::new(
-                    "Expected an HTMLCanvasElement or an OffscreenCanvas",
-                ));
-            };
-        let surface = gpu.instance.create_surface(target).map_err(js_error)?;
-        let caps = surface.get_capabilities(&gpu.adapter);
-        // Browsers offer plain (not sRGB) formats; the renderer encodes sRGB itself then.
-        let format = caps
-            .formats
-            .first()
-            .copied()
-            .ok_or_else(|| JsError::new("No canvas format"))?;
-        let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: width.max(1),
-            height: height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+        let target = if canvas.is_null() || canvas.is_undefined() {
+            None
+        } else if let Some(canvas) = canvas.dyn_ref::<web_sys::HtmlCanvasElement>() {
+            Some((
+                wgpu::SurfaceTarget::Canvas(canvas.clone()),
+                canvas.width(),
+                canvas.height(),
+            ))
+        } else if let Some(canvas) = canvas.dyn_ref::<web_sys::OffscreenCanvas>() {
+            let (w, h) = (canvas.width(), canvas.height());
+            Some((wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone()), w, h))
+        } else {
+            return Err(JsError::new(
+                "Expected an HTMLCanvasElement, an OffscreenCanvas or null",
+            ));
         };
-        surface.configure(&gpu.device, &surface_config);
+        let canvas = match target {
+            None => None,
+            Some((target, width, height)) => {
+                let surface = gpu.instance.create_surface(target).map_err(js_error)?;
+                let caps = surface.get_capabilities(&gpu.adapter);
+                // Browsers offer plain (not sRGB) formats; the renderer encodes sRGB itself then.
+                let format = caps
+                    .formats
+                    .first()
+                    .copied()
+                    .ok_or_else(|| JsError::new("No canvas format"))?;
+                let config = wgpu::SurfaceConfiguration {
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    format,
+                    width: width.max(1),
+                    height: height.max(1),
+                    present_mode: wgpu::PresentMode::Fifo,
+                    alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                    view_formats: vec![],
+                    desired_maximum_frame_latency: 2,
+                };
+                surface.configure(&gpu.device, &config);
+                Some(Canvas { surface, config })
+            }
+        };
+        let (format, width, height) = canvas.as_ref().map_or(
+            (wgpu::TextureFormat::Rgba8Unorm, 1, 1),
+            |c| (c.config.format, c.config.width, c.config.height),
+        );
         let camera = CameraState::centered(cfg.grid_size);
         let engine =
             SimEngine::new(gpu.device.clone(), gpu.queue.clone(), cfg).map_err(js_error)?;
-        let renderer = SimRenderer::new(
-            gpu.device.clone(),
-            gpu.queue.clone(),
-            format,
-            surface_config.width,
-            surface_config.height,
-        )
-        .map_err(js_error)?;
+        let renderer = SimRenderer::new(gpu.device.clone(), gpu.queue.clone(), format, width, height)
+            .map_err(js_error)?;
         Ok(World {
             gpu,
             engine,
             renderer,
-            surface,
-            surface_config,
+            canvas,
             camera,
             render: RenderConfig::default(),
         })
+    }
+
+    /// Replaces the world with a new one from `config` at tick 0, on the same GPU device. The
+    /// camera goes back to the whole world; the look stays.
+    pub fn reset(&mut self, config: String) -> Result<(), JsError> {
+        let cfg = parse_config(&config)?;
+        self.camera = CameraState::centered(cfg.grid_size);
+        self.engine = SimEngine::new(self.gpu.device.clone(), self.gpu.queue.clone(), cfg)
+            .map_err(js_error)?;
+        Ok(())
     }
 
     /// Queues `steps` ticks on the GPU without waiting for them.
@@ -164,11 +189,13 @@ impl World {
 
     /// Draws the current state into the canvas.
     pub fn render(&mut self) -> Result<(), JsError> {
-        let frame = match self.surface.get_current_texture() {
+        let Some(canvas) = &self.canvas else {
+            return Err(JsError::new("This world has no canvas"));
+        };
+        let frame = match canvas.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface
-                    .configure(&self.gpu.device, &self.surface_config);
+                canvas.surface.configure(&self.gpu.device, &canvas.config);
                 return Ok(());
             }
             Err(error) => return Err(js_error(error)),
@@ -210,13 +237,15 @@ impl World {
     /// Follows a new canvas size, in device pixels.
     pub fn resize(&mut self, width: u32, height: u32) {
         let (width, height) = (width.max(1), height.max(1));
-        if (width, height) == (self.surface_config.width, self.surface_config.height) {
+        let Some(canvas) = &mut self.canvas else {
+            return;
+        };
+        if (width, height) == (canvas.config.width, canvas.config.height) {
             return;
         }
-        self.surface_config.width = width;
-        self.surface_config.height = height;
-        self.surface
-            .configure(&self.gpu.device, &self.surface_config);
+        canvas.config.width = width;
+        canvas.config.height = height;
+        canvas.surface.configure(&self.gpu.device, &canvas.config);
         self.renderer.resize(width, height);
     }
 

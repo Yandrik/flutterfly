@@ -410,7 +410,15 @@ pnpm build:browser   # dist-browser/: index.html, one .wasm (~1 MB, ~300 kB gzip
 pnpm wasm && pnpm dev:browser   # or develop against Vite's dev server
 ```
 
-The page starts a preset at full, ¼ or 1⁄16 of its area (same density, fewer cells, for weaker GPUs), with play/pause, speed, look, pan and zoom, live stats and a benchmark. On an RTX 4090 in Firefox 162 the full-size `clonal` and `search` worlds run at about 2,500 ticks/s, roughly 60–80% of native. It needs a browser with WebGPU: current Chrome or Edge, Safari 26, Firefox 141+ on Windows, or Firefox with WebGPU enabled elsewhere.
+The page has two views:
+
+- **Microscope**: a preset at full, ¼ or 1⁄16 of its area (same density, fewer cells, for weaker GPUs), with play/pause, speed, look, pan and zoom, live stats and a benchmark. **Add to atlas** runs the world shown as a trial.
+- **Atlas**: every world tried in this browser on a map of live cells, mean speed, turnover or generation, drawn by the server atlas's scatter plot. Experiments add to it, each trial a world run for 1k–8k ticks without a canvas, measured over its second half and pictured at the end:
+  - **Random**: physics drawn from the sweeps' ranges (`search_ranges.json`, ported in `src/local/space.ts`);
+  - **Fill the map**: mutates worlds from thinly filled parts of the map, plus some random ones;
+  - **Evolve**: mutated children of the picked world (2 to 5 levers changed, as `search_space.mutate` does).
+
+  **Watch** runs a picked world in the microscope from tick 0. The worlds live in the browser's IndexedDB, and Export/Import move them between browsers as JSON (without pictures). On an RTX 4090 in Firefox 162 the full-size `clonal` and `search` worlds run at about 2,500 ticks/s, roughly 60–80% of native. It needs a browser with WebGPU: current Chrome or Edge, Safari 26, Firefox 141+ on Windows, or Firefox with WebGPU enabled elsewhere.
 
 `wasm-bindgen` is pinned to 0.2.100, and the CLI has to be that exact version too. `wgpu` 24's device-lost callback doesn't work in the browser, so the page watches for device loss itself and shows a notice.
 

@@ -1,7 +1,15 @@
 import type { ArchiveEntry } from "./protocol";
 import { clamp, fmtFixed, fmtInt, fmtSigned } from "./util";
 
-export type MetricKey = "lifeform_score" | "butterfly_score" | "oe_score" | "symmetry_score" | "generation";
+export type MetricKey =
+  | "lifeform_score"
+  | "butterfly_score"
+  | "oe_score"
+  | "symmetry_score"
+  | "generation"
+  | "live_count"
+  | "mean_speed"
+  | "turnover";
 
 export interface Metric {
   key: MetricKey;
@@ -41,6 +49,24 @@ export const METRICS: Record<MetricKey, Metric> = {
     label: "Generation",
     ramp: ["#77604a", "#a37d4c", "#d1a05c", "#f2c77f", "#fff1d6"],
     format: fmtInt,
+  },
+  live_count: {
+    key: "live_count",
+    label: "Live cells",
+    ramp: ["#3d5f8f", "#3f86b0", "#45adc4", "#79d0c8", "#c4efd8"],
+    format: fmtInt,
+  },
+  mean_speed: {
+    key: "mean_speed",
+    label: "Mean speed",
+    ramp: ["#6b4fa8", "#9b4fb8", "#cc5aa6", "#ef7f8a", "#fbb57a", "#fde3a0"],
+    format: (v) => fmtFixed(v, 3),
+  },
+  turnover: {
+    key: "turnover",
+    label: "Turnover",
+    ramp: ["#4a6a4f", "#6f8f45", "#a5ab3d", "#dcb94a", "#f6d98a"],
+    format: (v) => `${fmtFixed(v * 1000, 2)} ‰`,
   },
 };
 

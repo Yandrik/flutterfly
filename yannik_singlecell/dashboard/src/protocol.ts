@@ -171,6 +171,8 @@ export interface ArchiveEntry {
   target_pop: number;
   field_gini: number;
   mean_speed: number;
+  /** Births and deaths per live cell and tick, averaged over the run's second half. Recorded only by the browser so far. */
+  turnover?: number;
   roi_count: number;
   best_roi: ArchiveRoiSummary | null;
   thumb_url: string | null;

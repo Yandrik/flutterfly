@@ -69,3 +69,64 @@
 @media (max-width: 640px) {
   .local-panel { top: auto; bottom: 14px; max-height: 46vh; }
 }
+
+/* --- Views, experiments and the atlas ---------------------------------------------------- */
+
+.local-section { display: grid; gap: 14px; }
+.local-section[hidden] { display: none; }
+.local-views .segmented { width: 100%; }
+.local-note { color: var(--ink-2); font-size: 12px; line-height: 1.45; }
+.local-watching {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.local-watching strong { color: var(--lamp); font: 600 12px var(--mono); }
+.local-watching button { flex: none; }
+button.danger { color: var(--bad); }
+
+.local-progress { height: 4px; border-radius: 2px; background: var(--raised-hover); overflow: hidden; }
+.local-progress-bar { height: 100%; width: 0; background: var(--lamp); transition: width 0.2s linear; }
+.local-progress-text { color: var(--ink-2); font: 11px/1.45 var(--mono); }
+.local-progress-text:empty { display: none; }
+
+.local-card {
+  display: grid;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.local-card header, .local-atlas .atlas-tip header { display: flex; justify-content: space-between; color: var(--ink-2); font-size: 12px; }
+.local-card header strong { color: var(--ink); font: 600 13px var(--mono); }
+.local-card-picture {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: cover;
+  border-radius: 6px;
+  background: #030406;
+  image-rendering: auto;
+}
+.local-card .local-hud { padding-top: 0; border-top: 0; }
+.local-archive { display: grid; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); }
+
+.local-atlas[hidden] { display: none; }
+#atlas.local-atlas .local-atlas-tools {
+  top: 14px;
+  left: auto;
+  right: 14px;
+  max-width: calc(100% - 360px);
+}
+.local-atlas .atlas-empty { left: calc(50% + 160px); }
+.local-atlas .atlas-tip { width: 240px; }
+
+@media (max-width: 640px) {
+  #atlas.local-atlas .local-atlas-tools { left: 14px; max-width: none; }
+  .local-atlas .atlas-empty { left: 50%; top: 30%; }
+}

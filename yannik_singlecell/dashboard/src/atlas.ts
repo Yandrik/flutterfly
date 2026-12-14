@@ -106,7 +106,9 @@ export class Atlas {
       const saved = loadPref<string>(`atlas.${name}`, fallback);
       const choice = new Select<AxisKey>(
         label,
-        Object.values(AXES).map((spec) => [spec.key, spec.label] as const),
+        Object.values(AXES)
+          .filter((spec) => !spec.browserOnly)
+          .map((spec) => [spec.key, spec.label] as const),
         isAxisKey(saved) ? saved : fallback,
         (key) => {
           savePref(`atlas.${name}`, key);
