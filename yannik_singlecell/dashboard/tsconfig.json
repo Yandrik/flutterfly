@@ -16,5 +16,7 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src"]
+  "include": ["src"],
+  // The browser-only build imports the generated sim-web package; tsconfig.local.json checks it.
+  "exclude": ["src/local"]
 }

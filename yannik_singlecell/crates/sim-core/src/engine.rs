@@ -215,7 +215,7 @@ impl Layouts {
                 "cell_sense_rnn",
                 &[
                     Uniform, Uniform, Rw, Ro, Tex, Tex, Tex, Tex, Rw, Rw, Rw, Rw, Rw, Rw,
-                    Rw, Ro, Rw,
+                    Ro, Rw,
                 ],
             ),
             resolve: make(
@@ -226,7 +226,7 @@ impl Layouts {
             ),
             scan: make(
                 "lifecycle_scan",
-                &[Uniform, Ro, Ro, Rw, Rw, Rw, Rw, Rw, Rw, Rw],
+                &[Uniform, Ro, Rw, Rw, Rw, Rw, Rw, Rw, Rw],
             ),
             apply: make(
                 "lifecycle_apply",
@@ -352,15 +352,9 @@ fn compile_shader(device: &wgpu::Device, name: &str, source: &str) -> wgpu::Shad
 
 /// Runs `f`, turning validation and out-of-memory errors it raises into an `Err`.
 fn with_error_scope<T>(device: &wgpu::Device, f: impl FnOnce() -> T) -> Result<T> {
-    device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let value = f();
-    // Always pop both scopes before returning.
-    let validation = pollster::block_on(device.pop_error_scope());
-    let out_of_memory = pollster::block_on(device.pop_error_scope());
-    match validation.or(out_of_memory) {
-        Some(error) => Err(anyhow::anyhow!("{error}")),
-        None => Ok(value),
+    match crate::gpu::scoped(device, wgpu::ErrorFilter::OutOfMemory, f) {
+        (_, Some(error)) => Err(anyhow::anyhow!("{error}")),
+        (value, None) => Ok(value),
     }
 }
 
@@ -580,8 +574,8 @@ impl GpuState {
             ("accum_coarse", g / 8, COARSE_ACCUM_PLANES),
         ]
         .map(|(label, n, planes)| buffer(label, texels(n) * u64::from(planes) * 4, scratch));
-        let free_flag = buffer("free_flag", slots * 4, scratch);
-        let birth_flag = buffer("birth_flag", slots * 4, scratch);
+        // (free, wants to divide) per slot.
+        let flags = buffer("lifecycle flags", slots * 8, scratch);
         let free_list = buffer("free_list", slots * 4, scratch);
         let birth_list = buffer("birth_list", slots * 4, scratch);
         let elem_prefix = buffer("scan elem_prefix", slots * 8, scratch);
@@ -628,8 +622,7 @@ impl GpuState {
                         accum_fine.clone(),
                         accum_med.clone(),
                         accum_coarse.clone(),
-                        buf(&free_flag),
-                        buf(&birth_flag),
+                        buf(&flags),
                         buf(&stats),
                         buf(&hidden_ext),
                         buf(&contacts),
@@ -713,8 +706,7 @@ impl GpuState {
                 &layouts.scan,
                 &[
                     &uniforms,
-                    &free_flag,
-                    &birth_flag,
+                    &flags,
                     &elem_prefix,
                     &block_sums,
                     &super_sums,
@@ -1322,6 +1314,12 @@ impl SimEngine {
     // Readback (blocking: waits for every submitted tick)
     // --------------------------------------------------------------------------------------------
 
+    /// Starts reading the telemetry of the last submitted tick without waiting for the GPU;
+    /// decode the bytes with [`SimStats::from_bytes`]. The way to read stats in a browser.
+    pub fn stats_readback(&self) -> crate::gpu::Readback {
+        crate::gpu::Readback::copy(&self.device, &self.queue, &self.gpu.stats, 0, STATS_SIZE)
+    }
+
     /// Telemetry of the last submitted tick. Blocks until the GPU has finished it.
     pub fn read_stats(&self) -> SimStats {
         let mut stats = SimStats::zeroed();
@@ -1658,8 +1656,10 @@ impl SimEngine {
     }
 
     /// Submits pending queue writes and waits until their staging memory is free again.
+    /// A browser copies queue writes at once and cannot be waited on, so there it only submits.
     fn flush(&self) {
         self.queue.submit([]);
+        #[cfg(not(target_arch = "wasm32"))]
         self.device.poll(wgpu::Maintain::Wait);
     }
 
@@ -1894,26 +1894,35 @@ fn initial_weight_rows(
 ) -> Vec<u32> {
     let row_len = (slots.end - slots.start) as usize;
     let mut rows = vec![0u32; words.len() * row_len];
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .min(words.len());
+    // Browsers give WebAssembly no threads without cross-origin isolation, so there it is one.
+    let threads = if cfg!(target_arch = "wasm32") {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(4, |n| n.get())
+    }
+    .min(words.len());
     let rows_per_thread = words.len().div_ceil(threads.max(1));
     let live = slots.start..slots.end.min(cfg.initial_pop);
-    std::thread::scope(|scope| {
-        for (chunk, first) in rows
-            .chunks_mut(rows_per_thread * row_len)
-            .zip(words.clone().step_by(rows_per_thread))
-        {
-            let live = live.clone();
-            scope.spawn(move || {
-                for (row, word) in chunk.chunks_mut(row_len).zip(first..) {
-                    for (out, slot) in row.iter_mut().zip(live.clone()) {
-                        *out = initial_weight_word(cfg, core_words, founder_of(cfg, slot), word);
-                    }
-                }
-            });
+    let fill = move |chunk: &mut [u32], first: u32| {
+        for (row, word) in chunk.chunks_mut(row_len).zip(first..) {
+            for (out, slot) in row.iter_mut().zip(live.clone()) {
+                *out = initial_weight_word(cfg, core_words, founder_of(cfg, slot), word);
+            }
         }
-    });
+    };
+    let chunks = rows
+        .chunks_mut(rows_per_thread * row_len)
+        .zip(words.clone().step_by(rows_per_thread));
+    if threads <= 1 {
+        chunks.for_each(|(chunk, first)| fill(chunk, first));
+    } else {
+        let fill = &fill;
+        std::thread::scope(|scope| {
+            for (chunk, first) in chunks {
+                scope.spawn(move || fill(chunk, first));
+            }
+        });
+    }
     rows
 }
 

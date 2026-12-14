@@ -9,11 +9,12 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use thiserror::Error;
+use web_time::Instant;
 use wgpu::util::DeviceExt;
 
 use crate::config::{CameraState, FieldView, RenderConfig, RenderMode};
@@ -238,14 +239,10 @@ impl Pipelines {
         sources: &ShaderSources,
         target_format: wgpu::TextureFormat,
     ) -> Result<Self, RenderError> {
-        device.push_error_scope(wgpu::ErrorFilter::Internal);
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pipelines = Self::build_unchecked(device, layouts, sources, target_format);
-        let validation = pollster::block_on(device.pop_error_scope());
-        let internal = pollster::block_on(device.pop_error_scope());
-        match validation.or(internal) {
-            Some(err) => Err(RenderError::ShaderValidation(err.to_string())),
-            None => Ok(pipelines),
+        let build = || Self::build_unchecked(device, layouts, sources, target_format);
+        match crate::gpu::scoped(device, wgpu::ErrorFilter::Internal, build) {
+            (_, Some(err)) => Err(RenderError::ShaderValidation(err.to_string())),
+            (pipelines, None) => Ok(pipelines),
         }
     }
 
@@ -414,6 +411,31 @@ struct Offscreen {
     supersample: u32,
     output: wgpu::Texture,
     staging: wgpu::Buffer,
+}
+
+/// A rendered picture on its way back from the GPU; see [`SimRenderer::snapshot`].
+pub struct Snapshot {
+    readback: crate::gpu::Readback,
+    width: u32,
+    padded_row: u32,
+}
+
+impl Snapshot {
+    /// Tightly packed, sRGB-encoded RGBA8 rows (top row first), once the GPU has drawn them.
+    pub async fn rgba(self) -> anyhow::Result<Vec<u8>> {
+        let bytes = self.readback.bytes().await?;
+        Ok(tight_rows(&bytes, self.width, self.padded_row))
+    }
+}
+
+/// Drops the copy padding at the end of every row.
+fn tight_rows(bytes: &[u8], width: u32, padded_row: u32) -> Vec<u8> {
+    let row = width as usize * 4;
+    let mut tight = Vec::with_capacity(bytes.len() / padded_row as usize * row);
+    for line in bytes.chunks_exact(padded_row as usize) {
+        tight.extend_from_slice(&line[..row]);
+    }
+    tight
 }
 
 #[derive(Clone, Copy)]
@@ -692,6 +714,52 @@ impl SimRenderer {
         height: u32,
         supersample: u32,
     ) -> Result<Vec<u8>> {
+        let (offscreen, padded_row) =
+            self.draw_offscreen(resources, camera, render_cfg, width, height, supersample, None)?;
+        let pixels = self
+            .read_buffer(&offscreen.staging, |bytes| tight_rows(bytes, width, padded_row))?;
+        self.offscreen = Some(offscreen);
+        Ok(pixels)
+    }
+
+    /// Renders offscreen like `render_to_rgba8`, without waiting for the GPU: the pixels come
+    /// from [`Snapshot::rgba`]. The way to take pictures in a browser.
+    pub fn snapshot(
+        &mut self,
+        resources: &SimResources<'_>,
+        camera: &CameraState,
+        render_cfg: &RenderConfig,
+        width: u32,
+        height: u32,
+    ) -> Result<Snapshot> {
+        let padded_row = padded_bytes_per_row(width);
+        let size = u64::from(padded_row) * u64::from(height);
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("snapshot staging"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let (offscreen, _) =
+            self.draw_offscreen(resources, camera, render_cfg, width, height, 1, Some(&staging))?;
+        self.offscreen = Some(offscreen);
+        let readback = crate::gpu::Readback::of(self.device.clone(), staging, size);
+        Ok(Snapshot { readback, width, padded_row })
+    }
+
+    /// Draws a frame into the offscreen targets, copies it into `into` (or the offscreen's own
+    /// staging buffer) and submits. Returns the targets to keep and the padded row length.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_offscreen(
+        &mut self,
+        resources: &SimResources<'_>,
+        camera: &CameraState,
+        render_cfg: &RenderConfig,
+        width: u32,
+        height: u32,
+        supersample: u32,
+        into: Option<&wgpu::Buffer>,
+    ) -> Result<(Offscreen, u32)> {
         let max_dim = self.device.limits().max_texture_dimension_2d / supersample;
         if width == 0 || height == 0 || width > max_dim || height > max_dim {
             return Err(RenderError::Other(format!(
@@ -724,7 +792,7 @@ impl SimRenderer {
         encoder.copy_texture_to_buffer(
             offscreen.output.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
-                buffer: &offscreen.staging,
+                buffer: into.unwrap_or(&offscreen.staging),
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded_row),
@@ -734,16 +802,7 @@ impl SimRenderer {
             offscreen.output.size(),
         );
         self.queue.submit([encoder.finish()]);
-
-        let pixels = self.read_buffer(&offscreen.staging, |bytes| {
-            let mut tight = Vec::with_capacity(width as usize * height as usize * 4);
-            for row in bytes.chunks_exact(padded_row as usize) {
-                tight.extend_from_slice(&row[..width as usize * 4]);
-            }
-            tight
-        })?;
-        self.offscreen = Some(offscreen);
-        Ok(pixels)
+        Ok((offscreen, padded_row))
     }
 
     fn create_offscreen(&self, width: u32, height: u32, supersample: u32) -> Offscreen {

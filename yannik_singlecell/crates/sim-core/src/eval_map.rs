@@ -134,17 +134,12 @@ pub struct EvalMapExtractor {
 
 impl EvalMapExtractor {
     pub fn new(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Result<Self> {
-        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let extractor = Self::create(device.clone(), queue);
-        // Always pop both scopes before returning.
-        let validation = pollster::block_on(device.pop_error_scope());
-        let out_of_memory = pollster::block_on(device.pop_error_scope());
-        match validation.or(out_of_memory) {
-            Some(error) => {
+        let create = || Self::create(device.clone(), queue);
+        match crate::gpu::scoped(&device, wgpu::ErrorFilter::OutOfMemory, create) {
+            (_, Some(error)) => {
                 Err(anyhow::anyhow!("{error}")).context("eval map pipeline setup failed")
             }
-            None => Ok(extractor),
+            (extractor, None) => Ok(extractor),
         }
     }
 

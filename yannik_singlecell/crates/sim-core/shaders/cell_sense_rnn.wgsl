@@ -128,15 +128,16 @@ struct StatsAtomic {
 @group(0) @binding(8) var<storage, read_write> accum_fine: array<atomic<i32>>;
 @group(0) @binding(9) var<storage, read_write> accum_med: array<atomic<i32>>;
 @group(0) @binding(10) var<storage, read_write> accum_coarse: array<atomic<i32>>;
-@group(0) @binding(11) var<storage, read_write> free_flag: array<u32>;
-@group(0) @binding(12) var<storage, read_write> birth_flag: array<u32>;
-@group(0) @binding(13) var<storage, read_write> stats: StatsAtomic;
+// Per slot: (slot is free, cell wants to divide), read by lifecycle_scan.wgsl. One buffer for both
+// keeps this pass within the 10 storage buffers browsers allow per shader stage.
+@group(0) @binding(11) var<storage, read_write> flags: array<vec2<u32>>;
+@group(0) @binding(12) var<storage, read_write> stats: StatsAtomic;
 // Activations 8.. of larger networks: hidden_ext[word * max_cells + slot].
-@group(0) @binding(14) var<storage, read_write> hidden_ext: array<u32>;
+@group(0) @binding(13) var<storage, read_write> hidden_ext: array<u32>;
 // Written by contact.wgsl earlier in this tick; stale while adhesion is off.
-@group(0) @binding(15) var<storage, read> contacts: array<Contact>;
+@group(0) @binding(14) var<storage, read> contacts: array<Contact>;
 // Adhesion values 0..2 and polarity bias of every cell (4 x snorm8), read by next tick's contacts.
-@group(0) @binding(16) var<storage, read_write> adhesion: array<u32>;
+@group(0) @binding(15) var<storage, read_write> adhesion: array<u32>;
 
 const PLANE_FINE_DEMAND: u32 = 0u;
 const PLANE_FINE_M0: u32 = 4u;
@@ -518,8 +519,7 @@ fn act(y: vec4<f32>) -> vec4<f32> {
 fn update_cell(slot: u32, local: u32) {
     var cell = cells[slot];
     if ((cell.flags_color & ALIVE_BIT) == 0u) {
-        free_flag[slot] = 1u;
-        birth_flag[slot] = 0u;
+        flags[slot] = vec2<u32>(1u, 0u);
         return;
     }
 
@@ -766,8 +766,7 @@ fn update_cell(slot: u32, local: u32) {
         cell.energy = 0.0;
         cell.flags_color &= ~ALIVE_BIT;
         cells[slot] = cell;
-        free_flag[slot] = 1u;
-        birth_flag[slot] = 0u;
+        flags[slot] = vec2<u32>(1u, 0u);
         atomicAdd(&stats.deaths_this_tick, 1u);
         return;
     }
@@ -799,12 +798,12 @@ fn update_cell(slot: u32, local: u32) {
     cell.flags_color = pack_color(rgb) | ALIVE_BIT;
 
     cells[slot] = cell;
-    free_flag[slot] = 0u;
+    flags[slot].x = 0u;
     // Contact inhibition: a squeezed cell needs more energy to divide, so a tissue grows where it
     // has room and does not pile up where it has none.
     var divide_at = u.divide_threshold;
     if (u.adhesion != 0u) { divide_at *= 1.0 + u.contact_inhibition * touch.squeeze; }
-    birth_flag[slot] = select(0u, 1u, energy >= divide_at && y3.w > 0.0);
+    flags[slot].y = select(0u, 1u, energy >= divide_at && y3.w > 0.0);
 
     atomicAdd(&wg_speed, u32(length(vel) * FIXED_SCALE));
     atomicAdd(&wg_energy, u32(energy * ENERGY_STAT_SCALE));

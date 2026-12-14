@@ -95,6 +95,8 @@
 .atlas-tools .field { display: flex; align-items: center; gap: 9px; }
 .atlas-tools .segmented button { padding: 0 9px; }
 .atlas-tools .toggle { gap: 8px; }
+.atlas-tools .atlas-axes { display: flex; gap: 10px; }
+.atlas-tools .atlas-axis select { max-width: 150px; }
 
 .atlas-dock {
   position: absolute;

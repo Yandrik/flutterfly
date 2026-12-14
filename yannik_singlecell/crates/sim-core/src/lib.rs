@@ -22,5 +22,5 @@ pub use engine::{CellInspectInfo, EngineState, SimEngine, SimResources};
 pub use eval_map::{EVAL_MAP_SIZE, EvalMap, EvalMapExtractor, Tier0Metrics};
 pub use gpu::{GpuAdapterInfo, GpuContext};
 pub use layout::{Cell, RenderUniforms, SimStats, SimUniforms};
-pub use renderer::{FieldAutoRange, RenderError, SimRenderer};
+pub use renderer::{FieldAutoRange, RenderError, SimRenderer, Snapshot};
 pub use rnn::{MAX_RNN_HIDDEN, RnnShape};

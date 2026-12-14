@@ -33,11 +33,15 @@ impl GpuContext {
     /// Preferred primary backends (Vulkan on Linux/Windows, Metal on macOS, DX12 on Windows).
     /// Excludes GL to prevent duplicate adapters on multi-GPU Linux boxes (e.g. 3x RX 7900).
     pub fn preferred_backends() -> wgpu::Backends {
-        #[cfg(target_os = "linux")]
+        #[cfg(target_arch = "wasm32")]
+        {
+            wgpu::Backends::BROWSER_WEBGPU
+        }
+        #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
         {
             wgpu::Backends::VULKAN
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_arch = "wasm32")))]
         {
             wgpu::Backends::PRIMARY
         }
@@ -57,8 +61,25 @@ impl GpuContext {
         })
     }
 
+    /// The browser's GPU (WebGPU), preferring a discrete one. A browser offers a single adapter
+    /// per request and no way to list them, so there is no GPU index.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn new_browser() -> Result<Self> {
+        let instance = Self::create_instance();
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            })
+            .await
+            .context("This browser offers no WebGPU adapter")?;
+        Self::from_adapter_async(instance, adapter, 0).await
+    }
+
     /// Enumerate hardware GPUs in deterministic order (discrete GPUs first, excluding software CPU fallbacks
     /// unless no hardware adapter is present).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn enumerate_hardware_adapters(instance: &wgpu::Instance) -> Vec<wgpu::Adapter> {
         let all = instance.enumerate_adapters(Self::preferred_backends());
         let mut discrete: Vec<wgpu::Adapter> = Vec::new();
@@ -83,6 +104,7 @@ impl GpuContext {
     }
 
     /// List available GPU adapters for CLI / HTTP inspection.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn list_adapters() -> Vec<GpuAdapterInfo> {
         let instance = Self::create_instance();
         Self::enumerate_hardware_adapters(&instance)
@@ -93,6 +115,7 @@ impl GpuContext {
     }
 
     /// Create a headless `GpuContext` pinned to hardware GPU index `gpu_index` (0-based).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new_headless(gpu_index: usize) -> Result<Self> {
         let instance = Self::create_instance();
         let adapters = Self::enumerate_hardware_adapters(&instance);
@@ -111,6 +134,7 @@ impl GpuContext {
     }
 
     /// Create a `GpuContext` compatible with a window surface (for `sim-viewer`), optionally pinning GPU index.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new_for_surface(
         instance: wgpu::Instance,
         surface: &wgpu::Surface<'_>,
@@ -138,7 +162,12 @@ impl GpuContext {
         Self::from_adapter(instance, adapter, idx)
     }
 
-    fn from_adapter(
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter, index: usize) -> Result<Self> {
+        pollster::block_on(Self::from_adapter_async(instance, adapter, index))
+    }
+
+    async fn from_adapter_async(
         instance: wgpu::Instance,
         adapter: wgpu::Adapter,
         index: usize,
@@ -177,16 +206,20 @@ impl GpuContext {
         };
 
         // Zero optional hardware features required (no shader-f16, no float32-filterable)!
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some(&format!("flutterfly-gpu-{index}")),
-                required_features: wgpu::Features::empty(),
-                required_limits,
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .with_context(|| format!("Failed to request WebGPU device for GPU {index} ({})", info.name))?;
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some(&format!("flutterfly-gpu-{index}")),
+                    required_features: wgpu::Features::empty(),
+                    required_limits,
+                    memory_hints: wgpu::MemoryHints::Performance,
+                },
+                None,
+            )
+            .await
+            // In a browser the error holds a JS value, which is not `Send`.
+            .map_err(|error| anyhow::anyhow!("{error}"))
+            .with_context(|| format!("Failed to request WebGPU device for GPU {index} ({})", info.name))?;
 
         info!(
             gpu = index,
@@ -222,5 +255,131 @@ fn adapter_info(index: usize, adapter: &wgpu::Adapter) -> GpuAdapterInfo {
         max_storage_buffer_binding_size: lim.max_storage_buffer_binding_size,
         max_buffer_size: lim.max_buffer_size,
         max_storage_buffers_per_shader_stage: lim.max_storage_buffers_per_shader_stage,
+    }
+}
+
+/// Runs `f` inside a validation error scope nested in one for `outer`, and returns the first
+/// error either caught.
+///
+/// A browser hands error scopes back only asynchronously, so there `f`'s value comes back
+/// unchecked and any error is logged once it arrives.
+pub(crate) fn scoped<T>(
+    device: &wgpu::Device,
+    outer: wgpu::ErrorFilter,
+    f: impl FnOnce() -> T,
+) -> (T, Option<wgpu::Error>) {
+    device.push_error_scope(outer);
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let value = f();
+    // Always pop both scopes before returning.
+    let validation = device.pop_error_scope();
+    let out = device.pop_error_scope();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let error = pollster::block_on(validation).or(pollster::block_on(out));
+        (value, error)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Some(error) = validation.await.or(out.await) {
+                tracing::error!("WebGPU error: {error}");
+            }
+        });
+        (value, None)
+    }
+}
+
+/// A copy of GPU memory on its way back to the CPU, read without blocking the thread.
+///
+/// Created once its copy is submitted. In a browser the bytes arrive only after control returns
+/// to the event loop, so they must be awaited there; native code may simply block on them.
+pub struct Readback {
+    /// Polled natively; browsers drive mapping themselves.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    device: Arc<wgpu::Device>,
+    staging: wgpu::Buffer,
+    size: u64,
+}
+
+impl Readback {
+    /// Copies `size` bytes of `buffer` from `offset` into a new staging buffer and submits it.
+    pub(crate) fn copy(
+        device: &Arc<wgpu::Device>,
+        queue: &wgpu::Queue,
+        buffer: &wgpu::Buffer,
+        offset: u64,
+        size: u64,
+    ) -> Self {
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("async readback"),
+            size: size.max(4),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("async readback"),
+        });
+        encoder.copy_buffer_to_buffer(buffer, offset, &staging, 0, size);
+        queue.submit([encoder.finish()]);
+        Self { device: device.clone(), staging, size }
+    }
+
+    /// Reads `size` bytes of `staging` (`MAP_READ`) once work already submitted has filled it.
+    pub(crate) fn of(device: Arc<wgpu::Device>, staging: wgpu::Buffer, size: u64) -> Self {
+        Self { device, staging, size }
+    }
+
+    /// The bytes, once the GPU has finished everything submitted before the copy.
+    pub async fn bytes(self) -> Result<Vec<u8>> {
+        let slice = self.staging.slice(..self.size);
+        let (send, receive) = oneshot();
+        slice.map_async(wgpu::MapMode::Read, send);
+        // Native backends only run the callback from a poll; browsers run it on their own.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.device.poll(wgpu::Maintain::Wait);
+        receive.await.context("readback mapping failed (GPU device lost?)")?;
+        let bytes = slice.get_mapped_range().to_vec();
+        self.staging.unmap();
+        Ok(bytes)
+    }
+}
+
+/// A single-use channel whose receiving end is a future, for GPU callbacks.
+fn oneshot<T: Send + 'static>() -> (impl FnOnce(T) + Send + 'static, OneshotReceiver<T>) {
+    let shared = Arc::new(std::sync::Mutex::new(OneshotSlot { value: None, waker: None }));
+    let sender = shared.clone();
+    let send = move |value: T| {
+        let mut slot = sender.lock().unwrap_or_else(|e| e.into_inner());
+        slot.value = Some(value);
+        if let Some(waker) = slot.waker.take() {
+            waker.wake();
+        }
+    };
+    (send, OneshotReceiver(shared))
+}
+
+struct OneshotSlot<T> {
+    value: Option<T>,
+    waker: Option<std::task::Waker>,
+}
+
+struct OneshotReceiver<T>(Arc<std::sync::Mutex<OneshotSlot<T>>>);
+
+impl<T> std::future::Future for OneshotReceiver<T> {
+    type Output = T;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<T> {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.value.take() {
+            Some(value) => std::task::Poll::Ready(value),
+            None => {
+                slot.waker = Some(cx.waker().clone());
+                std::task::Poll::Pending
+            }
+        }
     }
 }

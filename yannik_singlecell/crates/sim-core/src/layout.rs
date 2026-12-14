@@ -122,6 +122,11 @@ impl SimStats {
 }
 
 impl SimStats {
+    /// Decodes the GPU's stats buffer, as a [`crate::gpu::Readback`] of it returns it.
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        bytemuck::pod_read_unaligned(&bytes[..std::mem::size_of::<Self>()])
+    }
+
     /// Divisions that failed this tick because every slot was taken.
     pub fn births_refused(&self) -> u32 {
         self.birth_requests - self.births_accepted

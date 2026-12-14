@@ -1,0 +1,71 @@
+/* The browser-only microscope: one WebGPU canvas under a floating control panel. */
+
+#local { position: fixed; inset: 0; }
+
+.local-view {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  background: var(--ground);
+  cursor: grab;
+  touch-action: none;
+}
+.local-view.is-dragging { cursor: grabbing; }
+
+.local-panel {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  width: min(300px, calc(100vw - 28px));
+  max-height: calc(100vh - 28px);
+  overflow: auto;
+  display: grid;
+  gap: 14px;
+  padding: 14px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  backdrop-filter: blur(16px) saturate(1.2);
+}
+.local-panel h1 { margin: 0; font: 600 15px var(--sans); }
+.local-panel h1 span { color: var(--ink-3); font-weight: 400; }
+.local-row { display: flex; gap: 8px; align-items: end; }
+.local-row > * { flex: 1; }
+.local-row .field { display: grid; gap: 5px; }
+
+.local-hud {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 3px 12px;
+  margin: 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+}
+.local-hud dt { color: var(--ink-2); }
+.local-hud dd { margin: 0; text-align: right; font: 12px var(--mono); font-variant-numeric: tabular-nums; }
+
+.local-adapter { color: var(--ink-3); font-size: 11px; }
+
+.local-notice {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(420px, calc(100vw - 32px));
+  display: grid;
+  gap: 8px;
+  padding: 18px 20px;
+  text-align: center;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.local-notice h2 { font: 600 15px var(--sans); }
+.local-notice p { color: var(--ink-2); }
+
+@media (max-width: 640px) {
+  .local-panel { top: auto; bottom: 14px; max-height: 46vh; }
+}

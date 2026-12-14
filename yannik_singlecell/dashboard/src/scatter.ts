@@ -1,3 +1,4 @@
+import { type Axis, axesFor } from "./axes";
 import type { Mark } from "./marks";
 import { ColorScale, METRICS, isActive, leadMetric, rankValue } from "./metrics";
 import type { ArchiveEntry } from "./protocol";
@@ -18,6 +19,9 @@ interface Dot {
   size: number;
   color: string;
   matches: boolean;
+  /** Position in plot units, from the axes. */
+  px: number;
+  py: number;
   /** Screen position and radius, refreshed on every draw. */
   x: number;
   y: number;
@@ -41,7 +45,6 @@ const LAMP = "#f2c77f";
 const STAR = "#ffd23f";
 const MONO = '11px ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace';
 const FIT_PADDING = 48;
-const GRID_PX = 96;
 const FIT_MS = 320;
 const ZOOM_EASE_MS = 65;
 const CLICK_SLOP_PX = 4;
@@ -51,13 +54,14 @@ const LABEL_COUNT = 3;
 /** Keeps a lone point, or a tight cluster, from being magnified into a meaningless scale. */
 const MIN_SPAN = 0.05;
 
-/** Pan/zoom scatter plot of the archive's two CLIP principal components. */
+/** Pan/zoom scatter plot of the archive: by its two CLIP principal components, or any two measures. */
 export class Scatter {
   private readonly ctx: CanvasRenderingContext2D;
   private dots: Dot[] = [];
   private byId = new Map<string, Dot>();
   private champions: Dot[] = [];
   private view: View = { x: 0, y: 0, k: 100 };
+  private axes: [Axis, Axis] = axesFor("pc1", "pc2", []);
   private fitted: View = this.view;
   /** Follow new data until the user takes over the view. */
   private autoFit = true;
@@ -108,15 +112,25 @@ export class Scatter {
     this.invalidate();
   }
 
-  setData(entries: readonly ArchiveEntry[], scale: ColorScale): void {
+  setData(entries: readonly ArchiveEntry[], scale: ColorScale, axes: [Axis, Axis]): void {
+    // New axes put every dot somewhere else, so the old view means nothing any more.
+    const [x, y] = axes;
+    if (x.spec.key !== this.axes[0].spec.key || y.spec.key !== this.axes[1].spec.key) {
+      this.autoFit = true;
+      this.zoomAnim = null;
+    }
+    this.axes = axes;
     const leadKey = leadMetric(entries).key;
     const lead = new ColorScale(METRICS[leadKey], entries);
     const maxRoi = entries.reduce((m, e) => Math.max(m, e.roi_count || 0), 1);
     const previous = this.byId;
     this.dots = entries
-      .filter((e) => Number.isFinite(e.pc1) && Number.isFinite(e.pc2))
-      .map((entry) => ({
+      .map((entry) => ({ entry, px: x.pos(entry), py: y.pos(entry) }))
+      .filter(({ px, py }) => Number.isFinite(px) && Number.isFinite(py))
+      .map(({ entry, px, py }) => ({
         entry,
+        px,
+        py,
         active: isActive(entry),
         size: 4 + 3.5 * Math.sqrt((entry.roi_count || 0) / maxRoi) + 2 * lead.position(entry),
         color: scale.color(entry),
@@ -208,16 +222,17 @@ export class Scatter {
     const shown = this.dots.filter((d) => this.visible(d));
     if (!shown.length) return { x: 0, y: 0, k: 100 };
     let [x0, x1, y0, y1] = [Infinity, -Infinity, Infinity, -Infinity];
-    for (const { entry } of shown) {
-      x0 = Math.min(x0, entry.pc1);
-      x1 = Math.max(x1, entry.pc1);
-      y0 = Math.min(y0, entry.pc2);
-      y1 = Math.max(y1, entry.pc2);
+    for (const { px, py } of shown) {
+      x0 = Math.min(x0, px);
+      x1 = Math.max(x1, px);
+      y0 = Math.min(y0, py);
+      y1 = Math.max(y1, py);
     }
     const { top, right, bottom, left } = this.insets;
     const w = Math.max(80, this.width - left - right - 2 * FIT_PADDING);
     const hgt = Math.max(80, this.height - top - bottom - 2 * FIT_PADDING);
-    // One scale for both axes: distances in this plane mean visual similarity.
+    // One scale for both axes: in the similarity plane distances mean visual similarity, and
+    // stretched measures both span 0..1.
     const k = Math.min(w / Math.max(x1 - x0, MIN_SPAN), hgt / Math.max(y1 - y0, MIN_SPAN));
     return { x: (x0 + x1) / 2, y: (y0 + y1) / 2, k };
   }
@@ -237,7 +252,7 @@ export class Scatter {
   /** Pans just enough to bring an off-screen dot back into the open part of the plot. */
   private reveal(dot: Dot): void {
     const { top, right, bottom, left } = this.insets;
-    const p = this.toScreen(dot.entry.pc1, dot.entry.pc2);
+    const p = this.toScreen(dot.px, dot.py);
     const margin = 30;
     const dx = p.x - clamp(p.x, left + margin, this.width - right - margin);
     const dy = p.y - clamp(p.y, top + margin, this.height - bottom - margin);
@@ -331,7 +346,7 @@ export class Scatter {
 
     const grow = clamp((this.view.k / this.fitted.k) ** 0.2, 0.8, 2);
     for (const dot of this.dots) {
-      Object.assign(dot, this.toScreen(dot.entry.pc1, dot.entry.pc2));
+      Object.assign(dot, this.toScreen(dot.px, dot.py));
       dot.r = dot.size * grow;
     }
     const shown = this.dots.filter((d) => this.visible(d));
@@ -349,8 +364,7 @@ export class Scatter {
   private drawGrid(): void {
     const { ctx, width, height } = this;
     const { top, right, bottom } = this.insets;
-    const step = niceStep(GRID_PX / this.view.k);
-    const digits = Math.max(0, -Math.floor(Math.log10(step) + 1e-9));
+    const [xAxis, yAxis] = this.axes;
     const c = this.center();
     const plotRight = width - right;
     const plotBottom = height - bottom;
@@ -361,7 +375,6 @@ export class Scatter {
       ctx.lineTo(x1, y1);
       ctx.stroke();
     };
-    const label = (v: number) => (Math.abs(v) < step / 2 ? "0" : v.toFixed(digits).replace("-", "−"));
     ctx.lineWidth = 1;
     ctx.fillStyle = "#7d8798";
 
@@ -369,24 +382,25 @@ export class Scatter {
     ctx.textBaseline = "alphabetic";
     const xMin = this.view.x - c.x / this.view.k;
     const xMax = this.view.x + (plotRight - c.x) / this.view.k;
-    for (let i = Math.ceil(xMin / step); i * step <= xMax; i++) {
-      const x = Math.round(this.toScreen(i * step, 0).x) + 0.5;
-      line(x, 0, x, plotBottom, i === 0);
-      if (x > 24 && x < plotRight - 150) ctx.fillText(label(i * step), x, plotBottom - 10);
+    for (const tick of xAxis.ticks(xMin, xMax, this.view.k)) {
+      const x = Math.round(this.toScreen(tick.at, 0).x) + 0.5;
+      line(x, 0, x, plotBottom, tick.zero);
+      if (x > 24 && x < plotRight - 150) ctx.fillText(tick.label, x, plotBottom - 10);
     }
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
     const yMax = this.view.y + c.y / this.view.k;
     const yMin = this.view.y - (plotBottom - c.y) / this.view.k;
-    for (let i = Math.ceil(yMin / step); i * step <= yMax; i++) {
-      const y = Math.round(this.toScreen(0, i * step).y) + 0.5;
-      line(0, y, plotRight, y, i === 0);
-      if (y > top + 30 && y < plotBottom - 34) ctx.fillText(label(i * step), plotRight - 10, y);
+    for (const tick of yAxis.ticks(yMin, yMax, this.view.k)) {
+      const y = Math.round(this.toScreen(0, tick.at).y) + 0.5;
+      line(0, y, plotRight, y, tick.zero);
+      if (y > top + 30 && y < plotBottom - 34) ctx.fillText(tick.label, plotRight - 10, y);
     }
     ctx.fillStyle = "#a3adbd";
     ctx.textBaseline = "alphabetic";
-    ctx.fillText("Similarity PC1 →", plotRight - 10, plotBottom - 10);
-    ctx.fillText("PC2 ↑", plotRight - 10, top + 14);
+    const name = (axis: Axis) => `${axis.spec.label}${axis.spec.log ? " (log)" : ""}`;
+    ctx.fillText(`${name(xAxis)} →`, plotRight - 10, plotBottom - 10);
+    ctx.fillText(`${name(yAxis)} ↑`, plotRight - 10, top + 14);
   }
 
   /** Soft Voronoi cells behind the best lead scores, cut off by their neighbours. */
@@ -669,13 +683,6 @@ export class Scatter {
       { passive: false },
     );
   }
-}
-
-/** Smallest 1, 2 or 5 times a power of ten that is at least `min`. */
-function niceStep(min: number): number {
-  const decade = 10 ** Math.floor(Math.log10(min));
-  const ratio = min / decade;
-  return decade * (ratio <= 1 ? 1 : ratio <= 2 ? 2 : ratio <= 5 ? 5 : 10);
 }
 
 type Point = readonly [x: number, y: number];

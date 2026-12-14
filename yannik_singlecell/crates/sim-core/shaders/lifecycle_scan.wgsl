@@ -1,5 +1,5 @@
 // Pass 5: deterministic 3-level Blelloch exclusive prefix sum over
-// vec2(free_flag[i], birth_flag[(i + birth_rotation) % max_cells]).
+// vec2(flags[i].x, flags[(i + birth_rotation) % max_cells].y): free slots and division requests.
 //
 // No subgroup operations: only workgroup memory + workgroupBarrier(), so the result is identical
 // on wave32 (NVIDIA) and wave64 (AMD). 256 threads x 2 elements = 512 elements per workgroup;
@@ -83,16 +83,16 @@ struct Stats {
 }
 
 @group(0) @binding(0) var<uniform> u: SimUniforms;
-@group(0) @binding(1) var<storage, read> free_flag: array<u32>;
-@group(0) @binding(2) var<storage, read> birth_flag: array<u32>;
+// Per slot: (slot is free, cell wants to divide), from cell_sense_rnn.wgsl.
+@group(0) @binding(1) var<storage, read> flags: array<vec2<u32>>;
 // Exclusive prefix inside each 512-element block / super block / the whole range respectively.
-@group(0) @binding(3) var<storage, read_write> elem_prefix: array<vec2<u32>>;
-@group(0) @binding(4) var<storage, read_write> block_sums: array<vec2<u32>>;
-@group(0) @binding(5) var<storage, read_write> super_sums: array<vec2<u32>>;
-@group(0) @binding(6) var<storage, read_write> free_list: array<u32>;
-@group(0) @binding(7) var<storage, read_write> birth_list: array<u32>;
-@group(0) @binding(8) var<storage, read_write> stats: Stats;
-@group(0) @binding(9) var<storage, read_write> indirect: array<u32, 4>;
+@group(0) @binding(2) var<storage, read_write> elem_prefix: array<vec2<u32>>;
+@group(0) @binding(3) var<storage, read_write> block_sums: array<vec2<u32>>;
+@group(0) @binding(4) var<storage, read_write> super_sums: array<vec2<u32>>;
+@group(0) @binding(5) var<storage, read_write> free_list: array<u32>;
+@group(0) @binding(6) var<storage, read_write> birth_list: array<u32>;
+@group(0) @binding(7) var<storage, read_write> stats: Stats;
+@group(0) @binding(8) var<storage, read_write> indirect: array<u32, 4>;
 
 const SCAN_BLOCK_SIZE: u32 = 512u;
 const APPLY_WORKGROUP_SIZE: u32 = 256u;
@@ -141,7 +141,7 @@ fn blelloch(t: u32) {
 
 fn flags_at(i: u32) -> vec2<u32> {
     if (i >= u.max_cells) { return vec2<u32>(0u); }
-    return vec2<u32>(free_flag[i], birth_flag[rotated(i)]);
+    return vec2<u32>(flags[i].x, flags[rotated(i)].y);
 }
 
 // Level 1: one workgroup per 512 slots.
@@ -217,7 +217,7 @@ fn scatter_lists(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= u.max_cells) { return; }
     let block = i / SCAN_BLOCK_SIZE;
     let rank = elem_prefix[i] + block_sums[block] + super_sums[block / SCAN_BLOCK_SIZE];
-    if (free_flag[i] != 0u) { free_list[rank.x] = i; }
+    if (flags[i].x != 0u) { free_list[rank.x] = i; }
     let parent = rotated(i);
-    if (birth_flag[parent] != 0u && rank.y < stats.births_accepted) { birth_list[rank.y] = parent; }
+    if (flags[parent].y != 0u && rank.y < stats.births_accepted) { birth_list[rank.y] = parent; }
 }

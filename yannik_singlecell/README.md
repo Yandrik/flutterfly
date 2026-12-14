@@ -398,6 +398,22 @@ For each target it tries seven independent edits.
 
 `changed_bins` counts bins whose populations differ. Divide by `occupied_union` when nonzero for the affected share of occupied bins. The farthest changed bin uses wrapped distance from the original cell to the bin centre in world texels. A single cell crossing a bin boundary can move that distance abruptly. Velocity RMSE and dominant lineage changes use jointly occupied bins only. Equal quantized energies can break lineage ties by slot. Population delta is edited minus control. Treat `capacity_limited` trials cautiously because refused divisions introduce global competition. Each branch counts refusals on every tick, including between samples.
 
+### 5. In the Browser, Without a Server (`sim-web` + `dashboard/local.html`)
+
+The simulation also runs entirely in the browser on the viewer's own GPU through WebGPU, drawn straight into the page. It builds to a folder of static files that any static host can serve over HTTPS (or `localhost`): no `sim-server`, no special headers.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.100 --locked   # must match crates/sim-web
+cd dashboard
+pnpm build:browser   # dist-browser/: index.html, one .wasm (~1 MB, ~300 kB gzipped) and the scripts
+pnpm wasm && pnpm dev:browser   # or develop against Vite's dev server
+```
+
+The page starts a preset at full, ¼ or 1⁄16 of its area (same density, fewer cells, for weaker GPUs), with play/pause, speed, look, pan and zoom, live stats and a benchmark. On an RTX 4090 in Firefox 162 the full-size `clonal` and `search` worlds run at about 2,500 ticks/s, roughly 60–80% of native. It needs a browser with WebGPU: current Chrome or Edge, Safari 26, Firefox 141+ on Windows, or Firefox with WebGPU enabled elsewhere.
+
+`wasm-bindgen` is pinned to 0.2.100, and the CLI has to be that exact version too. `wgpu` 24's device-lost callback doesn't work in the browser, so the page watches for device loss itself and shows a notice.
+
 ## Layout
 
 ```text
@@ -405,8 +421,9 @@ yannik/
 ├── crates/
 │   ├── sim-core/        # WebGPU compute engine, Voronoi/contour/bloom renderer, .flf/.flm I/O
 │   ├── sim-viewer/      # Native desktop egui viewer with WGSL hot-reload
-│   └── sim-server/      # Multi-GPU WebSocket streaming server, headless runner, ffmpeg exporter
-├── dashboard/           # TypeScript + Vite live viewer & 2D archive scatter atlas
+│   ├── sim-server/      # Multi-GPU WebSocket streaming server, headless runner, ffmpeg exporter
+│   └── sim-web/         # The engine and renderer for the browser (WebAssembly + WebGPU)
+├── dashboard/           # TypeScript + Vite live viewer & 2D archive scatter atlas; local.html runs in the browser alone
 ├── evaluator/           # Python SigLIP + symmetry discovery sweep, VLM judge, hero breeder, report
 ├── start_flutterfly.sh  # Linux/macOS build-and-run launcher
 ├── run_eval.sh          # Linux/macOS sweep launcher

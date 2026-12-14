@@ -20,4 +20,6 @@
 **/*.pyc
 /dashboard/node_modules
 /dashboard/dist
+/dashboard/dist-browser
+/dashboard/src/sim-web
 .DS_Store

@@ -7,6 +7,9 @@
     "dev": "vite",
     "check": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
+    "wasm": "sh scripts/build-wasm.sh",
+    "dev:browser": "vite --open /local.html",
+    "build:browser": "sh scripts/build-wasm.sh && tsc --noEmit -p tsconfig.local.json && vite build --mode browser && cp dist-browser/local.html dist-browser/index.html",
     "preview": "vite preview"
   },
   "devDependencies": {

@@ -1,0 +1,28 @@
+[package]
+name = "sim-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Flutterfly in the browser: the simulation core on WebGPU, driven from JavaScript."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sim-core = { path = "../sim-core" }
+wgpu.workspace = true
+
+# wgpu 24's WebGPU backend breaks with newer wasm-bindgen: its buffer-mapping callbacks fail with
+# "closure invoked recursively or after being dropped". Keep these at the versions of its time.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
+js-sys = "=0.3.77"
+serde-wasm-bindgen = "0.6"
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+wasm-bindgen = "=0.2.100"
+wasm-bindgen-futures = "=0.4.50"
+web-sys = { version = "=0.3.77", features = ["HtmlCanvasElement", "OffscreenCanvas", "console"] }

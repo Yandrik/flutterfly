@@ -1,8 +1,9 @@
 import { fetchArchive } from "./api";
 import { AtlasPanel, fmtTime, picture, statusTag, type PanelActions } from "./atlas-panel";
+import { AXES, axesFor, isAxisKey, type AxisKey } from "./axes";
 import type { LinkState } from "./connection";
 import { Marks, hasNote } from "./marks";
-import { Segmented, Toggle } from "./controls";
+import { Segmented, Select, Toggle } from "./controls";
 import { ColorScale, METRICS, isActive, leadMetric, usableMetric, type MetricKey } from "./metrics";
 import type { ArchiveEntry, ArchiveResponse, CheckpointInfo, GpuInfo } from "./protocol";
 import { Scatter } from "./scatter";
@@ -45,6 +46,8 @@ export class Atlas {
   });
   private readonly refreshButton = h("button", { type: "button" }, "Refresh");
   private readonly colorBy: Segmented<MetricKey>;
+  private readonly xBy: Select<AxisKey>;
+  private readonly yBy: Select<AxisKey>;
   private readonly retired: Toggle;
   private readonly auto: Toggle;
   private readonly markedOnly: Toggle;
@@ -66,7 +69,7 @@ export class Atlas {
   ) {
     const canvas = h("canvas", {
       "aria-label":
-        "Scatter plot of archived worlds by visual similarity. The leaderboard lists the same entries.",
+        "Scatter plot of archived worlds by the chosen axes, visual similarity by default. The leaderboard lists the same entries.",
       role: "img",
     });
     this.scatter = new Scatter(canvas, {
@@ -96,6 +99,22 @@ export class Atlas {
         this.repaint();
       },
     );
+    const axis = (name: string, label: string, fallback: AxisKey) => {
+      const saved = loadPref<string>(`atlas.${name}`, fallback);
+      const choice = new Select<AxisKey>(
+        label,
+        Object.values(AXES).map((spec) => [spec.key, spec.label] as const),
+        isAxisKey(saved) ? saved : fallback,
+        (key) => {
+          savePref(`atlas.${name}`, key);
+          this.repaint();
+        },
+      );
+      choice.el.classList.add("atlas-axis");
+      return choice;
+    };
+    this.xBy = axis("x", "X", "pc1");
+    this.yBy = axis("y", "Y", "pc2");
     this.retired = new Toggle("Show retired", loadPref("atlas.retired", true), (on) => {
       savePref("atlas.retired", on);
       this.scatter.setRetired(on);
@@ -130,6 +149,7 @@ export class Atlas {
       { class: "atlas-tools" },
       this.search,
       this.colorBy.el,
+      h("div", { class: "atlas-axes", role: "group", "aria-label": "Axes" }, this.xBy.el, this.yBy.el),
       this.retired.el,
       lineage.el,
       this.markedOnly.el,
@@ -350,7 +370,7 @@ export class Atlas {
     setText(this.legend.hi, empty ? "–" : metric.format(hi));
 
     this.tipFor = null;
-    this.scatter.setData(entries, this.scale);
+    this.scatter.setData(entries, this.scale, axesFor(this.xBy.current, this.yBy.current, entries));
     this.paintList();
     const selected = this.entry(this.selected);
     if (this.selected !== null && !selected) this.select(null);
