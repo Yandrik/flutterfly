@@ -9,7 +9,9 @@ export type MetricKey =
   | "generation"
   | "live_count"
   | "mean_speed"
-  | "turnover";
+  | "turnover"
+  | "genome_diversity"
+  | "strains";
 
 export interface Metric {
   key: MetricKey;
@@ -67,6 +69,18 @@ export const METRICS: Record<MetricKey, Metric> = {
     label: "Turnover",
     ramp: ["#4a6a4f", "#6f8f45", "#a5ab3d", "#dcb94a", "#f6d98a"],
     format: (v) => `${fmtFixed(v * 1000, 2)} ‰`,
+  },
+  genome_diversity: {
+    key: "genome_diversity",
+    label: "Genome diversity",
+    ramp: ["#5a4f8f", "#6f62b8", "#8d7fdc", "#b3a4ef", "#ddd0fb"],
+    format: (v) => `${fmtFixed(v * 100, 1)} %`,
+  },
+  strains: {
+    key: "strains",
+    label: "Strains",
+    ramp: ["#7a4f5f", "#a8566b", "#d26a78", "#ef9a8e", "#fbd1b5"],
+    format: (v) => fmtFixed(v, v < 10 ? 1 : 0),
   },
 };
 

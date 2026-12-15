@@ -5,6 +5,7 @@ import { Segmented, Select, Slider, Toggle } from "../controls";
 import { Pointers } from "../gesture";
 import { clamp, fmtCompact, fmtFixed, fmtInt, h, loadPref, savePref, setText } from "../util";
 import { AtlasView, scaleOf } from "./atlas-view";
+import { GenomeView } from "./genome-view";
 import { presetTrial, simConfig, type TrialScale } from "./space";
 import type { LocalEntry } from "./store";
 import {
@@ -111,6 +112,21 @@ const addButton = h(
 );
 const watchLine = h("p", { class: "local-watching", hidden: true });
 
+/** The marks over the picture need drawing again even though the camera did not move. */
+let marksDirty = false;
+const genomes = new GenomeView({
+  world: () => world,
+  gridSize: () => gridSize,
+  playing: () => playing && !benchmarking,
+  focus: (x, y) => setCamera({ cx: x, cy: y, zoom: Math.max(camera.zoom, 4) }),
+  changed: () => (marksDirty = true),
+});
+const genomesToggle = new Toggle("Cell genomes", loadPref("local.genomes", false), (on) => {
+  savePref("local.genomes", on);
+  showGenomes();
+});
+genomesToggle.el.title = "How different the cells' genomes are, grouped into strains (G)";
+
 const atlas = new AtlasView({
   watch: (entry) => {
     watching = entry;
@@ -182,6 +198,7 @@ const microscope = h(
   unlimitedToggle.el,
   lookChoice.el,
   contoursToggle.el,
+  genomesToggle.el,
   h(
     "dl",
     { class: "local-hud" },
@@ -209,7 +226,11 @@ const panel = h(
   microscope,
   atlas.panel,
 );
-root.append(canvas, atlas.el, panel, notice);
+root.append(canvas, genomes.overlay, atlas.el, panel, genomes.el, notice);
+
+function showGenomes(): void {
+  genomes.setVisible(genomesToggle.current && viewChoice.current === "microscope");
+}
 
 function setView(view: View): void {
   if (viewChoice.current !== view) viewChoice.commit(view);
@@ -217,7 +238,9 @@ function setView(view: View): void {
   const onAtlas = view === "atlas";
   microscope.hidden = onAtlas;
   canvas.hidden = onAtlas;
+  genomes.overlay.hidden = onAtlas;
   atlas.setVisible(onAtlas);
+  showGenomes();
   if (onAtlas) notice.hidden = true;
   else if (!world) void restart();
 }
@@ -253,6 +276,7 @@ window.addEventListener("keydown", (e) => {
     setPlaying(!playing);
   } else if (e.key === "f" || e.key === "F") resetCamera();
   else if (e.key === "c" || e.key === "C") contoursToggle.commit(!contoursToggle.current);
+  else if (e.key === "g" || e.key === "G") genomesToggle.commit(!genomesToggle.current);
 });
 
 function setPlaying(on: boolean): void {
@@ -310,6 +334,7 @@ async function restart(): Promise<void> {
       `WebGPU · ${adapter.max_storage_buffers_per_shader_stage} storage buffers per stage · ${fmtCompact(adapter.max_buffer_size / 2 ** 20)} MiB buffers`,
     );
     notice.hidden = true;
+    genomes.reset();
   } catch (err) {
     world = null;
     showNotice("The world could not start", err instanceof Error ? err.message : String(err));
@@ -373,6 +398,11 @@ function frame(now: number): void {
       return fail(err);
     }
     fps.add(1);
+    if (genomes.shown || marksDirty) {
+      marksDirty = false;
+      const k = texelsPerPx();
+      genomes.drawOverlay({ cx: camera.cx, cy: camera.cy, k, width: canvas.clientWidth, height: canvas.clientHeight });
+    }
     if (!statsPending && now - lastStatsAt > STATS_INTERVAL_MS) pollStats(w);
   }
   requestAnimationFrame(frame);

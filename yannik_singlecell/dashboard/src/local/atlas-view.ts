@@ -13,11 +13,13 @@ import { Runner, type Trial } from "./runner";
 import { mutate, randomConfig, rng, type TrialScale } from "./space";
 import { deleteEntries, exportJson, importJson, loadEntries, markEntry, nextIndex, type LocalEntry } from "./store";
 
-const AXIS_KEYS: AxisKey[] = ["live_count", "mean_speed", "turnover", "generation"];
+const AXIS_KEYS: AxisKey[] = ["live_count", "mean_speed", "turnover", "genome_diversity", "strains", "generation"];
 const COLOR_KEYS: [MetricKey, string][] = [
   ["turnover", "Turnover"],
   ["mean_speed", "Speed"],
   ["live_count", "Cells"],
+  ["genome_diversity", "Diversity"],
+  ["strains", "Strains"],
   ["generation", "Generation"],
 ];
 type Mode = "random" | "fill" | "children";
@@ -28,6 +30,9 @@ const FILL_SEEDS = 6;
 /** Share of "Fill the map" trials that are random worlds, so new regions keep turning up. */
 const FILL_RANDOM = 0.2;
 const EDGE = 12;
+/** Worlds the recent list shows, folded and unfolded. */
+const RECENT = 6;
+const RECENT_MORE = 40;
 
 export interface AtlasViewActions {
   /** Shows a world in the microscope from tick 0. */
@@ -74,9 +79,20 @@ export class AtlasView {
 
   private readonly card = h("section", { class: "local-card", hidden: true });
   private readonly summary = h("p", { class: "local-note" });
+  private readonly recentList = h("ol", { class: "local-recent-list" });
+  private readonly recentMore = h("button", { type: "button", class: "local-recent-more" });
+  private readonly recent = h(
+    "section",
+    { class: "local-recent", hidden: true, "aria-label": "Recent worlds" },
+    h("header", {}, h("h3", {}, "Recent worlds"), this.recentMore),
+    this.recentList,
+  );
+  private recentOpen = loadPref("local.atlas.recentOpen", false);
 
   private entries: LocalEntry[] = [];
   private selected: LocalEntry | null = null;
+  /** Select the next stored world: one added from the microscope. */
+  private selectNext = false;
   private visible = false;
   private readonly runner: Runner;
 
@@ -163,6 +179,11 @@ export class AtlasView {
     this.count.value = String(loadPref("local.explore.count", 24));
     this.count.addEventListener("change", () => savePref("local.explore.count", this.trials()));
     this.startButton.addEventListener("click", () => (this.runner.running ? this.runner.stop() : void this.start()));
+    this.recentMore.addEventListener("click", () => {
+      this.recentOpen = !this.recentOpen;
+      savePref("local.atlas.recentOpen", this.recentOpen);
+      this.paintRecent();
+    });
 
     const exportButton = h("button", { type: "button", title: "Download every world as JSON (without pictures)" }, "Export");
     const importButton = h("button", { type: "button", title: "Add worlds from an exported file" }, "Import");
@@ -184,6 +205,7 @@ export class AtlasView {
       this.progress,
       this.progressText,
       this.card,
+      this.recent,
       h("div", { class: "local-archive" }, this.summary, h("div", { class: "local-row" }, exportButton, importButton, clearButton), file),
     );
 
@@ -192,6 +214,10 @@ export class AtlasView {
         onEntry: (entry) => {
           this.entries.push(entry);
           this.repaint();
+          if (this.selectNext) {
+            this.selectNext = false;
+            this.select(entry);
+          }
         },
         onProgress: (text, share) => {
           this.progress.hidden = false;
@@ -232,7 +258,9 @@ export class AtlasView {
   async addTrial(trial: Trial): Promise<void> {
     if (this.runner.running) return;
     this.setStarted();
+    this.selectNext = true;
     await this.runner.run({ count: 1, ticks: this.ticks(), look: this.actions.look(), next: () => trial });
+    this.selectNext = false;
   }
 
   // --- Experiments ------------------------------------------------------------------------------
@@ -370,6 +398,51 @@ export class AtlasView {
     this.scatter.setSelected(entry?.exp_id ?? null);
     this.paintCard();
     this.paintMode();
+    this.paintRecent();
+  }
+
+  /** The latest worlds, newest first, to go back to one just made. */
+  private paintRecent(): void {
+    const all = this.entries;
+    this.recent.hidden = all.length === 0;
+    const limit = this.recentOpen ? RECENT_MORE : RECENT;
+    const latest = [...all].sort((a, b) => b.created_unix_ms - a.created_unix_ms).slice(0, limit);
+    this.recentMore.hidden = all.length <= RECENT;
+    setText(this.recentMore, this.recentOpen ? "Fewer" : `${fmtInt(Math.min(all.length, RECENT_MORE))} latest`);
+    const now = Date.now();
+    this.recentList.replaceChildren(
+      ...latest.map((e) => {
+        const picture = e.thumb_url
+          ? h("img", { src: e.thumb_url, alt: "", loading: "lazy" })
+          : h("span", { class: "local-recent-blank" }, e.result?.extinct ? "†" : "");
+        const facts = e.result?.extinct
+          ? "died out"
+          : [`${fmtCompact(e.live_count)} cells`, Number.isFinite(e.strains) ? `${fmtFixed(e.strains!, e.strains! < 10 ? 1 : 0)} strains` : ""]
+              .filter(Boolean)
+              .join(" · ");
+        const item = h(
+          "button",
+          {
+            type: "button",
+            class: "local-recent-item",
+            "aria-current": e === this.selected ? "true" : undefined,
+            title: `Select ${e.exp_id} on the map`,
+          },
+          picture,
+          h(
+            "span",
+            { class: "local-recent-text" },
+            h("strong", {}, e.exp_id, e.star ? h("span", { class: "local-recent-star" }, " ★") : null),
+            h("span", {}, `${ago(now - e.created_unix_ms)} · gen ${e.generation}${e.parent_exp_id ? ` of ${e.parent_exp_id}` : ""}`),
+            h("span", {}, facts),
+          ),
+        );
+        item.addEventListener("click", () => this.select(e));
+        item.addEventListener("pointerenter", () => this.scatter.setHovered(e.exp_id));
+        item.addEventListener("pointerleave", () => this.scatter.setHovered(null));
+        return h("li", {}, item);
+      }),
+    );
   }
 
   private paintCard(): void {
@@ -422,7 +495,7 @@ export class AtlasView {
     tip.replaceChildren(
       h("header", {}, h("strong", {}, entry.exp_id), h("span", {}, `gen ${entry.generation}`)),
       ...(entry.thumb_url ? [h("img", { class: "local-card-picture", src: entry.thumb_url, alt: "" })] : []),
-      h("dl", {}, ...facts(entry, undefined).slice(0, 8)),
+      h("dl", {}, ...facts(entry, undefined).slice(0, 12)),
     );
     const { offsetWidth: w, offsetHeight: hgt } = tip;
     const left = x + 18 + w + EDGE > window.innerWidth ? x - 18 - w : x + 18;
@@ -459,8 +532,20 @@ export class AtlasView {
         : "No worlds stored in this browser yet.",
     );
     if (this.selected && !entries.includes(this.selected)) this.select(null);
+    else this.paintRecent();
     this.layout();
   }
+}
+
+/** How long ago, in words. */
+function ago(ms: number): string {
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  const days = Math.floor(hours / 24);
+  return days < 14 ? `${days} d ago` : new Date(Date.now() - ms).toLocaleDateString();
 }
 
 function facts(e: LocalEntry, parent: LocalEntry | undefined): HTMLElement[] {
@@ -472,6 +557,8 @@ function facts(e: LocalEntry, parent: LocalEntry | undefined): HTMLElement[] {
     ...row("Mean speed", fmtFixed(e.mean_speed, 3)),
     ...row("Turnover", `${fmtFixed((e.turnover ?? NaN) * 1000, 2)} ‰`),
     ...row("Mean energy", fmtFixed(r?.mean_energy ?? NaN, 2)),
+    ...row("Genome diversity", Number.isFinite(e.genome_diversity) ? `${fmtFixed(e.genome_diversity! * 100, 1)} %` : "–"),
+    ...row("Strains", Number.isFinite(e.strains) ? fmtFixed(e.strains!, e.strains! < 10 ? 1 : 0) : "–"),
     ...row("World", `${fmtInt(e.grid_size)}² · ${String(cfg.init_mode ?? "?")}`),
     ...row("Ran", `${fmtInt(e.tick)} ticks${r ? ` in ${fmtFixed(r.elapsed_ms / 1000, 1)} s` : ""}`),
     ...row("Oases", String(cfg.num_oases ?? "–")),

@@ -8,7 +8,8 @@
 use std::io::Write;
 
 use sim_core::{
-    CameraState, GpuContext, RenderConfig, SimConfig, SimEngine, SimRenderer, SimStats,
+    CameraState, GenomeSample, GenomeSampler, GpuContext, RenderConfig, SimConfig, SimEngine,
+    SimRenderer, SimStats,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -78,6 +79,8 @@ pub struct World {
     canvas: Option<Canvas>,
     camera: CameraState,
     render: RenderConfig,
+    /// Made on the first genome sample.
+    sampler: Option<GenomeSampler>,
 }
 
 struct Canvas {
@@ -143,15 +146,17 @@ impl World {
                 Some(Canvas { surface, config })
             }
         };
-        let (format, width, height) = canvas.as_ref().map_or(
-            (wgpu::TextureFormat::Rgba8Unorm, 1, 1),
-            |c| (c.config.format, c.config.width, c.config.height),
-        );
+        let (format, width, height) = canvas
+            .as_ref()
+            .map_or((wgpu::TextureFormat::Rgba8Unorm, 1, 1), |c| {
+                (c.config.format, c.config.width, c.config.height)
+            });
         let camera = CameraState::centered(cfg.grid_size);
         let engine =
             SimEngine::new(gpu.device.clone(), gpu.queue.clone(), cfg).map_err(js_error)?;
-        let renderer = SimRenderer::new(gpu.device.clone(), gpu.queue.clone(), format, width, height)
-            .map_err(js_error)?;
+        let renderer =
+            SimRenderer::new(gpu.device.clone(), gpu.queue.clone(), format, width, height)
+                .map_err(js_error)?;
         Ok(World {
             gpu,
             engine,
@@ -159,6 +164,7 @@ impl World {
             canvas,
             camera,
             render: RenderConfig::default(),
+            sampler: None,
         })
     }
 
@@ -297,10 +303,64 @@ impl World {
         })
     }
 
+    /// Resolves to the genomes of about `count` random live cells of the last queued tick:
+    /// `{ words, live, slots, x, y, lineage, color, genomes }`, with one entry per cell in the
+    /// typed arrays and `words` packed int8 weight words per cell in `genomes`, ordered by slot.
+    pub fn genomes(&mut self, count: u32, seed: u32) -> Result<js_sys::Promise, JsError> {
+        if self.sampler.is_none() {
+            let sampler = GenomeSampler::new(self.gpu.device.clone(), self.gpu.queue.clone())
+                .map_err(js_error)?;
+            self.sampler = Some(sampler);
+        }
+        let sampler = self.sampler.as_mut().expect("made above");
+        let readback = sampler.start(&self.engine, count, seed).map_err(js_error)?;
+        let words = self.engine.rnn_shape().weight_words();
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let bytes = readback
+                .bytes()
+                .await
+                .map_err(|e| JsValue::from(js_error(e)))?;
+            let sample = GenomeSample::from_bytes(&bytes, words, count as usize)
+                .map_err(|e| JsValue::from(js_error(e)))?;
+            Ok(sample_object(&sample)?.into())
+        }))
+    }
+
     /// The browser's GPU adapter and its limits, as JSON.
     pub fn adapter(&self) -> Result<String, JsError> {
         serde_json::to_string(&self.gpu.info).map_err(js_error)
     }
+}
+
+fn sample_object(sample: &GenomeSample) -> Result<js_sys::Object, JsValue> {
+    let cells = &sample.cells;
+    let u32s = |f: fn(&sim_core::SampledCell) -> u32| -> JsValue {
+        js_sys::Uint32Array::from(cells.iter().map(f).collect::<Vec<_>>().as_slice()).into()
+    };
+    let f32s = |f: fn(&sim_core::SampledCell) -> f32| -> JsValue {
+        js_sys::Float32Array::from(cells.iter().map(f).collect::<Vec<_>>().as_slice()).into()
+    };
+    let genomes: Vec<u32> = cells
+        .iter()
+        .flat_map(|c| c.genome.iter().copied())
+        .collect();
+    let object = js_sys::Object::new();
+    for (key, value) in [
+        ("words", JsValue::from(sample.words)),
+        ("live", JsValue::from(sample.live_count)),
+        ("slots", u32s(|c| c.slot)),
+        ("x", f32s(|c| c.pos[0])),
+        ("y", f32s(|c| c.pos[1])),
+        ("lineage", u32s(|c| c.lineage_id)),
+        ("color", u32s(|c| c.flags_color & 0x00ff_ffff)),
+        (
+            "genomes",
+            js_sys::Uint32Array::from(genomes.as_slice()).into(),
+        ),
+    ] {
+        js_sys::Reflect::set(&object, &key.into(), &value)?;
+    }
+    Ok(object)
 }
 
 fn stats_json(tick: u32, s: &SimStats) -> String {

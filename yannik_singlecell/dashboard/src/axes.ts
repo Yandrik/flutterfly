@@ -8,6 +8,8 @@ export type AxisKey =
   | "live_count"
   | "mean_speed"
   | "turnover"
+  | "genome_diversity"
+  | "strains"
   | "field_gini"
   | "lifeform_score"
   | "butterfly_score"
@@ -31,6 +33,8 @@ export const AXES: Record<AxisKey, AxisSpec> = {
   live_count: { key: "live_count", label: "Live cells", log: true, format: fmtCompact },
   mean_speed: { key: "mean_speed", label: "Mean speed", format: (v) => fmtFixed(v, 3) },
   turnover: { key: "turnover", label: "Turnover ‰", browserOnly: true, format: (v) => fmtFixed(v * 1000, 2) },
+  genome_diversity: { key: "genome_diversity", label: "Genome diversity %", browserOnly: true, format: (v) => fmtFixed(v * 100, 1) },
+  strains: { key: "strains", label: "Strains", log: true, browserOnly: true, format: (v) => fmtFixed(v, v < 10 ? 1 : 0) },
   field_gini: { key: "field_gini", label: "Density Gini", format: (v) => fmtFixed(v, 2) },
   lifeform_score: { key: "lifeform_score", label: "Lifeform", format: (v) => fmtFixed(v, 2) },
   butterfly_score: { key: "butterfly_score", label: "Butterfly", format: (v) => fmtFixed(v, 2) },

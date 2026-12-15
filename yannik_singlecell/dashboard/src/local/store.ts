@@ -20,6 +20,10 @@ export interface TrialResult {
   tick: number;
   extinct: boolean;
   elapsed_ms: number;
+  /** Mean share of weights that differ between two cells at the end (missing in older entries). */
+  genome_diversity?: number;
+  /** Effective number of strains at the end, at most the cells sampled. */
+  strains?: number;
 }
 
 /** A world in the browser's archive. */
@@ -155,6 +159,8 @@ export function newEntry(
     field_gini: NaN,
     mean_speed: result.mean_speed,
     turnover: result.turnover,
+    genome_diversity: result.genome_diversity ?? NaN,
+    strains: result.strains ?? NaN,
     roi_count: 0,
     best_roi: null,
     thumb_url: null,

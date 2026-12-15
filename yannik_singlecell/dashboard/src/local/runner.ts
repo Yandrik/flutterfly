@@ -2,6 +2,7 @@
  * Runs trials in the background: one world without a canvas, started again for every trial on
  * the same GPU device, measured over the second half of its run and pictured at the end.
  */
+import { TRIAL_SAMPLE, TRIAL_THRESHOLD, analyse, type GenomeSample } from "./genomes";
 import { simConfig, type SimConfig } from "./space";
 import { newEntry, saveEntry, type LocalEntry, type TrialResult } from "./store";
 import { createWorld, type AdapterInfo, type TickStats, type World } from "./world";
@@ -135,7 +136,15 @@ export class Runner {
     const last = samples.at(-1);
     const extinct = !last || last.live_count === 0;
     const mean = (f: (s: TickStats) => number) => samples.reduce((sum, s) => sum + f(s), 0) / Math.max(1, samples.length);
+    // Genomes at the end of the run; the seed is the world's, so a replay samples the same cells.
+    let genomes: { genome_diversity?: number; strains?: number } = {};
+    if (!extinct) {
+      const sample = (await w.genomes(TRIAL_SAMPLE, Number(json.seed ?? 0) >>> 0)) as GenomeSample;
+      const d = analyse(sample, TRIAL_THRESHOLD);
+      if (d.n > 1) genomes = { genome_diversity: d.meanDistance, strains: Math.min(d.effective, d.n) };
+    }
     return {
+      ...genomes,
       live_count: Math.round(mean((s) => s.live_count)),
       mean_speed: mean((s) => s.mean_speed),
       turnover: mean((s) => (s.births + s.deaths) / Math.max(1, s.live_count)),

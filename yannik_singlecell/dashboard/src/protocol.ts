@@ -173,6 +173,10 @@ export interface ArchiveEntry {
   mean_speed: number;
   /** Births and deaths per live cell and tick, averaged over the run's second half. Recorded only by the browser so far. */
   turnover?: number;
+  /** Mean share of network weights that differ between two live cells at the end. Browser only so far. */
+  genome_diversity?: number;
+  /** Effective number of genome strains at the end. Browser only so far. */
+  strains?: number;
   roi_count: number;
   best_roi: ArchiveRoiSummary | null;
   thumb_url: string | null;
