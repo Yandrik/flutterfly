@@ -1,0 +1,7 @@
+test_pure_exploration_and_explicit_persistence (__main__.ManagerTest.test_pure_exploration_and_explicit_persistence) ... ok
+test_latest_only_long_poll (__main__.ManagerTest.test_latest_only_long_poll) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 4.203s
+
+OK

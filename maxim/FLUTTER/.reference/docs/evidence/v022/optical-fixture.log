@@ -1,0 +1,7 @@
+Browser console: Canvas2D: Multiple readback operations using getImageData are faster with the willReadFrequently attribute set to true. See: https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-will-read-frequently
+CPU optical fixture: {'kind': 'Canvas · optical fallback', 'left': [255, 25, 51, 255], 'right': [25, 255, 178, 255], 'seam': [68, 7, 14, 112], 'empty': [0, 0, 0, 0]}
+Faint seams fixture: {'point': [255, 25, 51, 191], 'gap': [0, 0, 0, 0], 'seam': [128, 191, 191, 8], 'empty': [0, 0, 0, 0]}
+Biological fixture: {'small': [255, 33, 58, 31], 'large': [26, 255, 179, 255], 'halo': [255, 28, 28, 9], 'seam': [128, 191, 191, 8], 'empty': [0, 0, 0, 0]}
+Available renderer: Canvas · optical fallback
+Optical geometry passed.
+Configuration UI smoke passed.

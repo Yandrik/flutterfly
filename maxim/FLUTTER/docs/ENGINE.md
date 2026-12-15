@@ -1,6 +1,6 @@
 # Architecture
 
-FLUTTER v0.40 is one Rust/wgpu simulation engine, a Python standard-library manager, and a browser observatory. The package is a local research application, not the Flutter UI toolkit. There is no alternate user-facing simulator.
+FLUTTER v0.44 is one Rust/wgpu simulation engine, a Python standard-library manager, and a browser observatory. The package is a local research application, not the Flutter UI toolkit. There is no alternate user-facing simulator.
 
 ## Runtime flow
 

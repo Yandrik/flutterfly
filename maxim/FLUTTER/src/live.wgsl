@@ -1,4 +1,5 @@
-// Read-only projection of the configured cell ABI. 20 words per slot.
+// Read-only projection of the configured cell ABI. Word 11 remains reserved in FLV so that
+// legacy observations and the live projection validator keep their established layout.
 const LIVE_WORDS: u32 = 20u;
 const ID_OFFSET: u32 = 12u;
 const CELL_STRIDE_WORDS: u32 = 98u;

@@ -1,0 +1,17 @@
+{
+  "baseline": "FLUTTER_v0.39_Corrective_Review.zip",
+  "changed": [
+    "README.md",
+    "src/telemetry.rs",
+    "src/field_view.rs",
+    "src/seam_probe.rs"
+  ],
+  "added": [
+    "docs/NATIVE_TEST_HOTFIX_v0391.md",
+    "docs/evidence/v0391/windows-v039-tests.txt"
+  ],
+  "production_sources_unchanged": true,
+  "native_execution": "pending",
+  "targeted_portable": "15 passed",
+  "full_portable": "timeout"
+}

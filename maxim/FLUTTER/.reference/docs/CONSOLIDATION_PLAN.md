@@ -1,0 +1,34 @@
+> Historical baseline documentation. For the 0.22 single-core source candidate and its separate validation status, see [UNIFIED_CONSOLIDATION.md](UNIFIED_CONSOLIDATION.md).
+
+# Consolidation plan and current contracts
+
+## One application, two numerical models
+
+The Windows starter builds the F executable and a small Rust adapter. The Python manager owns stop, pause acknowledgments, session directories, the authenticated latest-frame stream and one viewer. No peer web server or dashboard runs. Select the model first. The evolutionary editor owns its schema, environment shuffle, allocation, intervention, checkpoints and Universe. Developmental mode exposes a native fixture selector, seed, absolute end tick, sample cadence, optional genome and .flf continuation. Parameter changes take effect on Start. The native adapter uses its own hardware index zero. A deployment with multiple physical GPUs needs an explicit cross-version device mapping.
+
+The source boundary is `tools/prepare_reference.py` and `reference/Cargo.toml`. The peer workspace declares MIT. Build inputs come from immutable Git blobs at cb3da3b3f79be24d49d949da92ba81cbe825b712 under ignored target storage. No vendored peer source or upstream edits. Upstream diff is empty for Reference. The static-traits study reloads a disposable shader variant only. The launcher requires the pinned Git object and Cargo dependencies for this backend. Use a full checkout. A standalone FLUTTER directory can still build the evolutionary path.
+
+`tools/config.py` supplies numeric F settings. `tools/launch.py` validates cross-field constraints for manager and search, and Rust validates the CLI. Optional genome and spatial seeds fall back to the original seed streams. `tools/developmental.py` limits the UI to three known native JSONs. The bridge resolves automatic fan-in before comparing checkpoint configuration. WorldGenome remains native H16 dense v1 with 1208 floats. Never pad or reinterpret weights. Effective config, GPU, shader and genome identity accompany each run. Two model validators remain. A generated unified editor and generalized user-defined D configs are outstanding.
+
+## Genome ownership and interventions
+
+F `genome_groups=0` keeps private slots. With K positive and `controller_mode=1`, the bank owns K complete FP32 records per world. K must be 1 through 64 and cannot exceed founders. The physical order is input matrix, recurrent matrix, hidden bias, output matrix, output bias and four traits. Default assignment uses slot modulo K over seeded spatial draws. First remainder cohorts receive one extra cell. Optional integer percentages use largest remainder with stable index ties and reject zero realized cohorts. For custom mixes the initial labels are shuffled by seeded hash. Label = rank × K + cohort. A live individual's identity is slot plus birth tick. The label identifies its founder lineage. The label modulo K identifies its original cohort. Its active bank index may differ after intervention.
+
+Bank mode forbids immigration. The otherwise inactive per-cell immigrant counter word stores the bank index, preserving H8 stride. Descendants inherit that index while counters for private worlds retain their historical semantics. No recycling of genome IDs, reference counts or garbage collector is needed. Extinct entries remain allocated until the session ends. Recurrent state, age, position, traits expressed through local responses and energy remain per cell. K positive with evolving inheritance uses private records and the historical cohort label convention, which conflates founder lineage and cohort for those runs.
+
+`target_mode` 0 selects a founding slot and 1 the highest-energy living cell. A position change affects that cell alone. A frozen individual weight edit allocates one scratch record per world for exact comparison, copies only the selected entry in B, then redirects that cell and its descendants. Scope 2 selects a zero-based cohort via slot, and 3 changes the entire B bank. Both require a bank and a weight change. A and C own separate buffers. No bank action runs during an ordinary birth. Read the full change list in the trace for bank edits. The current event model supports one intervention per run.
+
+## Checkpoints, viewer and search
+
+F saves committed A only. The FLCP01 envelope retains exact metadata, source ABI, adapter and shader validation. New metadata identifies model NPF-WGPU-15, bank layout, seed overrides and percentages. B scratch is never persisted in A. Older saves and archives require their original executable, sources and manager. No migration by silently defaulting state. Original source is at cb3da3b3 and historical fingerprints remain in the docs. Cross-machine or cross-line-ending identity is not guaranteed. D uses .flf v4 with state-hash verification and checks for matching shader, device name and resolved configuration. The manager offers saved native sessions separately from .flcp.
+
+The D bridge maps sampled positions, IDs, velocities, fine fields and packed hidden states into the same analytical viewer. Cell ID occupies the viewer identity field. Hidden values use thousandths for display and point energy uses a 1024 scale with native energy retained. Native births and deaths are instantaneous. Actions and generation are unavailable. F browser microscopy remains an approximation. Native downloads and JSON projection are synchronous and may cost substantial bandwidth at 512. High-rate packed playback remains specific to F. Neither renderer feeds physics.
+
+Universe proposals can vary the genome seed alone, or genome and ecology while keeping simulation and spatial seeds fixed. Existing broad and focused searches retain their seed policies. Resume verifies the manifest and replays proposals. Exact world continuation uses retained checkpoints. Candidate config load is a fresh start. Raw results retain failures. F search still lacks automatic bounded retention, adaptive continuation, full ROI validation and a D backend. Keep exploratory scores outside physics.
+
+## Next gates
+
+1. Measure raw per-tick nutrient budgets and matched injection, signed impulses, scale transfer, refusal rates, control shuffles and communication removal. Separate fixed affinity from density feedback in D. No universal chemistry or pressure change follows from these runs.
+2. Verify persistent roles and flux against matched occupancy, registered toroidal trajectories, passive hotspots and disturbance shams. Include longer private evolutionary studies and native ROI validation.
+3. Add D to Universe and matched counterfactual forks only after device-specific replay tests. Add a bank-file UI for F and unify schema ownership. Retain old artifacts with the compatible version.
+4. Profile live projection, scan cost, VRAM and sustained throughput separately on each available GPU. Test AMD and multiple workers on real hardware. No pooled VRAM or cross-vendor replay claim.

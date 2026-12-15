@@ -92,6 +92,60 @@ from config import SCHEMA, DEFAULT, TEMPLATE, REFERENCE_TEMPLATE, PRESETS, ACTIV
 
 from environments import catalog
 
+# Native GPU observation is selected per run (manager options provide defaults). It is a presentation
+# backend only: enabling it must not alter simulation configuration or checkpoint provenance.
+NATIVE = {'enabled':False,'width':1080,'height':1080,'fps':25,'color':0,'neural_gain':10.0,'format':'jpeg','quality':95,'supersample':False}
+
+def default_native_presentation(grid, worlds):
+    return {'backend':'native' if NATIVE['enabled'] else 'legacy','width':NATIVE['width'],'height':NATIVE['height'],
+            'fps':NATIVE['fps'],'color_mode':NATIVE['color'],'neural_gain':NATIVE['neural_gain'],'format':NATIVE['format'],'quality':NATIVE['quality'],
+            'camera':[grid/2,grid/2,1.0],'optics':[.68,1.8,.85],
+            'optical_style':'flutter','edge_mode':0,'core_scale':2.0,'halo_radius':2.0,'edge_fade':.18,'max_border_radius':2.5,
+            'contours':[{'enabled':False,'channels':[0,1,2,15]} for _ in range(worlds)],'contours_fixed':False}
+
+def validate_native_presentation(raw, grid, worlds):
+    value=default_native_presentation(grid,worlds)
+    if raw is not None:
+        if not isinstance(raw,dict) or set(raw)-set(value):raise ValueError('Invalid native presentation settings')
+        value.update(raw)
+    if value['backend'] not in ('native','legacy'):raise ValueError('Invalid rendering backend')
+    if value['backend']=='native' and not NATIVE['enabled']:raise ValueError('Native GPU rendering is disabled in this launcher')
+    for key,low,high in (('width',1,4096),('height',1,4096),('fps',1,60),('quality',1,100),('color_mode',0,8)):
+        item=value[key]
+        if type(item) is not int or not low<=item<=high:raise ValueError(f'Invalid native {key}')
+    if type(value['neural_gain']) not in (int,float) or not math.isfinite(value['neural_gain']) or not 1<=value['neural_gain']<=20:raise ValueError('Invalid native neural gain')
+    value['neural_gain']=float(value['neural_gain'])
+    if value['width']*value['height']*4>128*1024*1024:raise ValueError('Native resolution exceeds 128 MiB per frame')
+    if value['format'] not in ('rgba','jpeg'):raise ValueError('Native format must be rgba or jpeg')
+    if type(value['contours_fixed']) is not bool:raise ValueError('Invalid native fixed contour setting')
+    camera=value['camera'];optics=value['optics']
+    if not isinstance(camera,list) or len(camera)!=3 or any(type(x) not in (int,float) or not math.isfinite(x) for x in camera) or not .5<=camera[2]<=250:raise ValueError('Invalid native camera')
+    if not isinstance(optics,list) or len(optics)!=3 or any(type(x) not in (int,float) or not math.isfinite(x) for x in optics) or not 0<=optics[0]<=1 or not .05<=optics[1]<=8 or not 0<=optics[2]<=4:raise ValueError('Invalid native optics')
+    if value['optical_style'] not in ('flutter','peer'):raise ValueError('Invalid optical style')
+    if type(value['edge_mode']) is not int or not 0<=value['edge_mode']<=3:raise ValueError('Invalid edge response')
+    for key,low,high in (('core_scale',.5,2),('halo_radius',.2,2),('edge_fade',0,1),('max_border_radius',.5,8)):
+        item=value[key]
+        if type(item) not in (int,float) or not math.isfinite(item) or not low<=item<=high:raise ValueError(f'Invalid native {key}')
+    contours=value['contours']
+    if not isinstance(contours,list) or len(contours)!=worlds:raise ValueError('Native contours must have one entry per world')
+    for item in contours:
+        if not isinstance(item,dict) or set(item)!={'enabled','channels'} or type(item['enabled']) is not bool or not isinstance(item['channels'],list) or len(item['channels'])!=4 or any(type(ch) is not int or not 0<=ch<=16 for ch in item['channels']):raise ValueError('Invalid native contour settings')
+    return value
+
+def native_engine_args(run,presentation):
+    if not NATIVE['enabled'] or presentation['backend']!='native':return []
+    args=['--native-observation','--native-run-id',run,'--native-width',str(presentation['width']),'--native-height',str(presentation['height']),
+          '--native-fps',str(presentation['fps']),'--native-color',str(presentation['color_mode']),
+          '--native-neural-gain',str(presentation['neural_gain']),'--native-format',presentation['format'],'--native-quality',str(presentation['quality'])]
+    if NATIVE['supersample']:args.append('--native-supersample')
+    return args
+
+def native_control_packet(run,sequence,presentation):
+    return {'run':run,'sequence':sequence,'camera':presentation['camera'],'color_mode':presentation['color_mode'],
+            'neural_gain':presentation['neural_gain'],'optics':presentation['optics'],'contours':presentation['contours'],'fps':presentation['fps'],
+            'width':presentation['width'],'height':presentation['height'],'format':presentation['format'],'quality':presentation['quality'],'contours_fixed':presentation['contours_fixed'],
+            **{key:presentation[key] for key in ('optical_style','edge_mode','core_scale','halo_radius','edge_fade','max_border_radius')}}
+
 def validate(raw, found):
     if not isinstance(raw,dict) or set(raw)-set(DEFAULT)-{'cohort_percent','genome_seed','spatial_seed'}: raise ValueError('Unknown configuration field')
     c=DEFAULT|raw
@@ -159,7 +213,7 @@ class FrameStream:
         self.listener=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
         self.listener.bind(('127.0.0.1',0));self.listener.listen(1);self.listener.settimeout(.2)
         self.port=self.listener.getsockname()[1];self.token=secrets.token_hex(32)
-        self.closed=threading.Event();self.lock=threading.Condition();self.finished=False;self.frames={};self.counter=0;self.received_counts={1:0,2:0,3:0,4:0};self.received_bytes={1:0,2:0,3:0,4:0};self.conn=None;self.error=None
+        self.closed=threading.Event();self.lock=threading.Condition();self.finished=False;self.frames={};self.native_frames={};self.native_received={};self.counter=0;self.received_counts={1:0,2:0,3:0,4:0,6:0};self.received_bytes={1:0,2:0,3:0,4:0,6:0};self.conn=None;self.error=None
         self.thread=threading.Thread(target=self.receive,daemon=True);self.thread.start()
     @staticmethod
     def exact(conn,n):
@@ -182,25 +236,54 @@ class FrameStream:
                 conn.settimeout(None)
                 while not self.closed.is_set():
                     kind,n=struct.unpack('<BI',self.exact(conn,5))
-                    if kind not in (1,2,3,4) or not 0<n<=({3:65536,4:24+3*17*128*128*4}.get(kind,512*1024*1024)):raise ValueError('Invalid frame header')
+                    if kind not in (1,2,3,4,6) or not 0<n<=({3:65536,4:24+3*17*128*128*4,6:128*1024*1024}.get(kind,512*1024*1024)):raise ValueError('Invalid frame header')
                     data=self.exact(conn,n)
+                    world=None
+                    if kind==6:
+                        world=self.validate_native_frame(data)
                     with self.lock:
-                        self.counter+=1;self.frames[kind]=(str(self.counter),data);self.received_counts[kind]+=1;self.received_bytes[kind]+=n;self.lock.notify_all()
+                        self.counter+=1;entry=(str(self.counter),data)
+                        if kind==6:self.native_frames[world]=entry;self.native_received[world]=time.monotonic()
+                        else:self.frames[kind]=entry
+                        self.received_counts[kind]+=1;self.received_bytes[kind]+=n;self.lock.notify_all()
         except EOFError:pass
         except (OSError,ValueError) as e:
             if not self.closed.is_set():self.error=str(e)
         finally:
             self.listener.close()
             with self.lock:self.finished=True;self.lock.notify_all()
-    def get(self,kind):
-        with self.lock:return self.frames.get(kind,(None,None))
+    @staticmethod
+    def validate_native_frame(data):
+        if len(data)<46 or data[:4]!=b'FLN2':raise ValueError('Invalid native frame header')
+        width,height=struct.unpack_from('<HH',data,16)
+        fmt,quality=data[20],data[21]
+        if not 1<=width<=4096 or not 1<=height<=4096 or fmt not in (0,1) or not 1<=quality<=100:
+            raise ValueError('Invalid native frame metadata')
+        payload_len=len(data)-46
+        if fmt==0 and payload_len!=width*height*4:raise ValueError('Invalid native RGBA payload length')
+        if fmt==1 and (payload_len<4 or data[46:48]!=b'\xff\xd8' or data[-2:]!=b'\xff\xd9'):
+            raise ValueError('Invalid native JPEG payload')
+        world=struct.unpack_from('<I',data,42)[0]
+        if world>2:raise ValueError('Invalid native world index')
+        return world
+    def get(self,kind,world=None):
+        with self.lock:
+            return self.native_frames.get(world,(None,None)) if kind==6 else self.frames.get(kind,(None,None))
+    def has_native_frame(self):
+        with self.lock:return bool(self.native_frames)
+    def native_queue_age_ms(self,world):
+        with self.lock:
+            received=self.native_received.get(world)
+            return max(0.0,(time.monotonic()-received)*1000) if received is not None else 0.0
     def stats(self):
         with self.lock:return {"counts":dict(self.received_counts),"payload_bytes":dict(self.received_bytes)}
-    def newer(self,kind,after,timeout=.25):
+    def newer(self,kind,after,timeout=.25,world=None):
         # Bounded latest-only long poll. No unbounded queue or frame copies.
         with self.lock:
-            self.lock.wait_for(lambda:self.finished or self.closed.is_set() or (kind in self.frames and self.frames[kind][0]!=after),timeout)
-            return self.frames.get(kind,(None,None))
+            def current():
+                return self.native_frames.get(world) if kind==6 else self.frames.get(kind)
+            self.lock.wait_for(lambda:self.finished or self.closed.is_set() or (current() is not None and current()[0]!=after),timeout)
+            return current() or (None,None)
     def close(self):
         # Drain final frames on normal producer exit; interrupt only if needed.
         self.thread.join(3 if self.conn else .5);self.closed.set()
@@ -214,6 +297,7 @@ class Manager:
         self.engine=engine;self.found=found;self.initial=initial;self.root=root
         self.lock=threading.RLock();self.command=threading.Lock();self.thread=None;self.cancel=None
         self.validated=set();self.token=secrets.token_urlsafe(32)
+        self.native_viewer_run=None;self.native_viewers={}
         self.state={'phase':'idle','message':'Ready. Start shared development or edit settings.','run':None,'config':None,'selection':None}
         self.out=None;self.log=None;self.stream=None;self.temp_run=None;self.memory_log=bytearray();self.recovery=None
         self.universe_thread=None;self.universe_cancel=None;self.universe_folder=None
@@ -224,6 +308,12 @@ class Manager:
     def status(self):
         with self.lock:
             d=self.state.copy(); out=self.out; log=self.log; stream=self.stream
+        if out and d.get('native_observation'):
+            try:backend=(out/'native.backend').read_text(encoding='ascii').strip()
+            except OSError:backend=None
+            if backend=='legacy':
+                d['native_observation']=False;d['native_fallback']=True
+                d['native_presentation']=dict(d.get('native_presentation') or {},backend='legacy')
         tag,data=stream.get(1) if stream else (None,None)
         d['frame_version']=tag;d['frame_bytes']=len(data) if data is not None else 0
         if d['frame_version'] is None:
@@ -283,6 +373,77 @@ class Manager:
                         time.sleep(.02)
                 self.state['view_mode']=mode
         return self.status()
+    def set_native_control(self,raw):
+        allowed={'run','camera','color_mode','neural_gain','optics','contours','fps','width','height','format','quality','contours_fixed','optical_style','edge_mode','core_scale','halo_radius','edge_fade','max_border_radius'}
+        if not isinstance(raw,dict) or set(raw)-allowed:raise ValueError('Invalid native presentation control')
+        run=raw.get('run')
+        with self.command:
+            with self.lock:
+                if not self.out or run!=self.state['run']:raise ValueError('Run changed')
+                if not self.state.get('native_observation'):raise ValueError('Native observation is not active')
+                if self.state['phase'] not in ('starting','validating','running','paused','pausing','resuming'):raise ValueError('No active run')
+                previous=self.state['native_presentation'];merged=previous.copy()
+                merged.update({k:v for k,v in raw.items() if k!='run'})
+                worlds=len(previous['contours'])
+                merged=validate_native_presentation(merged,self.state['config']['grid'],worlds)
+                sequence=self.state.get('native_control_sequence',0)+1
+                packet=native_control_packet(run,sequence,merged)
+                dest=self.out/'native.control';tmp=self.out/'native.control.tmp'
+                tmp.write_text(json.dumps(packet,separators=(',',':'),allow_nan=False),encoding='utf-8')
+                os.replace(tmp,dest)
+                self.state['native_presentation']=merged;self.state['native_control_sequence']=sequence
+        return {'run':run,'sequence':sequence,'accepted':True}
+    def request_native_pick(self,raw):
+        if not isinstance(raw,dict) or set(raw)!={'run','value'}:raise ValueError('Invalid native pick request')
+        value=raw['value']
+        if not isinstance(value,str) or len(value)>96:raise ValueError('Invalid native pick coordinates')
+        parts=value.split()
+        if len(parts)!=4 or any(not item.isascii() or not item.isdigit() for item in parts):raise ValueError('Expected world x y frame-sequence')
+        world,x,y,frame_sequence=map(int,parts)
+        with self.command:
+            with self.lock:
+                run=raw['run'];out=self.out;state=self.state
+                if not out or run!=state['run']:raise ValueError('Run changed')
+                if not state.get('native_observation'):raise ValueError('Native observation is not active')
+                if state['phase'] not in ('starting','validating','running','paused','pausing','resuming'):raise ValueError('No active run')
+                presentation=state['native_presentation']
+                if world>=len(presentation['contours']) or x>=presentation['width'] or y>=presentation['height'] or frame_sequence>0xffffffff:raise ValueError('Pick is outside the current native frame')
+                command=out/'native.pick'
+                if command.exists():raise ValueError('A native pick is still being processed')
+                request_id=state.get('native_pick_sequence',0)+1
+                tmp=out/'native.pick.tmp';tmp.write_text(f'{request_id} {world} {x} {y} {frame_sequence}',encoding='ascii');os.replace(tmp,command)
+                state['native_pick_sequence']=request_id
+        return {'run':run,'request_id':request_id,'accepted':True}
+    def set_native_viewer(self,raw):
+        if not isinstance(raw,dict) or set(raw)!={'run','viewer','active'}:raise ValueError('Invalid native viewer lease')
+        run=raw['run'];viewer=raw['viewer'];active=raw['active']
+        if not isinstance(viewer,str) or not re.fullmatch(r'[a-f0-9]{32}',viewer) or type(active) is not bool:
+            raise ValueError('Invalid native viewer lease')
+        with self.lock:
+            if not self.out or run!=self.state['run']:raise ValueError('Run changed')
+            if not self.state.get('native_observation'):raise ValueError('Native observation is not active')
+            if self.state['phase'] not in ('starting','validating','running','paused','pausing','resuming'):
+                raise ValueError('No active run')
+            if self.native_viewer_run!=run:
+                self.native_viewer_run=run;self.native_viewers.clear()
+            now=time.monotonic();cutoff=now-5.0
+            self.native_viewers={key:seen for key,seen in self.native_viewers.items() if seen>=cutoff}
+            if active:
+                if viewer not in self.native_viewers and len(self.native_viewers)>=32:
+                    raise ValueError('Too many native viewers')
+                self.native_viewers[viewer]=now
+            else:self.native_viewers.pop(viewer,None)
+            path=self.out/'native.viewer'
+            if self.native_viewers:
+                now_ms=int(time.time()*1000)
+                payload={'run':run,'updated_ms':now_ms,
+                         'viewers':[{'id':key,'updated_ms':now_ms-max(0,int((now-seen)*1000))}
+                                    for key,seen in self.native_viewers.items()]}
+                tmp=path.with_suffix('.viewer.tmp')
+                tmp.write_text(json.dumps(payload,separators=(',',':')),encoding='utf-8')
+                os.replace(tmp,path)
+            else:path.unlink(missing_ok=True)
+            return {'run':run,'active':active,'viewers':len(self.native_viewers)}
     def set_field_mask(self,run,mask,simulation=False):
         limit=0x1ffff
         if type(mask) is not int or not 0<=mask<=limit:raise ValueError('Invalid field mask')
@@ -501,8 +662,10 @@ class Manager:
         if type(gpu_profile) is not bool:raise ValueError('gpu_profile must be boolean')
         resume_id=raw.get('resume_checkpoint')
         if type(save_checkpoint) is not bool:raise ValueError('save_checkpoint must be boolean')
-        config={k:v for k,v in raw.items() if k not in ('save_checkpoint','resume_checkpoint','gpu_profile','analysis_policy','profile_start_tick','save_diagnostics','view_mode')}
+        config={k:v for k,v in raw.items() if k not in ('save_checkpoint','resume_checkpoint','gpu_profile','analysis_policy','profile_start_tick','save_diagnostics','view_mode','native_presentation')}
         c,ids=validate(config,self.found)
+        native_presentation=validate_native_presentation(raw.get('native_presentation'),c['grid'],1 if c['experiment_mode']==1 else 3)
+        native_enabled=native_presentation['backend']=='native'
         if analysis_policy=='manual' and (c['experiment_mode']!=1 or c['record_snapshots']):analysis_policy='auto'
         analysis_min_ms=0 if c['record_snapshots'] else {'manual':2000,'auto':2000 if c['experiment_mode']==1 else 750,'detailed':750,'balanced':2000,'sparse':5000}[analysis_policy]
         diagnostics=save_diagnostics or gpu_profile
@@ -524,14 +687,18 @@ class Manager:
                 self.temp_run=tempfile.TemporaryDirectory(prefix='flutter-run-');folder=Path(self.temp_run.name)
             out=folder/'out';out.mkdir()
             (out/'view.settings').write_text('%d %d'%view_settings,encoding='ascii')
+            if native_enabled:
+                (out/'native.control').write_text(json.dumps(native_control_packet(run,1,native_presentation),separators=(',',':'),allow_nan=False),encoding='utf-8')
+            if persistent:(folder/'presentation.json').write_text(json.dumps(native_presentation,indent=2),encoding='utf-8')
             if persistent:(folder/'config.json').write_text(json.dumps(c|{'resolved_adapters':ids},indent=2),encoding='utf-8')
             recovery={'save_checkpoint':save_checkpoint,'resume_checkpoint':resume_id,
                       'resume_tick':resume_tick,'gpu_profile':gpu_profile,'profile_start_tick':profile_start_tick,'analysis_policy':analysis_policy,'analysis_min_ms':analysis_min_ms,'save_diagnostics':diagnostics,'persistent':persistent}
             if persistent:(folder/'recovery.json').write_text(json.dumps(recovery,indent=2),encoding='utf-8')
             with self.lock:
-                self.out=out;self.log=None;self.stream=None;self.memory_log.clear();self.recovery=recovery;self.state={'phase':'starting','message':'Preparing experiment','run':run,'config':c,'selection':ids,'view_mode':view_mode,'gpu_profile':gpu_profile,'profile_start_tick':profile_start_tick,'analysis_policy':analysis_policy,'analysis_min_ms':analysis_min_ms,'save_diagnostics':diagnostics,'persistent':persistent,'live_field_control':c['experiment_mode']==1 and not c['record_snapshots'] and not save_checkpoint and resume_path is None,'field_mask':0x1ffff,'field_view_mask':0}
+                self.out=out;self.log=None;self.stream=None;self.memory_log.clear();self.recovery=recovery;self.state={'phase':'starting','message':'Preparing experiment','run':run,'config':c,'selection':ids,'view_mode':view_mode,'gpu_profile':gpu_profile,'profile_start_tick':profile_start_tick,'analysis_policy':analysis_policy,'analysis_min_ms':analysis_min_ms,'save_diagnostics':diagnostics,'persistent':persistent,'live_field_control':c['experiment_mode']==1 and not c['record_snapshots'] and not save_checkpoint and resume_path is None,'field_mask':0x1ffff,'field_view_mask':0,'native_observation':native_enabled,'native_presentation':native_presentation,'native_control_sequence':1 if native_enabled else 0,'native_pick_sequence':0}
+                self.native_viewer_run=run;self.native_viewers.clear()
             self.cancel=threading.Event()
-            self.thread=threading.Thread(target=self.worker,args=(c,ids,folder,out,self.cancel,resume_path,resume_tick,save_checkpoint,gpu_profile,analysis_min_ms,profile_start_tick,analysis_policy,diagnostics),daemon=True);self.thread.start()
+            self.thread=threading.Thread(target=self.worker,args=(c,ids,folder,out,self.cancel,resume_path,resume_tick,save_checkpoint,gpu_profile,analysis_min_ms,profile_start_tick,analysis_policy,diagnostics,run,native_presentation),daemon=True);self.thread.start()
         return self.status()
     def execute(self,args,log,cancel,on_frame=None,stream=None):
         # Archive logs only on explicit recording/profiling. Otherwise retain a bounded error tail.
@@ -565,13 +732,13 @@ class Manager:
                             except subprocess.TimeoutExpired:stop_process(proc)
                         else:stop_process(proc)
                         return None
-                    if on_frame and not announced and ((stream and stream.get(1)[0] is not None) or (on_frame/'latest.json').is_file()):
+                    if on_frame and not announced and ((stream and (stream.get(1)[0] is not None or (self.state.get('native_observation') and stream.has_native_frame()))) or (on_frame/'latest.json').is_file()):
                         self.update(phase='running',message='GPU simulation running');announced=True
                 return proc.returncode
             finally:
                 stop_process(proc)
                 if reader:reader.join(2)
-    def worker(self,c,ids,folder,out,cancel,resume_path=None,resume_tick=None,save_checkpoint=False,gpu_profile=False,analysis_min_ms=750,profile_start_tick=16,analysis_policy='auto',diagnostics=False):
+    def worker(self,c,ids,folder,out,cancel,resume_path=None,resume_tick=None,save_checkpoint=False,gpu_profile=False,analysis_min_ms=750,profile_start_tick=16,analysis_policy='auto',diagnostics=False,run=None,native_presentation=None):
         try:
             key=tuple(ids)
             # Validate actual ecological configuration as well as the adapter selection.
@@ -597,6 +764,7 @@ class Manager:
                 self.validated.add(key)
             self.update(phase='starting',message='Initializing neural cells')
             args=engine_args(self.engine,c,ids,out)
+            args+=native_engine_args(run,native_presentation)
             if gpu_profile:args+=['--gpu-profile','--profile-start-tick',str(profile_start_tick)]
             if c['controller_mode']==1 and c['genome_groups'] and (diagnostics or c['record_snapshots'] or save_checkpoint):
                 args+=['--bank-output',str(out/'bank.json')]
@@ -626,10 +794,11 @@ class Handler(BaseHTTPRequestHandler):
         hosts=(f'127.0.0.1:{self.server.server_port}',f'localhost:{self.server.server_port}')
         if self.server.server_port==80:hosts+=('127.0.0.1','localhost')
         return self.headers.get('Host','') in hosts
-    def reply(self,data,status=200,kind='application/json; charset=utf-8',etag=None):
+    def reply(self,data,status=200,kind='application/json; charset=utf-8',etag=None,headers=None):
         if isinstance(data,dict) or isinstance(data,list):data=json.dumps(data,allow_nan=False).encode()
         self.send_response(status);self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Cross-Origin-Resource-Policy','same-origin');
         if etag is not None:self.send_header('ETag',etag)
+        for name,value in (headers or {}).items():self.send_header(name,str(value))
         self.end_headers()
         try:self.wfile.write(data)
         except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):pass
@@ -637,10 +806,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local():return self.reply({'error':'Invalid host'},403)
         m=self.server.manager;u=urlsplit(self.path)
         if u.path in ('/','/index.html'):return self.reply((ROOT/'web'/'index.html').read_bytes(),kind='text/html; charset=utf-8')
-        assets={'/videos.js':('videos.js','text/javascript; charset=utf-8'),'/field-view.js':('field-view.js','text/javascript; charset=utf-8'),'/discovery.js':('discovery.js','text/javascript; charset=utf-8'),'/analysis-wire.js':('analysis-wire.js','text/javascript; charset=utf-8'),'/app.js':('app.js','text/javascript; charset=utf-8'),'/environments.js':('environments.js','text/javascript; charset=utf-8'),'/optics.js':('optics.js','text/javascript; charset=utf-8'),'/morphology.js':('morphology.js','text/javascript; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8')}
+        assets={'/videos.js':('videos.js','text/javascript; charset=utf-8'),'/field-view.js':('field-view.js','text/javascript; charset=utf-8'),'/discovery.js':('discovery.js','text/javascript; charset=utf-8'),'/analysis-wire.js':('analysis-wire.js','text/javascript; charset=utf-8'),'/app.js':('app.js','text/javascript; charset=utf-8'),'/environments.js':('environments.js','text/javascript; charset=utf-8'),'/optics.js':('optics.js','text/javascript; charset=utf-8'),'/morphology.js':('morphology.js','text/javascript; charset=utf-8'),'/native-protocol.js':('native-protocol.js','text/javascript; charset=utf-8'),'/native-runtime.js':('native-runtime.js','text/javascript; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8')}
         if u.path in assets:
             name,kind=assets[u.path];return self.reply((ROOT/'web'/name).read_bytes(),kind=kind)
-        if u.path=='/api/meta':return self.reply({'version':APP_VERSION,'environments':catalog(),'schema':{k:[v[0].__name__,*v[1:]] for k,v in SCHEMA.items()},'presets':[{'name':n,'description':d,'config':DEFAULT|p,'primary':i<len(ACTIVE_PRESETS)} for i,(n,d,p) in enumerate(PRESETS)],'initial':m.initial,'defaults':DEFAULT,'adapters':{i:v[2] for i,v in m.found.items()},'token':m.token,'architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4}})
+        if u.path=='/api/meta':return self.reply({'version':APP_VERSION,'environments':catalog(),'schema':{k:[v[0].__name__,*v[1:]] for k,v in SCHEMA.items()},'presets':[{'name':n,'description':d,'config':DEFAULT|p,'primary':i<len(ACTIVE_PRESETS)} for i,(n,d,p) in enumerate(PRESETS)],'initial':m.initial,'defaults':DEFAULT,'adapters':{i:v[2] for i,v in m.found.items()},'token':m.token,'native_available':NATIVE['enabled'],'architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4}})
         if u.path=='/api/videos':return self.reply(m.videos.status())
         if u.path.startswith('/api/videos/file/'):
             try:path=m.videos.path(u.path.split('/')[-1]);return self.video_file(path)
@@ -694,6 +863,44 @@ class Handler(BaseHTTPRequestHandler):
             tag,data=stream.newer(4,q.get('after',[''])[0]) if q.get('wait')==['1'] else stream.get(4)
             if data is None or q.get('after')==[tag]:return self.reply(b'',204,etag=tag)
             return self.reply(data,kind='application/octet-stream',etag=tag)
+        if u.path=='/api/native/control':
+            with m.lock:out=m.out;run=m.state['run'];enabled=m.state.get('native_observation',False)
+            q=parse_qs(u.query)
+            if not out or q.get('run')!=[run]:return self.reply({'error':'No current run'},404)
+            if not enabled:return self.reply({'error':'Native observation is not active'},409)
+            try:sequence=int(q.get('sequence',['-1'])[0])
+            except (ValueError,TypeError):return self.reply({'error':'Invalid control sequence'},400)
+            try:ack=json.loads((out/'native.control.ack').read_text(encoding='utf-8'))
+            except (OSError,ValueError,UnicodeError):return self.reply(b'',204)
+            if ack.get('run')!=run or ack.get('sequence')!=sequence:return self.reply(b'',204)
+            with m.lock:
+                if m.state['run']!=run:return self.reply({'error':'Run changed'},404)
+            return self.reply(ack)
+        if u.path=='/api/native/pick':
+            with m.lock:out=m.out;run=m.state['run'];enabled=m.state.get('native_observation',False)
+            q=parse_qs(u.query)
+            if not out or q.get('run')!=[run]:return self.reply({'error':'No current run'},404)
+            if not enabled:return self.reply({'error':'Native observation is not active'},409)
+            try:request_id=int(q.get('id',['-1'])[0]);ack=json.loads((out/'native.pick.ack').read_text(encoding='utf-8'))
+            except (ValueError,TypeError,OSError,UnicodeError):return self.reply(b'',204)
+            if ack.get('request_id')!=request_id:return self.reply(b'',204)
+            with m.lock:
+                if m.state['run']!=run:return self.reply({'error':'Run changed'},404)
+            return self.reply(ack)
+        if u.path=='/api/native':
+            with m.lock:out=m.out;run=m.state['run'];stream=m.stream
+            q=parse_qs(u.query)
+            if not out or q.get('run')!=[run]:return self.reply({'error':'No current run'},404)
+            if not m.state.get('native_observation',False):return self.reply(b'',204)
+            try:world=int(q.get('world',['0'])[0])
+            except (ValueError,TypeError):return self.reply({'error':'Invalid world'},400)
+            if world not in (0,1,2):return self.reply({'error':'Invalid world'},400)
+            if stream:
+                tag,data=stream.newer(6,q.get('after',[''])[0],world=world) if q.get('wait')==['1'] else stream.get(6,world)
+                with m.lock:
+                    if m.state['run']!=run or m.stream is not stream:return self.reply(b'',204)
+                if data is not None:return self.reply(b'',204,etag=tag) if q.get('after')==[tag] else self.reply(data,kind='application/octet-stream',etag=tag,headers={'X-Frame-Queue-Age-Ms':f'{stream.native_queue_age_ms(world):.3f}'})
+            return self.reply(b'',204)
         if u.path=='/api/live':
             with m.lock:out=m.out;run=m.state['run'];mode=m.state.get('view_mode','live');stream=m.stream
             q=parse_qs(u.query)
@@ -777,6 +984,15 @@ class Handler(BaseHTTPRequestHandler):
             if self.path=='/api/fields/view':return self.reply(m.set_field_mask(raw.get('run'),raw.get('mask')))
             if self.path=='/api/fields/control':return self.reply(m.set_field_mask(raw.get('run'),raw.get('mask'),True))
             if self.path=='/api/view':return self.reply(m.set_view(raw.get('mode'),raw.get('run')))
+            if u.path=='/api/native/pick':
+                try:return self.reply(m.request_native_pick(raw))
+                except ValueError as e:return self.reply({'error':str(e)},409 if str(e) in ('Run changed','A native pick is still being processed','Native observation is not active') else 400)
+            if u.path=='/api/native/control':
+                try:return self.reply(m.set_native_control(raw))
+                except ValueError as e:return self.reply({'error':str(e)},409 if str(e) in ('Run changed','No active run','Native observation is not active') else 400)
+            if u.path=='/api/native/viewer':
+                try:return self.reply(m.set_native_viewer(raw))
+                except ValueError as e:return self.reply({'error':str(e)},409 if str(e) in ('Run changed','No active run','Native observation is not active','Too many native viewers') else 400)
             if self.path=='/api/analysis':return self.reply(m.request_analysis(raw.get('run')))
             if self.path=='/api/start':return self.reply(m.start(raw))
             if self.path=='/api/pause':return self.reply(m.pause(True))
@@ -788,8 +1004,19 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--engine',type=Path,required=True);p.add_argument('--adapters',default='auto');p.add_argument('--perturb',default=None,choices=('weight','position','none'));p.add_argument('--port',type=int,default=8000);p.add_argument('--videos-dir',type=Path,default=ROOT/'videos');p.add_argument('--no-browser',action='store_true');p.add_argument('--auto-start',action='store_true');p.add_argument('--legacy-start',action='store_true');p.add_argument('--record-snapshots',action='store_true',default=None)
+    native_group=p.add_mutually_exclusive_group()
+    native_group.add_argument('--native-observation',dest='native_observation',action='store_true',help='Use FLUTTER native GPU observation backend')
+    native_group.add_argument('--legacy-observation',dest='native_observation',action='store_false',help='Use the browser renderer as a compatibility fallback')
+    p.set_defaults(native_observation=True)
+    p.add_argument('--native-width',type=int,default=1080);p.add_argument('--native-height',type=int,default=1080)
+    p.add_argument('--native-fps',type=int,default=25);p.add_argument('--native-color',type=int,default=0);p.add_argument('--native-neural-gain',type=float,default=10.0)
+    p.add_argument('--native-format',choices=('jpeg','rgba'),default='jpeg')
+    p.add_argument('--native-quality',type=int,default=95);p.add_argument('--native-supersample',action='store_true')
     for k,(typ,_,_,d,_) in SCHEMA.items():p.add_argument('--'+k.replace('_','-'),type=typ,default=None)
     a=p.parse_args();engine=str(a.engine.resolve(strict=True));root=ROOT/'runs';root.mkdir(exist_ok=True)
+    NATIVE.update({'enabled':a.native_observation,'width':a.native_width,'height':a.native_height,
+                   'fps':a.native_fps,'color':a.native_color,'neural_gain':a.native_neural_gain,'format':a.native_format,
+                   'quality':a.native_quality,'supersample':a.native_supersample})
     listing=subprocess.run([engine,'--list-adapters'],cwd=ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,encoding='utf-8',errors='replace')
     print(listing.stdout,flush=True)
     if listing.returncode:raise RuntimeError('GPU enumeration failed')

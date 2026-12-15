@@ -14,6 +14,8 @@ FOUND={0:('DiscreteGpu','Vulkan','0: Mock discrete Vulkan'),1:('DiscreteGpu','Vu
 
 def mock_engine():
     a=sys.argv[2:];a.remove('--verify-weights');record='--record-snapshots' in a
+    native='--native-observation' in a
+    if native:a.remove('--native-observation')
     if record:a.remove('--record-snapshots')
     profile='--gpu-profile' in a
     if profile:a.remove('--gpu-profile')
@@ -30,7 +32,7 @@ def mock_engine():
         w=dict(population=pop,total_energy=pop*2048,field_energy=4096,points=points,density=[0]*(n*n),resources=[800]*(n*n),reserve=[0]*(n*n),reserve_energy=0,signals=[[0]*(n*n) for _ in range(13)],generations=0,lineages=pop,births=0,deaths=0,mean_age=t,mean_generation=0,adapter='MOCK',state_hash='0')
         d=dict(model='MOCK',tick=t,grid=n,seed=int(c['--seed']),elapsed_seconds=1,wall_ticks_per_second=100,control_matches_twin=True,genomes_match_at_final=True,density_distance=0,resource_distance=0,intervention=dict(kind=c['--perturb'],slot=0,before=0,after=.001),worlds=[w|{'name':x} for x in ['A — control','B — perturbation','C — no-op twin']])
         payload=json.dumps(d).encode()
-        if sock:sock.sendall(struct.pack('<BI',1,len(payload))+payload)
+        if sock and not native:sock.sendall(struct.pack('<BI',1,len(payload))+payload)
         if not sock or record:
             tmp=out/'latest.tmp';tmp.write_bytes(payload);os.replace(tmp,out/'latest.json')
     def telemetry(t):
@@ -38,6 +40,10 @@ def mock_engine():
         worlds=[dict(population=pop,births=t,deaths=t,immigrants=0,total_energy=pop*2048,field_energy=4096,reserve_energy=0,corpse_units=0,mean_generation=0,mean_age=t)]*(1 if c.get('--experiment-mode')=='1' else 3)
         payload=json.dumps(dict(tick=t,worlds=worlds)).encode();sock.sendall(struct.pack('<BI',3,len(payload))+payload)
     frame(0);telemetry(0)
+    if sock and native:
+        packet=bytearray(50);packet[:4]=b'FLN2'
+        struct.pack_into('<IIIHHBBffffII',packet,4,1,0,0,1,1,0,85,float('nan'),0.1,0.2,0.3,0,0)
+        sock.sendall(struct.pack('<BI',6,len(packet))+packet)
     if ticks==launch.SMOKE_TICKS or 0<ticks<500:
         frame(ticks)
         if not no_report:(out/'performance.json').write_text(json.dumps({'ticks':ticks,'gpu_profile':[{'profile':{'requested':profile}}]}))
@@ -62,6 +68,53 @@ def mock_engine():
             while flag.exists():time.sleep(.02)
             ack.unlink(missing_ok=True)
     return 0
+
+class NativePresentationTests(unittest.TestCase):
+    def setUp(self):
+        self.native=launch.NATIVE.copy()
+        self.tmp=tempfile.TemporaryDirectory()
+        launch.NATIVE.update(enabled=True,width=960,height=540,fps=30,color=0,neural_gain=10.0,format='jpeg',quality=85,supersample=False)
+    def tearDown(self):
+        launch.NATIVE.clear();launch.NATIVE.update(self.native)
+        self.tmp.cleanup()
+    def test_run_scoped_controls_pick_and_native_frame_isolation(self):
+        import struct
+        presentation=launch.validate_native_presentation(None,32,3)
+        self.assertEqual(presentation['neural_gain'],10.0)
+        args=launch.native_engine_args('run-a',presentation)
+        self.assertIn('--native-neural-gain',args)
+        self.assertIn('10.0',args)
+        manager=launch.Manager.__new__(launch.Manager)
+        manager.command=threading.Lock();manager.lock=threading.RLock();manager.out=Path(self.tmp.name)
+        manager.state={'phase':'paused','run':'run-a','config':{'grid':32},'native_observation':True,
+                       'native_presentation':presentation,'native_control_sequence':1,'native_pick_sequence':0}
+        response=manager.set_native_control({'run':'run-a','neural_gain':12.4,'format':'rgba','width':1280,'height':720,'contours_fixed':True,'max_border_radius':1.7})
+        self.assertEqual(response['sequence'],2)
+        packet=json.loads((manager.out/'native.control').read_text())
+        self.assertEqual((packet['run'],packet['sequence'],packet['neural_gain'],packet['format'],packet['width'],packet['contours_fixed']),('run-a',2,12.4,'rgba',1280,True))
+        self.assertEqual(packet['max_border_radius'],1.7)
+        for invalid in (0.49,8.1,float('nan'),True):
+            with self.assertRaises(ValueError):manager.set_native_control({'run':'run-a','max_border_radius':invalid})
+        with self.assertRaises(ValueError):manager.set_native_control({'run':'run-a','neural_gain':float('nan')})
+        with self.assertRaises(ValueError):manager.set_native_control({'run':'stale','fps':30})
+        pick=manager.request_native_pick({'run':'run-a','value':'2 1279 719 4294967295'})
+        self.assertEqual(pick['request_id'],1)
+        self.assertEqual((manager.out/'native.pick').read_text(),'1 2 1279 719 4294967295')
+        with self.assertRaisesRegex(ValueError,'still being processed'):manager.request_native_pick({'run':'run-a','value':'2 1 1 1'})
+        with self.assertRaises(ValueError):manager.request_native_pick({'run':'run-a','value':'0 1280 0 1'})
+        def rgba(world,seq):
+            packet=bytearray(46+2*1*4);packet[:4]=b'FLN2';struct.pack_into('<I',packet,4,seq)
+            struct.pack_into('<HH',packet,16,2,1);packet[20]=0;packet[21]=85;struct.pack_into('<I',packet,42,world)
+            return bytes(packet)
+        a,b=rgba(0,10),rgba(2,11)
+        self.assertEqual(launch.FrameStream.validate_native_frame(a),0)
+        self.assertEqual(launch.FrameStream.validate_native_frame(b),2)
+        cache=launch.FrameStream.__new__(launch.FrameStream);cache.lock=threading.Condition();cache.native_frames={0:('1',a),2:('2',b)}
+        self.assertEqual(cache.get(6,0)[1],a);self.assertEqual(cache.get(6,2)[1],b)
+        with self.assertRaises(ValueError):launch.FrameStream.validate_native_frame(a[:-1])
+        bad=bytearray(a);bad[0]=0
+        with self.assertRaises(ValueError):launch.FrameStream.validate_native_frame(bytes(bad))
+
 
 class ManagerTest(unittest.TestCase):
     def setUp(self):
@@ -125,6 +178,30 @@ class ManagerTest(unittest.TestCase):
             with self.assertRaises(HTTPError):self.req(path,body)
         self.req('/api/pause',{});self.until('paused');self.req('/api/fields/control',{'run':r,'mask':0});self.assertEqual(self.req('/api/status')['field_mask'],0)
         self.req('/api/stop',{});self.until('stopped')
+    def test_native_phase_and_viewer_leases(self):
+        previous=launch.NATIVE.copy();launch.NATIVE['enabled']=True
+        try:
+            c=launch.REFERENCE_TEMPLATE|dict(grid=24,initial=64,capacity=128,ticks=10000,every=50,experiment_mode=1,perturb='none')
+            a=self.req('/api/start',c|{'native_presentation':{'backend':'native','width':64,'height':64,'format':'rgba'}})
+            d=self.until('running');run=a['run']
+            self.assertFalse(d['has_frame'],'native imagery must not masquerade as a scientific detail frame')
+            with urlopen(self.url+'/api/native?run='+run+'&world=0') as response:
+                packet=response.read()
+            self.assertEqual(packet[:4],b'FLN2')
+            first='a'*32;second='b'*32
+            post=lambda viewer,active:self.req('/api/native/viewer',{'run':run,'viewer':viewer,'active':active})
+            self.assertEqual(post(first,True)['viewers'],1)
+            self.assertEqual(post(second,True)['viewers'],2)
+            lease=json.loads((self.m.out/'native.viewer').read_text())
+            self.assertEqual(lease['run'],run);self.assertEqual(len(lease['viewers']),2)
+            self.assertEqual(post(first,False)['viewers'],1)
+            self.assertTrue((self.m.out/'native.viewer').is_file(),'one viewer closing must not release another viewer')
+            self.assertEqual(post(second,False)['viewers'],0)
+            self.assertFalse((self.m.out/'native.viewer').exists())
+            with self.assertRaises(HTTPError):post('bad',True)
+            with self.assertRaises(HTTPError):post(first,1)
+            self.req('/api/stop',{});self.until('stopped')
+        finally:launch.NATIVE.clear();launch.NATIVE.update(previous)
     def test_latest_only_long_poll(self):
         import socket,struct
         stream=launch.FrameStream()
@@ -164,7 +241,7 @@ class ManagerTest(unittest.TestCase):
         self.req('/api/start',c|{'ticks':200,'record_snapshots':True,'gpu_profile':False});d=self.until('completed');self.assertEqual(d['analysis_min_ms'],0)
 
     def test_presets_and_validation(self):
-        m=self.req('/api/meta');self.assertEqual(len(m['presets']),len(launch.PRESETS));self.assertEqual(m['version'],'0.38')
+        m=self.req('/api/meta');self.assertEqual(len(m['presets']),len(launch.PRESETS));self.assertEqual(m['version'],launch.APP_VERSION)
         for asset in ('/app.js','/optics.js','/morphology.js','/style.css'):
             with urlopen(self.url+asset) as res:self.assertEqual(res.status,200);self.assertGreater(len(res.read()),100)
         for p in m['presets']:launch.validate(p['config'],FOUND)

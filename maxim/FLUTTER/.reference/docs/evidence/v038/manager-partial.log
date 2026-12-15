@@ -1,0 +1,5 @@
+test_latest_only_long_poll (__main__.ManagerTest.test_latest_only_long_poll) ... ok
+test_live_stream_and_speed (__main__.ManagerTest.test_live_stream_and_speed) ... ok
+test_observation_policy_and_manual_refresh (__main__.ManagerTest.test_observation_policy_and_manual_refresh) ... ok
+test_pause_resume_report (__main__.ManagerTest.test_pause_resume_report) ... ok
+test_performance_report (__main__.ManagerTest.test_performance_report) ... 

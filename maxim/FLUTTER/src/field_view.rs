@@ -4,7 +4,7 @@ const SHADER:&str=include_str!("field_view.wgsl");
 fn shader(feed:bool)->String {
     if !feed{return SHADER.into();}
     SHADER.replace("// FOOD_BIND","@group(0) @binding(3) var<storage,read> feed:array<u32>;")
-        .replace("// FOOD_MEAN\n    return 0.0;", "let lo=id*cfg.grid/cfg.width;let hi=(id+vec2<u32>(1u))*cfg.grid/cfg.width;var sum=0u;for(var y=lo.y;y<hi.y;y++){for(var x=lo.x;x<hi.x;x++){sum+=feed[y*cfg.grid+x];}}return f32(sum)/f32((hi.x-lo.x)*(hi.y-lo.y));")
+        .replace("return 0.0;", "let lo=id*cfg.grid/cfg.width;let hi=(id+vec2<u32>(1u))*cfg.grid/cfg.width;var sum=0u;for(var y=lo.y;y<hi.y;y++){for(var x=lo.x;x<hi.x;x++){sum+=feed[y*cfg.grid+x];}}return f32(sum)/f32((hi.x-lo.x)*(hi.y-lo.y));")
 }
 const MAX_WIDTH:u32=128;
 const MAX_RATE_BYTES:u64=12_000_000;
@@ -88,7 +88,7 @@ impl<'a> Stream<'a>{
 }
 #[cfg(test)]
 #[test]
-fn field_view_shader_validates(){for feed in [false,true]{let m=naga::front::wgsl::parse_str(&shader(feed)).expect("field projection WGSL");naga::valid::Validator::new(naga::valid::ValidationFlags::all(),naga::valid::Capabilities::all()).validate(&m).expect("field projection validation");}}
+fn field_view_shader_validates(){for feed in [false,true]{let source=shader(feed);if feed{assert!(source.contains("feed[y*cfg.grid+x]"),"food projection must consume the feed buffer");}let m=naga::front::wgsl::parse_str(&source).expect("field projection WGSL");naga::valid::Validator::new(naga::valid::ValidationFlags::all(),naga::valid::Capabilities::all()).validate(&m).expect("field projection validation");}}
 
 #[cfg(test)]
 #[test]

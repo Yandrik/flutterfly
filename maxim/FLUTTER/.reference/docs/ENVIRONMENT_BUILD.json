@@ -1,0 +1,18 @@
+{
+  "release": "0.18.0",
+  "source_baseline": "uploaded FLUTTER.zip",
+  "unchanged_sha256": {
+    "Cargo.toml": "42d16403163af751dd64e7526abcacfef61a7b2611f116ca3785326460a85105",
+    "Cargo.lock": "98466af9f5d9286ddebbcc229813f6497b39def6687ad0fb1bd5b6113efed4ba",
+    "src/checkpoint.rs": "6cdd95f095f78a7c64eb6a23880a4263ba55c3a75b39cbd4a732a51d568ebc11",
+    "src/live.wgsl": "1c543a63b887e596817e611f8d3d152826524fc277df336ae39e1d91b667ae0f",
+    "src/main.rs": "fda83f9b2995f63621434d58ef49e130778104fbdf90ad9a35fa7f94ce0be1c2",
+    "src/sim.wgsl": "8f2a0df0d901d451080706d61615d5c80b2ef0367070d13aaa5ec7000daeb760"
+  },
+  "config_py_sha256": "a0799474e9ab62e5cf3adeca527fea178f806df89b17f03bc0cf4f5b40fc6bfa",
+  "validation": {
+    "portable_scripts": 13,
+    "chromium_fixture": "pass",
+    "native_gpu": "not run"
+  }
+}

@@ -103,13 +103,84 @@ function randomPolicy(key,c,categoryId=null,global=false){
  if((latentKeys.has(key)&&why.startsWith('Inactive'))||(key==='initial_nutrient'&&why.startsWith('Legacy')))return 'Randomized (stored): '+why;
  return why;
 }
-function randomize(c,catalog,categoryId=null,schema={},next=entropy){
- const out={...c},picks={},sampled=[],skipped={};
+// A screening index, not a biological survival model. Use the expected spatial
+// resource injection from sim.wgsl at the configured population, a nominal
+// maintenance budget, and explicit illustrative capture/uptake assumptions.
+// Does not infer genome behavior, predict extinction, or change manual inputs.
+const bounded=(v,a,b)=>Math.max(a,Math.min(b,v));
+const positive=(v,fallback=0)=>Number.isFinite(Number(v))?Math.max(0,Number(v)):fallback;
+function automaticSources(grid){return bounded(Math.floor((3*grid*grid+2048)/4096),1,48);}
+function averagePatchSupply(c){
+ const supply=positive(c.supply)/100,grid=Math.max(1,positive(c.grid,1));
+ if(!supply)return 0;
+ if(c.resource_mode!==2){let total=0;for(let k=0;k<9;k++)total+=c.resource_mode===1&&k<6?0:Math.floor((3+k)*supply);return total/9;}
+ const count=positive(c.source_count)||automaticSources(grid),sigma=bounded(positive(c.source_radius,1),1,grid);
+ // Approximate the area integral of each wrapped Gaussian. Pulses average
+ // 0.575 in the source shader. Integer injection truncation is approximated.
+ const coverage=Math.min(1,2*Math.PI*(sigma/grid)**2);
+ return Math.max(0,24*count*coverage*(c.pulse_period ? 0.575 : 1)*supply-.5);
+}
+function survivability(c){
+ const area=Math.max(1,positive(c.grid,1)**2),regulated=positive(c.turnover_rate)>0;
+ const target=regulated?positive(c.capacity)*positive(c.turnover_target)/100:0;
+ const population=Math.max(1,positive(c.initial),target),density=population/area;
+ // Nominal costs at age 500, moderate movement/effort and excess local density.
+ // Real maintenance can be much higher (old age, crowded regions, emission).
+ const basal=Math.max(1,positive(c.basal,1)),ageMultiplier=Math.min(4,500*positive(c.age_cost)/1e6);
+ const upkeep=basal*(1+ageMultiplier)+.25*positive(c.move_cost)+positive(c.crowd)*Math.max(0,density-1)+1;
+ const patches=averagePatchSupply(c),injection=positive(c.ambient)+patches;
+ const supplyRatio=.75*injection/density/upkeep;
+ // 75% illustrative resource capture and 50% uptake utilization. Not a
+ // measured assimilation efficiency, particularly for quorum controllers.
+ const uptakeRatio=.75*.5*positive(c.uptake)/upkeep;
+ const ratio=Math.min(supplyRatio,uptakeRatio),score=bounded(.5+Math.log2(Math.max(.25,ratio))*.25,0,1);
+ const label=ratio<.65?'Harsh':ratio<1.05?'Limited':ratio<2?'Supported':'Ample';
+ return {ratio,score,label,population,regulated,upkeep,patches,supplyRatio,uptakeRatio};
+}
+// Balanced is the default for interactive ecology experiments. Preserve the
+// selected model/feedback switches and avoid simultaneously sampling extreme
+// food scarcity and extreme expenditure. Broad exploration remains opt-in.
+const balancedRanges={
+ supply:[30,90],ambient:[3,7],source_period:[1800,7000],resource_decay:[160,480],
+ initial_nutrient:[640,1400],nutrient_diffusion_divisor:[6,16],coarse_diffusion_divisor:[5,16],
+ basal:[8,12],move_cost:[5,15],crowd:[0,2],uptake:[84,120],age_cost:[40,260],division_cost:[64,240],division_threshold:[1800,2600],
+ emission_units:[60,164],emission_cost_divisor:[64,200],chemistry_strength:[10,45],
+ turnover_rate:[.008,.016],turnover_target:[50,66],birth_density:[3,8],
+ pressure:[85,180],signal_diff:[6,20],signal_decay:[20,64],niche_strength:[15,90],
+ affinity:[5,55],chemotaxis:[5,55],alignment_strength:[5,55],
+ medium_lifetime:[48,180],long_lifetime:[128,420],memory_percent:[40,90]
+};
+function explorationPolicy(key,c,scope=null,global=false,mode='balanced'){
+ const why=randomPolicy(key,c,scope,global);
+ if(mode!=='balanced')return why;
+ if(ordinarySwitches.has(key)||key==='controller_mode'||key==='medium_flow'||key==='donation')return 'Balanced · mechanism kept fixed';
+ if(key==='turnover_rate'&&!c.turnover_rate)return 'Balanced · starvation lifecycle kept fixed';
+ if(key==='immigration_period'&&!c.immigration_period)return 'Balanced · closed population kept fixed';
+ if(key==='max_age'&&!c.max_age)return 'Balanced · unlimited age kept fixed';
+ if(key==='birth_density'&&!c.birth_density)return 'Balanced · unrestricted birth density kept fixed';
+ if(['niche_strength','affinity','chemotaxis','alignment_strength','flow_relax_percent'].includes(key)&&!c[key])return 'Balanced · disabled force kept fixed';
+ return why;
+}
+function balancedSample(key,c,r){
+ if(key==='supply')return r()<.12?0:span(30,90,r);
+ if(key==='source_count'){const n=automaticSources(c.grid);return chooseOne([0,Math.max(1,Math.round(n*.65)),n,Math.min(48,Math.round(n*1.35))],r);}
+ if(key==='source_radius'){const count=c.source_count||automaticSources(c.grid);return span(.12,.23,r)*c.grid/Math.sqrt(count);}
+ if(key==='pulse_period')return r()<.65?0:span(1400,4200,r);
+ if(key==='max_age')return span(4000,14000,r);
+ if(key==='immigration_period')return span(192,1000,r);
+ if(key==='pressure'&&!c.developmental_lifecycle)return span(0,45,r);
+ if(key==='turnover_rate')return span(.008,.016,r);
+ if(key==='quorum_eta_percent')return c.quorum_eta_percent===100?100:span(110,140,r);
+ if(balancedRanges[key])return span(...balancedRanges[key],r);
+ return samplers[key](c,r);
+}
+function randomize(c,catalog,categoryId=null,schema={},next=entropy,mode='balanced'){
+ const out={...c},picks={},sampled=[],skipped={},balanced=mode!=='broad';let supportAdjusted=false;
  // Select controlling modes before dependent parameters. Never alter another
  // category or silently remove custom cohort proportions on a population draw.
  const order=['resource_mode','supply','ambient','controller_mode','turnover_rate','energy_gated_turnover','population_pi','resource_thermostat','immigration_period','mutation_budget','quorum_metabolism','corpse_field','donation','medium_flow','flow_relax_percent'];
  function sample(key,scope=categoryId){
-  const global=categoryId===null;const why=randomPolicy(key,out,scope,global);
+  const global=categoryId===null;const why=explorationPolicy(key,out,scope,global,balanced?'balanced':'broad');
   // Dependent values must agree with the randomly selected mode. This is
   // category-local, and no other category is rewritten as a side effect.
   let forced;
@@ -121,7 +192,8 @@ function randomize(c,catalog,categoryId=null,schema={},next=entropy){
   if(forced!==undefined){if(out[key]!==forced){out[key]=forced;sampled.push(key);}else skipped[key]=why;return;}
   if(!why.startsWith('Randomized')||!schema[key]){skipped[key]=why;return;}
   const [type,lo,hi]=schema[key];let value;
-  if(scope==='population'&&key==='turnover_rate'&&(global||!requiresTurnover(out)))value=occasionallyOff(.006,.022,next);
+  if(balanced)value=balancedSample(key,out,next);
+  else if(scope==='population'&&key==='turnover_rate'&&(global||!requiresTurnover(out)))value=occasionallyOff(.006,.022,next);
   else value=samplers[key](out,next);
   value=Math.max(lo,Math.min(hi,type==='int'?Math.round(value):Math.round(value*1000000)/1000000));
   // Avoid the invalid interval (-1,0) for mutation budget. Preserve a legal
@@ -141,7 +213,16 @@ function randomize(c,catalog,categoryId=null,schema={},next=entropy){
   for(const key of keys)sample(key,k.id);
     picks[k.id]=k.name;
  }
- return {config:out,picks,sampled,skipped};
+ // Coupled resource screening happens only in the energy category or a global
+ // draw. Do not modify a manually selected hostile landscape from a different
+ // category. This is not a constraint on user-entered values or named presets.
+ if(balanced&&(categoryId===null||categoryId==='energy')&&schema.ambient){
+  const e=survivability(out),targetSupport=1.12;
+  const required=Math.ceil(targetSupport*e.upkeep*e.population/Math.max(1,out.grid*out.grid)/.75-e.patches);
+  const nextAmbient=bounded(Math.max(out.ambient,required),schema.ambient[1],schema.ambient[2]);
+  if(nextAmbient>out.ambient){out.ambient=nextAmbient;supportAdjusted=true;if(!sampled.includes('ambient'))sampled.push('ambient');}
+ }
+ return {config:out,picks,sampled,skipped,supportAdjusted};
 }
 function resetValues(c,catalog,baseline,categoryId=null){
  const out={...c};for(const k of catalog.categories){if(categoryId!==null?k.id!==categoryId:k.independent)continue;
@@ -155,5 +236,5 @@ function resetValues(c,catalog,baseline,categoryId=null){
   }
  }return out;
 }
-const api={resolve,patch,scenario,match,randomize,entropy,protectedKeys,policy,randomPolicy,samplers,resetValues};if(typeof module!=='undefined')module.exports=api;else root.FlutterEnvironments=api;
+const api={resolve,patch,scenario,match,randomize,entropy,protectedKeys,policy,randomPolicy,explorationPolicy,survivability,averagePatchSupply,samplers,resetValues};if(typeof module!=='undefined')module.exports=api;else root.FlutterEnvironments=api;
 })(typeof globalThis!=='undefined'?globalThis:this);

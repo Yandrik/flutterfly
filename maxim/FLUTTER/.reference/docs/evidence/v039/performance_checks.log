@@ -1,0 +1,12 @@
+test_candidate_generation (__main__.Performance.test_candidate_generation) ... ok
+test_checkpoint_payload (__main__.Performance.test_checkpoint_payload) ... ok
+test_config (__main__.Performance.test_config) ... ok
+test_mock_arm (__main__.Performance.test_mock_arm) ... ok
+test_split_dispatch (__main__.Performance.test_split_dispatch) ... ok
+test_stripe_copy_dispatch (__main__.Performance.test_stripe_copy_dispatch) ... ok
+test_verify (__main__.Performance.test_verify) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.105s
+
+OK

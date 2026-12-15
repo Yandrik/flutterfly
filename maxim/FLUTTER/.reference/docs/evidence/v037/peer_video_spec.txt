@@ -1,0 +1,228 @@
+# Implementation spec: offline video export for FLUTTER
+
+Status: proposal for a coding agent. Nothing here is implemented yet.
+
+Goal: from the FLUTTER UI, render an MP4 of a run, using the view and look on screen, while the live run keeps going. Frames are taken at exact tick intervals, never at whatever rate the live stream manages. Supersampling is 2x, encoding is H.264 BT.709 through `ffmpeg`, jobs run one at a time from a queue, and finished videos are listed for download.
+
+The design copies the working system in `yannik_singlecell` (a separate simulator in this repo). Part 1 describes that system so you know what is being copied. Part 2 explains why it cannot be copied one-to-one. Parts 3–6 are the work.
+
+---
+
+## Part 1 — How the reference system works (`yannik_singlecell`)
+
+All paths in this part are relative to `yannik_singlecell/`.
+
+### 1.1 Pieces
+
+| Piece | File | Role |
+|---|---|---|
+| Encoder | `crates/sim-server/src/video.rs` → `Mp4Encoder` | Spawns `ffmpeg`, writes raw RGBA frames to its stdin, collects stderr for errors |
+| Organism follow | `video.rs` → `track_local_centroid`, `follow_organism` | Moves the camera a quarter of the way per frame to the density-weighted centroid near it |
+| CLI render | `video.rs` → `export_video` (`sim-server render`) | Headless: preset or checkpoint → warmup → N frames → MP4. Optional `storyboard.json` keyframes (camera and look, smoothstep, shortest pan across the wrapped world, log-space zoom) |
+| Job manager | `crates/sim-server/src/videos.rs` → `VideoManager` | Queue, one render thread, progress, cancel, temp files, finished-video listing |
+| Scene capture | `crates/sim-server/src/worker.rs` → `WorkerCommand::CaptureScene` | Between two ticks the live worker hands over: the world (a GPU snapshot now, or how the run began), camera, render style, config |
+| HTTP | `crates/sim-server/src/main.rs` (`/api/videos…`) | `GET` status, `POST` start, `DELETE /jobs/{id}` cancel, `DELETE /{name}` delete, static `/api/videos/file/` |
+| UI | `dashboard/src/videos.ts` → `VideoPanel` | Form, prefs in localStorage, polls every 1 s while busy and every 10 s when idle, progress bars with ETA, download/play/delete |
+| Supersampling | `crates/sim-core/src/renderer.rs` → `render_to_rgba8_supersampled`; `shaders/composite.wgsl` `fs_srgb_box2x` | Renders at 2W×2H, 2×2 box filter **in linear light** on the GPU, reads back only W×H |
+
+### 1.2 Flow of one dashboard video
+
+1. The UI posts `VideoRequest {gpu_id, from_start, width, height, fps, seconds, ticks_per_frame, quality, follow}`. Width is `height*16/9`; height is 1080, 1440 or 2160. Limits: sides even, 256–3840; fps 10–60; seconds 1–600; ticks per frame 1–256.
+2. The server sends `CaptureScene` to that GPU's worker. The worker answers between ticks with a `Scene`:
+   - `SceneSource::Now(writer)`: GPU state already downloaded (`capture_checkpoint`) but not yet written to disk.
+   - `SceneSource::Start(RunStart)`: how the run began. This is `Launch{config, genome_bank}`, `Checkpoint(path)`, or `State(tempfile)` for worlds that nothing else can recreate (bred worlds). The worker updates `run_start` whenever the world is reset, loaded or bred.
+   - It also hands over the camera, the render style (`RenderConfig`) and the config. **The video uses the look that was on screen when it was ordered.**
+3. `VideoManager::start` (run on a blocking thread) validates the request, writes a `Now` snapshot to `.tmp-<pid>-<n>.state`, records a `Job {Queued}`, and sends an `Order` down an mpsc channel.
+4. A single thread named `flutterfly-videos` takes orders in turn. `render()`:
+   - makes its **own headless GPU device**, rebuilds the engine from the snapshot or start, and deletes the snapshot,
+   - starts `ffmpeg` writing to `.tmp-….mp4`,
+   - for each frame: check for cancel (`jobs.advance`) → `engine.step(ticks_per_frame)` (not before frame 0) → optional follow → field auto-range driven by *video time*, not wall time → supersampled render → `encoder.write`,
+   - `finish()`, then writes `<name>.json` (preset, seed, size, fps, seconds, start/end tick) and renames the temp file to `<preset>_s<seed>_t<start>-<end>_<h>p<fps>.mp4`, adding `_2`, `_3`… if the name exists.
+   - GPU OOM panics are caught (`catch_unwind`), and the job becomes `Failed` with the message.
+5. Status is `{jobs:[…], videos:[…]}`. The job list is read before the directory listing, so a video that finishes in between shows up twice instead of not at all. Temp files whose PID is dead (Linux `/proc`), or that are more than a day old on other systems, are removed at startup.
+
+### 1.3 ffmpeg invocation (copy exactly)
+
+```
+ffmpeg -y -nostdin -loglevel error
+  -f rawvideo -pix_fmt rgba -s {W}x{H} -r {fps} -i -
+  -vf scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int
+  -c:v libx264 -pix_fmt yuv420p
+  -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv
+  -crf {crf} -preset medium -movflags +faststart -f mp4 {out}
+```
+
+Quality maps to CRF: compact 24, high 20, master 16. The explicit `out_color_matrix=bt709` is required. Without it, ffmpeg converts with BT.601 and colours shift in players. Input is tightly packed sRGB RGBA8 with the top row first. If a write to ffmpeg fails, call `finish()` to surface ffmpeg's stderr. Dropping the encoder kills the child (abandoned video).
+
+---
+
+## Part 2 — What is different in FLUTTER
+
+Paths are relative to `maxim/FLUTTER/`.
+
+| Concern | yannik_singlecell | FLUTTER | Consequence |
+|---|---|---|---|
+| Renderer | Native wgpu, in `sim-core` | **None native.** The engine is compute only. The browser draws with WebGL2 (`web/optics.js`: `createParticleLayer`, the HDR `createFluorescencePipeline`, and a Canvas2D fallback). Field backgrounds, contours, clusters and neighbour links are separate Canvas2D layers in `web/app.js` (`draw`, `bg`, `paintNeighborLinks`) | Frames must be rendered **in the browser**, or the renderer must be ported (see Phase 3) |
+| Frame source | Engine object in-process | Engine is a separate process. It connects to the Python manager (`tools/launch.py` `FrameStream`) over loopback TCP with a token, and sends `[kind u8][len u32][payload]` packets: 1 = FLA1 analysis, 2 = FLV1/2/3 live, 3 = telemetry JSON | We need a new packet kind and a stream that blocks the sender when full, instead of keeping only the latest frame |
+| Live cadence | n/a | Live frames are **time-paced** (`view.settings` Hz ≤ 30, `main.rs` around `last_live`). They are **skipped** when two readbacks are pending, and the manager keeps only the latest | Not usable for video. Add a separate mode that sends a frame every N ticks and never skips one |
+| Snapshots | `capture_checkpoint` any time | `checkpoint::save` only at the final tick (`main.rs` ~3133, `--checkpoint FILE`), world A only. `--resume` needs a single adapter | “From now” needs a **checkpoint request mid-run** (new control file, same pattern as `analysis.request`/`pause.request`) and works for world A only |
+| Control | Channels | Control files in `out/` polled every 50 ms: `pause.request`, `stop.request`, `analysis.request`, `view.settings` | Add `checkpoint.request` the same way |
+| Determinism | Good | Built around exact replay (seeds, A/B/C twins, state hashes) | “From start” = relaunch the same resolved config and seeds. It is exact, unlike yannik, where physics edits made during the run are lost |
+| Fingerprint | n/a | `checkpoint.rs` hashes **all of `main.rs`** (`abi_source`) into checkpoint metadata | **Any edit to `main.rs` makes existing `.flcp` checkpoints unloadable by the new build.** See Decision D1 |
+| View model | `CameraState{cx,cy,zoom}` in texels, 16:9 viewport | `view={x,y,z}` normalised 0..1, square 640-unit logical canvas (`coords`, `paintLive`: `scale=640/f.grid*view.z`) | Generalise instance building to a W×H viewport (16:9), tiling the wrapped world across a wide frame |
+| Platform | Linux-first | Windows-first (`Start-FLUTTER.cmd`, PowerShell) | Find ffmpeg with `shutil.which`, give a clear error, no POSIX-only cleanup |
+
+---
+
+## Part 3 — Target architecture (Phases 1–2)
+
+```
+ Browser (dashboard tab)                  Python manager (launch.py)                 Render engine process
+ ───────────────────────                  ──────────────────────────                 ─────────────────────
+ VideoPanel ── POST /api/videos ───────▶  VideoManager.start
+   (view+look snapshot)                     ├─ "now": write checkpoint.request ─▶ live engine saves world A
+                                            ├─ queue Job                             to videos/.tmp-*.flcp
+                                            └─ worker thread ─ spawn ──────────────▶ flutter-wgpu --resume …
+                                                                                       --video-every N
+ VideoRenderer (hidden WebGL2 canvas)       VideoFeed (ordered, bounded,  ◀── kind 4 ── one FLV3 frame per N ticks,
+   GET /api/videos/jobs/{id}/frame?seq=k ◀─  blocks the engine when full)                blocked when the feed is full
+   build instances (frozen style)
+   render 2W×2H → linear box → W×H
+   readPixels
+   POST /api/videos/jobs/{id}/frame?seq=k ─▶ ffmpeg stdin (Mp4Encoder port)
+                                            finish → rename, sidecar .json
+ poll GET /api/videos  ◀──────────────────  status {jobs, videos}
+```
+
+The live run is not paused. The render engine is a second process on the chosen adapter, as in yannik, where it is a second device. Expect the live run to slow down while a video renders, and say so in the UI.
+
+### 3.1 Engine: `src/main.rs` (minimal surface; see D1)
+
+Put the new logic in a **new module `src/video_feed.rs`**, so `main.rs` gains only the flags, a `mod` line and two call sites.
+
+1. **Flags** (parse next to `--record-snapshots`, `main.rs` ~680):
+   - `--video-every N` (1..=256): send a live frame at `start_tick` and at every N ticks after it.
+   - `--video-frames M` (1..=36000): stop after M frames. Set the run horizon to `start_tick + (M-1)*N`.
+   - Both require `--stream-port`. Reject them with `--adapters` that has more than one world, unless D3 is answered “all worlds”.
+2. **Send loop.** In the tick loop, when `video_every > 0` and `(tick - start_tick) % N == 0`:
+   - call `begin_live_frame(&worlds, &o, tick)` and then **immediately** `finish_live_frame(...)` (synchronous; simplicity beats overlap here),
+   - `publish(&mut stream, 4, &bytes)`. The payload is the exact FLV2/FLV3 bytes the browser already decodes (`decodeBinaryLive`),
+   - in this mode, skip ordinary time-paced live frames (kind 2) and periodic analysis. Pass `--analysis-on-demand --no-report-file`, and the manager writes `view.settings` as `0 0`.
+3. **No write timeout in video mode.** The stream currently sets `set_write_timeout(10 s)`. Blocking is how the feed makes the engine wait: a slow browser must stall the engine, not crash it. Use `None`, or a long timeout such as 300 s, so that a manager which has gone away still ends the process.
+4. **`checkpoint.request`** (live runs, any mode): poll it with the other control files every 50 ms (`main.rs` ~2793). When it exists, read the target path from the file, which the manager writes and which must stay inside the run folder. Call `checkpoint::save(path, &o, &worlds[0], tick, &adapter)` at the next tick boundary, then delete the request. Write `checkpoint.done` holding `{tick, path}` (write a temp file, then rename) so the manager can wait for it. The checkpoint must not change simulation state or tick order: add a test that hashes the state with and without a mid-run save.
+5. Unit test: in video mode, the ticks of the sent frames are exactly `start, start+N, …`. Send no frames over the stream for this test; use a test hook or run headless.
+
+### 3.2 Manager: `tools/launch.py` (+ new `tools/videos.py`)
+
+Put the logic in a new `tools/videos.py`. `launch.py` only wires the routes and owns the instance.
+
+**`VideoFeed`** (like `FrameStream`, but ordered):
+- Same token handshake and packet framing. It accepts only kind 4 and ignores 1–3 (still drain them).
+- Bounded `collections.deque(maxlen=None)`, with a condition variable: the receive thread **waits while `len >= 8`** before reading the next packet. This is what holds the engine back.
+- `get(seq, timeout)`: long-poll for frame `seq` and return its bytes. `release(seq)` drops frames up to and including `seq`. A sequence number that does not exist after the engine has finished → `None`.
+
+**`Mp4Encoder`**: a Python port of §1.3: `subprocess.Popen([...], stdin=PIPE, stderr=PIPE)`. `write(rgba)` raises with ffmpeg's stderr if the pipe breaks. Drain stderr on a thread so a full stderr buffer cannot deadlock the encoder. Dropping or cancelling the encoder kills the child.
+
+**`VideoManager`** (copy §1.2 semantics):
+- `dir = root/'videos'` (CLI `--videos-dir`). Startup cleanup of `.tmp-*` follows the yannik rule. Check whether the PID is alive with `psutil` if it is already a dependency; otherwise, on Windows, use the file age (> 24 h).
+- `start(request, scene)`: validate. Resolve the source:
+  - `from: "start"` → the run's resolved config, seeds and adapter set from `config.json` / `recovery.json` in the run folder, or the resume checkpoint if the run was resumed. This is exact.
+  - `from: "now"` → write `checkpoint.request` into the live run's `out/` and wait up to 30 s for `checkpoint.done`, giving `.tmp-<pid>-<n>.flcp` in `videos/`. Only when world A is selected. Refuse with an error when no live run exists or it is paused at a boundary the engine cannot reach. While paused, the engine still polls the control files; check whether it services the request while paused and handle the result.
+  - Record a `Job` with fields `{id, label, state: queued|starting|rendering|cancelling|failed, frame, frames, elapsed_s, error}`. **Store the frozen style snapshot from the request with the job**: the renderer page fetches it.
+- One worker thread. Per job:
+  1. Spawn the engine: `engine_args(self.engine, c, ids, tmp_out)` + `--resume tmp.flcp` (for now) + `--video-every N --video-frames M --stream-port P --analysis-on-demand --no-report-file`. The child's env carries `FLUTTER_STREAM_TOKEN`. Log to `videos/.tmp-<id>.log`.
+  2. Start `Mp4Encoder` writing to `.tmp-<pid>-<n>.mp4`.
+  3. Set the job state to `rendering`. The browser drives the frames (see 3.3). The worker waits until every frame is written, the job is cancelled, the engine exits non-zero, or **the renderer goes quiet**: no frame POSTed for 20 s → fail with “The render page was closed or stopped responding”.
+  4. On success: `finish()`, write `<name>.json` `{preset_name, seed, world, width, height, fps, seconds, ticks_per_frame, start_tick, end_tick, source: "now"|"start"}`, rename with the §1.2 naming (`<preset>_s<seed>_t<a>-<b>_<h>p<fps>.mp4`; sanitise the preset to `[A-Za-z0-9-]`, 60 chars at most).
+  5. Always: stop the engine (`stop_process`), delete temp checkpoint, log and temp mp4 unless it was renamed. Wrap everything so that any exception sets the job to `failed`.
+- `cancel(id)`: queued → remove. Rendering → `cancelling`; the worker notices it and cleans up. Failed → dismiss.
+- `delete(name)`: accept plain `*.mp4` names only. Reject leading `.`, `/`, `\` and `:`, using the same test cases as yannik's `only_plain_video_names_are_accepted`. Also delete the `.json` sidecar.
+
+**Routes** (in `Handler`):
+
+| Method | Path | Body / reply |
+|---|---|---|
+| GET | `/api/videos` | `{ffmpeg: bool, jobs:[…], videos:[{name, bytes, created_unix_ms, info}]}` |
+| POST | `/api/videos` | JSON `VideoRequest` (below) → status |
+| DELETE or POST `/cancel` | `/api/videos/jobs/{id}` | → status |
+| GET | `/api/videos/jobs/{id}/style` | the frozen style snapshot |
+| GET | `/api/videos/jobs/{id}/frame?seq=k` | long-poll (≤ 10 s) → FLV bytes, `204` if not ready yet, `410` if the job is over |
+| POST | `/api/videos/jobs/{id}/frame?seq=k` | `application/octet-stream`, exactly `W*H*4` bytes → `{ok}`. Out-of-order or duplicate `seq` → `409` |
+| DELETE or POST `/delete` | `/api/videos/{name}` | → status |
+| GET | `/api/videos/file/{name}` | streams the mp4 with `Content-Type: video/mp4`, `Content-Length` and `Range` support (needed for in-browser playback/seek) |
+
+The current `do_POST` rejects bodies over 128 KiB and anything that is not JSON. **Route the frame upload before that check**, with its own limit of `W*H*4`, read straight into the encoder in chunks. Keep the existing `X-Flutter-Token` and `Origin` checks on every mutating route. `BaseHTTPRequestHandler` has no `do_DELETE`; add one, or use the POST aliases above.
+
+`VideoRequest`:
+```json
+{ "world": 0, "from": "now" | "start",
+  "width": 1920, "height": 1080, "fps": 60, "seconds": 20, "ticks_per_frame": 1,
+  "quality": "compact" | "high" | "master", "follow": "off" | "selected" | "organism",
+  "style": { /* see 3.3, frozen at click time */ } }
+```
+Limits are the same as yannik's (§1.2). `frames = seconds*fps`, and `frames <= 36000`.
+
+### 3.3 Browser: `web/app.js`, `web/optics.js`, new `web/videos.js`
+
+**Refactor first, without changing behaviour.** `paintLive` currently reads its settings from the DOM (`$('color')`, `$('glyph')`, `$('renderStyle')`, `$('haloRadius')`, `$('coreScale')`, `$('bioGlow')`, `$('fluorescenceRadius')`, `$('opticalRadius')`, `$('neuralGain')`, `$('neuralSmoothing')`, `$('softOverview')`, `$('motionTrails')`, `$('field')`, `$('clusters')`, `$('neighborLinks')`, …), takes the global `view`, and assumes a square 640 viewport. Split it into:
+- `readStyle()` → a plain serialisable object with every input that affects pixels. This becomes the `style` in `VideoRequest`.
+- `buildInstances(frame, worldIndex, view, style, w, h)`: a pure function that returns the instance array the renderer's `paint(data, mode, settings)` already takes. Generalise the toroidal-image loop in `add(...)` from `640×640` to `w×h`: the period stays `span = h_logical*view.z`, and the horizontal range of images covers `w`. This makes 16:9 frames repeat the world seamlessly to the sides, like yannik.
+- `paintLive` = `buildInstances(displayFrame(now), i, view, readStyle(), w, h)` + `renderer.paint`. Prove it is unchanged: with the existing browser tests, compare pixels on a fixed frame before and after.
+
+**`VideoRenderer`** (new `web/videos.js`): runs inside the dashboard tab while a job owned by this tab is `rendering`.
+- Keep one hidden `<canvas>` at `2W×2H`, created with `createParticleLayer(canvas)` so it uses the same pipeline as the live view: HDR fluorescence when `style` asks for it and the extension exists, otherwise the SDR fallback.
+- **Linear-light 2×2 box downsample** as a small extra WebGL2 pass. Read the 2W×2H result as a texture, decode sRGB→linear, average 4 texels, encode linear→sRGB, and draw into a W×H framebuffer. Then `gl.readPixels(…, RGBA, UNSIGNED_BYTE)` and **flip rows** (GL reads bottom-up; ffmpeg wants the top row first). This matches `fs_srgb_box2x`. Do not use `drawImage` scaling: it averages in sRGB and darkens fine edges.
+- **Background layers.** Render the field background (`bg`), contours/clusters and neighbour links, if the style enables them, into an OffscreenCanvas 2D at `2W×2H`. Draw them in the same order the live DOM stacks them, then upload as a texture *under* the particle layer, before the downsample pass. If that is too much for v1, ship particles plus a solid background and list the rest as a known gap in the UI note.
+- Loop: `GET frame?seq=k` → `decodeBinaryLive` → **feed through `ingestLive`-equivalent state** so neural-chroma smoothing (`neuralSmoothing`) behaves as on screen. Keep a private copy of `previousSample`/maps and do not touch the live globals. No interpolation (`alpha=1`): frames are already at exact ticks → follow → `buildInstances` → render → `POST frame?seq=k`. Do at most one frame in flight on the GPU, so memory stays flat. Use `requestAnimationFrame`-free scheduling (`setTimeout(0)`/microtasks), so a background tab does not throttle to 1 fps. Also warn that a minimised window may still be throttled.
+- **Follow:**
+  - `selected`: track `(slot, born)`, like `$('followCell')`, but in the private frame. If the cell dies, keep the last centre.
+  - `organism`: port `track_local_centroid`/`follow_organism` (§1.1) to JS over the frame's points. Search radius is `clamp(grid/max(z,2)*0.45, 18, 96)`, weights are density², toroidal deltas via the existing `wrappedDelta`, and the glide is 0.25 per frame. Bin the points on a 256² grid (or on the frame grid when it is smaller) so the step costs O(cells).
+- Field auto-range or any other time-based adaptation: drive it with **video time** `k/fps`, never `performance.now()` (yannik `update_at`).
+
+**`VideoPanel`** (UI, new tab or `<details>` in the existing controls; port `dashboard/src/videos.ts`):
+- Controls: From (Now / Start of run), World (A/B/C when there are several; *Now* only A), Size (1080p / 1440p / 4K, 16:9), FPS (30 / 60), Quality, Length (5–180 s, step 5), Ticks per frame (1, 2, 4 … 64, log slider), Follow (off / selected cell / organism). Save the preferences in `localStorage` with try/catch.
+- Summary line, as in yannik: “Ticks T to T+(fps·s−1)·tpf · ≈ X× the live speed. Uses the current view and look.” Base the live speed on the measured ticks/s.
+- Disable the button with an explanation when `ffmpeg:false` (“Install ffmpeg and put it on PATH, then restart FLUTTER”).
+- Job rows: label, progress bar, ETA (as in `describeJob`; show “preparing” before frame 10), Cancel/Dismiss. Finished rows: facts line, Download, Play (open the file URL), Delete with a confirm dialog. Update progress in place; rebuild the list only when its shape changes (yannik keeps focus this way).
+- Polling: every 1 s while any job is not failed, every 10 s when idle, and immediately on `visibilitychange`.
+- “Video ready: name” toast when a new file appears after a busy poll.
+- When this tab started a job, show “Keep this tab open while the video renders.” If the page loads and finds a job in `rendering` that no tab is serving, offer “Continue rendering here”. The manager accepts the next `seq` from any tab with the token.
+
+---
+
+## Part 4 — Phase 3 (optional, later)
+
+1. **Headless CLI** `tools/render_video.py --input <config.json|world.flcp> --out x.mp4 --frames … --ticks-per-frame … [--storyboard sb.json]`. It drives the same pipeline through headless Chromium. The repo already has browser fixtures in `tests/browser_fixture.py`; check which driver they use and reuse it.
+2. **Storyboard** keyframes: port `Storyboard::sample` (`video.rs`). Use normalised `t`, smoothstep between keyframes, shortest pan across the wrapped world for `x,y`, log-space interpolation for `z`, and switch the render mode at the midpoint.
+3. **WebCodecs path** to avoid uploading 8 MB per frame. `VideoEncoder` (avc, `bitrateMode:"quantizer"` where supported) → POST Annex-B chunks → `ffmpeg -f h264 -i - -c copy` mux. Keep the RGBA path as the reference and the fallback.
+4. **Native renderer** (port `optics.js` shaders to WGSL in a separate binary). This removes the need for a browser, but it is large, risks differences from the browser look, and interacts with D1. Do it only if headless rendering at scale is needed.
+
+---
+
+## Part 5 — Acceptance checks
+
+Native (needs GPU, ffmpeg):
+- [ ] 128² development preset, 1080p60, 10 s, tpf 1, from start: the MP4 is 600 frames (`ffprobe -count_frames`), the tags are `bt709`/`tv`, the duration is 10.0 s, and the sidecar says `end_tick - start_tick == 599`.
+- [ ] From start, run twice: same config → identical decoded frame hashes (`ffmpeg -f framemd5`) on the same machine. This is what determinism means here.
+- [ ] From now: the first video frame's tick equals the `checkpoint.done` tick, and the live run's state hash at later samples is unchanged compared with a run without the request.
+- [ ] Colour: render a frame from a fixed instance array, decode the MP4 frame back to RGB, and check that the mean error against the browser `readPixels` is under 2/255. This catches BT.601 mistakes and missing row flips.
+- [ ] Cancel during rendering → no `.mp4`, no `.tmp-*`, the engine process is gone. Close the tab mid-render → the job fails within about 20 s with the message from 3.2, and the files are cleaned up.
+- [ ] Kill the manager mid-render, then restart → leftover `.tmp-*` files are removed.
+- [ ] Live run throughput during a render is reported (not asserted) in the PR.
+
+Portable (no GPU), matching the repo's `tests/*_checks.py` / `.js` style:
+- [ ] Video name validation cases (§3.2 `delete`).
+- [ ] `VideoRequest` validation boundaries.
+- [ ] `VideoFeed` blocks the producer at 8 queued frames and releases it after `release`.
+- [ ] `buildInstances` 16:9 tiling: a cell near the seam appears in both side copies, and with zoom ≥ 16/9 nothing repeats.
+- [ ] JS `followOrganism` converges to a blob's centroid across the world seam.
+- [ ] `paintLive` refactor gives the same pixels as before (browser check).
+
+---
+
+## Part 6 — Decisions for the project owner (ask before implementing)
+
+- **D1 — Checkpoint fingerprint.** `checkpoint.rs` hashes the whole of `main.rs`, so this change (flags + `checkpoint.request`) makes every existing `.flcp` unloadable by the new build. Options: (a) accept it and document “keep the previous build for old checkpoints”, as earlier releases did; (b) take the video and checkpoint-request code out of the hash. This needs a deliberate change to how provenance is computed, and `ARCHITECTURE_MAP_v028.md` rule 1 warns against weakening it. Don't pick one silently.
+- **D2 — Where rendering runs.** The spec chooses the browser (exact live look, no renderer port), so a tab must stay open. If unattended renders matter more, move Phase 3.1 or 3.4 forward.
+- **D3 — Multi-world runs.** v1 renders one world per video, and “Now” only for world A because checkpoints hold world A. Alternatives: side-by-side A/B/C video, or extending checkpoints to all worlds.
+- **D4 — Background layers in v1.** Particles only, or the full composite with fields, contours and links (see 3.3)?

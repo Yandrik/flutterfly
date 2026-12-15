@@ -8,6 +8,7 @@ mod evaluation_map;
 mod telemetry;
 mod field_view;
 mod video_feed;
+mod native;
 mod feeding;
 const ALL_RUNTIME_FIELDS:u32=0x1ffff;
 mod checkpoint;
@@ -18,7 +19,7 @@ use std::{
     env, fs,
     path::PathBuf,
     sync::{mpsc, Arc, Mutex},
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use std::{io::Write, net::TcpStream, time::Duration};
 use wgpu::util::DeviceExt;
@@ -37,6 +38,8 @@ const GPU_PROFILE_WARMUP_TICKS: u32 = 16;
 const GPU_PROFILE_SAMPLE_TICKS: u32 = 32;
 const MAX_CAPACITY: u32 = 1_000_000;
 const GENOME_SHARDS: usize = 2;
+const NATIVE_VIEWER_LEASE_MS: u128 = 5_000;
+const NATIVE_VIEWER_REFRESH: Duration = Duration::from_millis(250);
 const PHASES: [&str; 12] = [
     "clear",
     "diffuse",
@@ -51,6 +54,33 @@ const PHASES: [&str; 12] = [
     "finalize",
     "project_coarse",
 ];
+
+struct NativeViewerLease {
+    last_check: Option<Instant>,
+    active: bool,
+}
+
+impl NativeViewerLease {
+    fn new() -> Self { Self { last_check: None, active: false } }
+
+    fn active(&mut self, out: &std::path::Path, run: &str) -> bool {
+        if self.last_check.is_some_and(|last| last.elapsed() < NATIVE_VIEWER_REFRESH) { return self.active; }
+        self.last_check = Some(Instant::now());
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+        self.active = fs::read_to_string(out.join("native.viewer"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .is_some_and(|lease| {
+                lease.get("run").and_then(serde_json::Value::as_str) == Some(run)
+                    && lease.get("viewers").and_then(serde_json::Value::as_array)
+                        .is_some_and(|viewers| viewers.iter().any(|viewer| {
+                            viewer.get("updated_ms").and_then(serde_json::Value::as_u64)
+                                .is_some_and(|updated| now_ms.saturating_sub(updated as u128) <= NATIVE_VIEWER_LEASE_MS)
+                        }))
+            });
+        self.active
+    }
+}
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Serialize)]
 struct Params {
@@ -217,6 +247,18 @@ struct Opt {
     video_frames:u32,
     video_fields:u32,
     video_runtime_fields:u32,
+    // Native GPU observation backend (checkpoints A/B). Presentation-only; never touches state.
+    native_observation: bool,
+    native_force: bool,
+    native_width: u32,
+    native_height: u32,
+    native_fps: u32,
+    native_color: u32,
+    native_neural_gain: f32,
+    native_quality: u8,
+    native_supersample: bool,
+    native_format: String,
+    native_run_id: String,
     field_mask: u32,
     interactive_queue_ticks: u32,
     grid: u32,
@@ -347,6 +389,17 @@ impl Default for Opt {
             video_frames:0,
             video_fields:0,
             video_runtime_fields:0,
+            native_observation: false,
+            native_force: false,
+            native_width: 1080,
+            native_height: 1080,
+            native_fps: 25,
+            native_color: 0,
+            native_neural_gain: 10.0,
+            native_quality: 95,
+            native_supersample: false,
+            native_format: "jpeg".into(),
+            native_run_id: String::new(),
             field_mask: ALL_RUNTIME_FIELDS,
             interactive_queue_ticks: 4,
             grid: 64,
@@ -749,6 +802,18 @@ fn parse() -> Result<Opt, String> {
             o.legacy_live = true;
             continue;
         }
+        if k == "--native-observation" {
+            o.native_observation = true;
+            continue;
+        }
+        if k == "--native-force" {
+            o.native_force = true;
+            continue;
+        }
+        if k == "--native-supersample" {
+            o.native_supersample = true;
+            continue;
+        }
         let v = args
             .next()
             .ok_or_else(|| format!("missing value for {k}"))?;
@@ -763,6 +828,14 @@ fn parse() -> Result<Opt, String> {
             "--video-frames" => num!(video_frames),
             "--video-fields" => num!(video_fields),
             "--video-runtime-fields" => num!(video_runtime_fields),
+            "--native-width" => num!(native_width),
+            "--native-height" => num!(native_height),
+            "--native-fps" => num!(native_fps),
+            "--native-color" => num!(native_color),
+            "--native-neural-gain" => num!(native_neural_gain),
+            "--native-quality" => num!(native_quality),
+            "--native-format" => o.native_format = v.clone(),
+            "--native-run-id" => o.native_run_id = v.clone(),
             "--analysis-min-ms" => num!(analysis_min_ms),
             "--interactive-queue-ticks" => num!(interactive_queue_ticks),
             "--profile-start-tick" => num!(profile_start_tick),
@@ -898,6 +971,13 @@ fn parse() -> Result<Opt, String> {
     }
     if o.video_every!=0 || o.video_frames!=0 || o.video_fields!=0 || o.video_runtime_fields!=0 {
         if !(1..=256).contains(&o.video_every) || !(1..=36000).contains(&o.video_frames) || o.video_fields>131071 || o.video_runtime_fields>1 || o.stream_port==0 || o.record_snapshots || o.save.is_some() || !o.no_report_file || o.live_telemetry || o.gpu_profile || o.ticks!=0 || (o.video_runtime_fields==1 && o.experiment_mode!=1) {return Err("invalid video mode: stream, finite frame count, no ordinary recording or profiling, ticks=0".into());}
+    }
+    if o.native_observation {
+        if !(1..=4096).contains(&o.native_width) || !(1..=4096).contains(&o.native_height)
+            || !(1..=60).contains(&o.native_fps) || o.native_color>8
+            || !(1.0..=20.0).contains(&o.native_neural_gain)
+            || !(1..=100).contains(&o.native_quality) || o.video_every!=0
+        {return Err("invalid native observation configuration".into());}
     }
     if !(1..=256).contains(&o.emission_units) || !(1..=256).contains(&o.emission_cost_divisor) || o.relative_sensing>1 || o.effort_metabolism>1 {return Err("invalid sensing/emission/effort settings".into());}
     if !(100..=400).contains(&o.initial_weight_percent) || !(-1..=4096).contains(&o.initial_nutrient)
@@ -1253,8 +1333,10 @@ fn initial_state(o: &Opt) -> (Vec<Cell>, Vec<f32>, Vec<Texel>) {
     (c, w, field)
 }
 struct Gpu {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    // Arc so an observation backend can share the authoritative device and buffers without
+    // duplicating simulation pipelines or requesting a second device.
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
     layout: wgpu::BindGroupLayout,
     pipelines: Vec<wgpu::ComputePipeline>,
     density_commit: wgpu::ComputePipeline,
@@ -1363,6 +1445,7 @@ impl Gpu {
         let limits = adapter.limits();
         let timestamp_supported = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let timestamp_queries = o.gpu_profile && timestamp_supported;
+        let enable_timestamps = timestamp_supported && (o.gpu_profile || o.native_observation);
         let max_single =
             (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size) & !3;
         let genome_bytes = o.device_genomes() as u64 * o.genome_stride() as u64 * 4;
@@ -1389,7 +1472,7 @@ impl Gpu {
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("FLUTTER"),
-                required_features: if timestamp_queries {
+                required_features: if enable_timestamps {
                     wgpu::Features::TIMESTAMP_QUERY
                 } else {
                     wgpu::Features::empty()
@@ -1487,8 +1570,8 @@ impl Gpu {
         });
         let feeding=feeding::enabled(o).then(||feeding::Pipelines::new(&device,o));
         Self {
-            device,
-            queue,
+            device: Arc::new(device),
+            queue: Arc::new(queue),
             feeding,
             layout,
             pipelines,
@@ -2727,6 +2810,242 @@ fn publish(stream: &mut Option<TcpStream>, kind: u8, bytes: &[u8]) -> std::io::R
     }
     Ok(())
 }
+/// Kind 6 native presentation frame. Header is 46 bytes after the generic 5-byte frame header:
+/// magic "FLN2", sequence, frame tick, committed simulation tick, dimensions, format and quality,
+/// GPU render time (NaN when timestamp queries are unavailable), host submit, readback and encode
+/// times, dropped-frame count and world index. Payload is raw RGBA or complete JPEG bytes.
+fn publish_native(stream: &mut Option<TcpStream>, frame: &native::NativeFrame, world: usize) -> u64 {
+    let mut packet = Vec::with_capacity(46);
+    packet.extend_from_slice(b"FLN2");
+    push_u32(&mut packet, frame.sequence);
+    push_u32(&mut packet, frame.tick);
+    push_u32(&mut packet, frame.committed_tick);
+    packet.extend_from_slice(&(frame.width as u16).to_le_bytes());
+    packet.extend_from_slice(&(frame.height as u16).to_le_bytes());
+    packet.push(frame.format_code);
+    packet.push(frame.quality);
+    packet.extend_from_slice(&frame.render_ms.unwrap_or(f32::NAN).to_le_bytes());
+    packet.extend_from_slice(&frame.host_submit_ms.to_le_bytes());
+    packet.extend_from_slice(&frame.readback_ms.to_le_bytes());
+    packet.extend_from_slice(&frame.encode_ms.to_le_bytes());
+    push_u32(&mut packet, frame.dropped);
+    push_u32(&mut packet, world as u32);
+    debug_assert_eq!(packet.len(), 46);
+    // No second multi-megabyte image allocation just to prepend the wire header.
+    let payload_len = u32::try_from(packet.len() + frame.rgba.len()).expect("native frame too large");
+    if let Some(s) = stream {
+        let mut header = [0u8; 51];
+        header[0] = 6;
+        header[1..5].copy_from_slice(&payload_len.to_le_bytes());
+        header[5..].copy_from_slice(&packet);
+        s.write_all(&header).expect("publish native frame header");
+        s.write_all(&frame.rgba).expect("publish native frame payload");
+    }
+    u64::from(payload_len) + 5
+}
+
+/// Refreshes the GPU-resident `live` projection used by the native renderer. This is the same
+/// pack pass the legacy observation path runs inside `begin_live_frame`, without any readback.
+fn pack_live_for_native(world: &World, cap: u32) {
+    let mut encoder = world.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("native live projection"),
+    });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("native pack live"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&world.gpu.live_pipeline);
+        pass.set_bind_group(0, &world.live_bind, &[]);
+        pass.dispatch_workgroups(cap.div_ceil(64), 1, 1);
+    }
+    world.gpu.queue.submit(Some(encoder.finish()));
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeContoursControl {
+    enabled: bool,
+    channels: [u32; 4],
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeControl {
+    run: String,
+    sequence: u64,
+    camera: Option<[f32; 3]>,
+    color_mode: Option<u32>,
+    neural_gain: Option<f32>,
+    contours_fixed: Option<bool>,
+    optics: Option<[f32; 3]>,
+    optical_style: Option<String>,
+    edge_mode: Option<u32>,
+    core_scale: Option<f32>,
+    halo_radius: Option<f32>,
+    edge_fade: Option<f32>,
+    max_border_radius: Option<f32>,
+    contours: Option<Vec<NativeContoursControl>>,
+    fps: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    format: Option<String>,
+    quality: Option<u8>,
+}
+
+/// Atomically claimed, run-scoped presentation settings. Coalescing camera and style changes
+/// keeps the channel bounded; acknowledgements name the applied sequence.
+fn native_commands(
+    renderers: &mut [native::NativeRenderer],
+    out: &std::path::Path,
+    grid: u32,
+    run: &str,
+    applied_sequence: &mut u64,
+    fps: &mut u32,
+    width: &mut u32,
+    height: &mut u32,
+    format: &mut native::FrameFormat,
+    quality: &mut u8,
+) {
+    let control_path = out.join("native.control");
+    let claimed_path = out.join("native.control.claimed");
+    if claimed_path.exists() { let _ = fs::remove_file(&claimed_path); }
+    if fs::rename(&control_path, &claimed_path).is_ok() {
+        let response = fs::read_to_string(&claimed_path)
+            .map_err(|e| format!("cannot read presentation control: {e}"))
+            .and_then(|text| serde_json::from_str::<NativeControl>(&text)
+                .map_err(|e| format!("invalid presentation control: {e}")))
+            .and_then(|control| {
+                if control.run != run { return Err("run changed".into()); }
+                if control.sequence <= *applied_sequence { return Err("stale control sequence".into()); }
+
+                let camera = control.camera;
+                if camera.is_some_and(|v| !v.iter().all(|x| x.is_finite()) || !(0.5..=250.0).contains(&v[2])) {
+                    return Err("invalid camera settings".into());
+                }
+                let mode = control.color_mode;
+                if mode.is_some_and(|v| v > 8) { return Err("invalid color mode".into()); }
+                let neural_gain = control.neural_gain;
+                if neural_gain.is_some_and(|v| !v.is_finite() || !(1.0..=20.0).contains(&v)) {
+                    return Err("invalid neural color saturation".into());
+                }
+                let contours_fixed = control.contours_fixed;
+                let optics = control.optics;
+                if optics.is_some_and(|v| !v.iter().all(|x| x.is_finite()) || !(0.0..=1.0).contains(&v[0])
+                    || !(0.05..=8.0).contains(&v[1]) || !(0.0..=4.0).contains(&v[2])) {
+                    return Err("invalid optics settings".into());
+                }
+                let flutter_optics = match control.optical_style.as_deref() {
+                    None => None,
+                    Some("flutter") => Some(true),
+                    Some("peer") => Some(false),
+                    _ => return Err("invalid optical style".into()),
+                };
+                if control.edge_mode.is_some_and(|v| v > 3)
+                    || control.core_scale.is_some_and(|v| !(0.5..=2.0).contains(&v))
+                    || control.halo_radius.is_some_and(|v| !(0.2..=2.0).contains(&v))
+                    || control.edge_fade.is_some_and(|v| !(0.0..=1.0).contains(&v))
+                    || control.max_border_radius.is_some_and(|v| !(0.5..=8.0).contains(&v)) {
+                    return Err("invalid FLUTTER optics".into());
+                }
+                if control.contours.as_ref().is_some_and(|v| v.len() != renderers.len()
+                    || v.iter().any(|entry| entry.channels.iter().any(|&ch| ch > 16))) {
+                    return Err("invalid contour channel".into());
+                }
+                let next_fps = control.fps.unwrap_or(*fps);
+                if !(1..=60).contains(&next_fps) { return Err("invalid presentation FPS".into()); }
+                let next_width = control.width.unwrap_or(*width);
+                let next_height = control.height.unwrap_or(*height);
+                if !(1..=4096).contains(&next_width) || !(1..=4096).contains(&next_height)
+                    || u64::from(next_width) * u64::from(next_height) * 4 > 128 * 1024 * 1024 {
+                    return Err("native resolution exceeds supported frame limits".into());
+                }
+                let next_quality = control.quality.unwrap_or(*quality);
+                if !(1..=100).contains(&next_quality) { return Err("invalid JPEG quality".into()); }
+                let next_format = control.format.as_deref().map(native::FrameFormat::parse).transpose()?.unwrap_or(*format);
+                if next_format == native::FrameFormat::Offscreen { return Err("offscreen is benchmark-only".into()); }
+
+                if (next_width, next_height) != (*width, *height) {
+                    let old = (*width, *height);
+                    for index in 0..renderers.len() {
+                        if let Err(error) = renderers[index].resize(next_width, next_height) {
+                            for renderer in &mut renderers[..index] { let _ = renderer.resize(old.0, old.1); }
+                            return Err(error);
+                        }
+                    }
+                    *width = next_width;
+                    *height = next_height;
+                }
+                for (index, renderer) in renderers.iter_mut().enumerate() {
+                    if let Some([cx, cy, zoom]) = camera {
+                        let c = renderer.camera_mut();
+                        *c = native::NativeCamera { cx, cy, zoom };
+                        c.wrap(grid);
+                    }
+                    let style = renderer.style_mut();
+                    if let Some(value) = flutter_optics { style.flutter_optics = value; }
+                    if let Some(value) = control.edge_mode { style.edge_mode = value; }
+                    if let Some(value) = control.core_scale { style.core_scale = value; }
+                    if let Some(value) = control.halo_radius { style.halo_radius = value; }
+                    if let Some(value) = control.edge_fade { style.edge_fade = value; }
+                    if let Some(value) = control.max_border_radius { style.max_border_radius = value; }
+                    if let Some(value) = mode { style.color_mode = value; }
+                    if let Some(value) = neural_gain { style.neural_gain = value; }
+                    if let Some(value) = contours_fixed { style.contours_fixed = value; }
+                    if let Some([seam, exposure, bloom]) = optics {
+                        style.seam_strength = seam;
+                        style.exposure = exposure;
+                        style.bloom_strength = bloom;
+                    }
+                    if let Some(value) = control.contours.as_ref().and_then(|values| values.get(index)) {
+                        style.contours = value.enabled;
+                        style.contour_channels = value.channels;
+                    }
+                    renderer.set_format(next_format, next_quality);
+                }
+                *fps = next_fps;
+                *format = next_format;
+                *quality = next_quality;
+                *applied_sequence = control.sequence;
+                Ok(control.sequence)
+            });
+        let (sequence, ok, error) = match response {
+            Ok(sequence) => (sequence, true, serde_json::Value::Null),
+            Err(error) => (0, false, serde_json::Value::String(error)),
+        };
+        if let Ok(text) = fs::read_to_string(&claimed_path) {
+            let request = serde_json::from_str::<serde_json::Value>(&text).ok();
+            let ack = serde_json::json!({"run": request.as_ref().and_then(|v| v.get("run")),
+                "sequence": if sequence != 0 { serde_json::json!(sequence) } else { request.as_ref().and_then(|v| v.get("sequence")).cloned().unwrap_or(serde_json::Value::Null) },
+                "ok": ok, "error": error});
+            let ack_path = out.join("native.control.ack");
+            let ack_tmp = out.join("native.control.ack.tmp");
+            if fs::write(&ack_tmp, serde_json::to_vec(&ack).unwrap_or_default()).is_ok() {
+                let _ = fs::remove_file(&ack_path);
+                let _ = fs::rename(ack_tmp, ack_path);
+            }
+        }
+        let _ = fs::remove_file(&claimed_path);
+    }
+    if let Ok(text) = fs::read_to_string(out.join("native.pick")) {
+        let v: Vec<u32> = text.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+        if v.len() == 5 && (v[1] as usize) < renderers.len() {
+            let picked = renderers[v[1] as usize].pick(v[2], v[3], v[4]);
+            let answer = match picked {
+                Ok(p) => serde_json::json!({"request_id":v[0],"slot":p.slot,"born":p.born,
+                    "founder":p.founder,"generation":p.generation,"sequence":p.frame_sequence,"tick":p.frame_tick}),
+                Err(error) => serde_json::json!({"request_id":v[0],"error":error}),
+            };
+            let ack_tmp = out.join("native.pick.ack.tmp");
+            if fs::write(&ack_tmp, serde_json::to_vec(&answer).unwrap_or_default()).is_ok() {
+                let _ = fs::remove_file(out.join("native.pick.ack"));
+                let _ = fs::rename(ack_tmp, out.join("native.pick.ack"));
+            }
+        }
+        let _ = fs::remove_file(out.join("native.pick"));
+    }
+}
+
 fn view_settings(out: &std::path::Path) -> (u32, u32) {
     let Ok(text) = fs::read_to_string(out.join("view.settings")) else {
         return (0, 0);
@@ -2769,7 +3088,7 @@ fn main() {
         return;
     }
     if env::args().any(|x| x == "--help") {
-        println!("flutter-wgpu --list-adapters | --limits | [--batch 1..32] [--checkpoint FILE] [--evaluation-map FILE] [--resume FILE] [--medium-flow 0..2] [--daughter-noise -1..100] [--genome-groups 0..64] [--cohort-percent 10,20,30,40 --genome-seed N --spatial-seed N --bank-input JSON --bank-output JSON] --adapters 0,0,0 --grid 64 --initial 256 --capacity 3072 --seed 42 --ticks 2000 --every 20 --out out --perturb position|weight|none --slot 0 --delta 0.001 [--intervention-tick 0 --weight-index 0 --target-mode 0..3] [--verify-weights] [--supply 75 --basal 10 --move-cost 6 --crowd 2 --max-age 0 --mutation-rate 0.005 --mutation-step 0.12 --signal-decay 16 --resource-mode 2 --donation 1 --uptake 64 --signal-diff 8 --pressure 0 --affinity 0 --chemotaxis 0 --reach 3 --source-period 3000 --source-radius 7 --reserve-diff 32 --reserve-decay 128 --morphogen-scale 0 --sensor-frame 0 --brain-period 1 --memory-percent 100 --birth-density 0 --controller-mode 0 --pulse-period 0 --signal-cost 0 --cic 0 --ambient 0 --immigration-period 0 --smooth-transport 0 --directional-signals 0 --hidden-size 64 --niche-strength 0 --chemistry-strength 0 --age-cost 0 --division-cost 0 --trait-mutation 0.06 --polar-signals 0 --alignment-strength 0 --polar-turn 15 --polar-decay 32 --native-fields 0 --mutation-budget -1] [--quorum-metabolism 0|1 --quorum-eta-percent 100..140 --corpse-field 0|1 --bilateral-sensing 0|1 --resource-thermostat 0|1 --population-pi 0|1] [--initial-weight-percent 100..400 --initial-nutrient -1..4096 --founder-memory-percent 0..25 --flow-relax-percent 0..20 --energy-gated-turnover 0|1 --division-threshold 1..4096 --coarse-diffusion-divisor 0|4..128 --nutrient-diffusion-divisor 4..128 --emission-units 1..256 --emission-cost-divisor 1..256 --relative-sensing 0|1 --effort-metabolism 0|1] [--food-particles 0|1 --predation 0|1 --food-spawn-permille 0..1000 --food-energy 1..4096 --food-decay 1..4096 --food-efficiency-percent 0..100 --predation-ratio-percent 101..1000 --predation-efficiency-percent 0..100] [--legacy-live-readback] [--full-cell-layout] [--compact-cell-layout] [--gpu-profile] [--legacy-submit] [--ungrouped-live] [--hash-genomes] [--final-only-files] [--stream-port PORT --analysis-min-ms N --analysis-on-demand --live-telemetry --no-report-file --record-snapshots]");
+        println!("flutter-wgpu --list-adapters | --limits | [--batch 1..32] [--checkpoint FILE] [--evaluation-map FILE] [--resume FILE] [--medium-flow 0..2] [--daughter-noise -1..100] [--genome-groups 0..64] [--cohort-percent 10,20,30,40 --genome-seed N --spatial-seed N --bank-input JSON --bank-output JSON] --adapters 0,0,0 --grid 64 --initial 256 --capacity 3072 --seed 42 --ticks 2000 --every 20 --out out --perturb position|weight|none --slot 0 --delta 0.001 [--intervention-tick 0 --weight-index 0 --target-mode 0..3] [--verify-weights] [--supply 75 --basal 10 --move-cost 6 --crowd 2 --max-age 0 --mutation-rate 0.005 --mutation-step 0.12 --signal-decay 16 --resource-mode 2 --donation 1 --uptake 64 --signal-diff 8 --pressure 0 --affinity 0 --chemotaxis 0 --reach 3 --source-period 3000 --source-radius 7 --reserve-diff 32 --reserve-decay 128 --morphogen-scale 0 --sensor-frame 0 --brain-period 1 --memory-percent 100 --birth-density 0 --controller-mode 0 --pulse-period 0 --signal-cost 0 --cic 0 --ambient 0 --immigration-period 0 --smooth-transport 0 --directional-signals 0 --hidden-size 64 --niche-strength 0 --chemistry-strength 0 --age-cost 0 --division-cost 0 --trait-mutation 0.06 --polar-signals 0 --alignment-strength 0 --polar-turn 15 --polar-decay 32 --native-fields 0 --mutation-budget -1] [--quorum-metabolism 0|1 --quorum-eta-percent 100..140 --corpse-field 0|1 --bilateral-sensing 0|1 --resource-thermostat 0|1 --population-pi 0|1] [--initial-weight-percent 100..400 --initial-nutrient -1..4096 --founder-memory-percent 0..25 --flow-relax-percent 0..20 --energy-gated-turnover 0|1 --division-threshold 1..4096 --coarse-diffusion-divisor 0|4..128 --nutrient-diffusion-divisor 4..128 --emission-units 1..256 --emission-cost-divisor 1..256 --relative-sensing 0|1 --effort-metabolism 0|1] [--food-particles 0|1 --predation 0|1 --food-spawn-permille 0..1000 --food-energy 1..4096 --food-decay 1..4096 --food-efficiency-percent 0..100 --predation-ratio-percent 101..1000 --predation-efficiency-percent 0..100] [--legacy-live-readback] [--full-cell-layout] [--compact-cell-layout] [--gpu-profile] [--legacy-submit] [--ungrouped-live] [--hash-genomes] [--final-only-files] [--stream-port PORT --analysis-min-ms N --analysis-on-demand --live-telemetry --no-report-file --record-snapshots] [--native-observation --native-width N --native-height N --native-fps N --native-color 0..5 --native-format rgba|jpeg --native-quality 1..100 --native-supersample --native-force]");
         return;
     }
     let o = parse().unwrap_or_else(|e| panic!("{e}"));
@@ -2865,6 +3184,64 @@ fn main() {
     drop(c);
     drop(w);
     drop(f);
+    // Native observation is a sibling of the existing per-cell path: it consumes the same
+    // authoritative `live` GPU projection and never writes simulation buffers.
+    let native_requested = o.native_observation;
+    let mut native_format = native::FrameFormat::parse(&o.native_format)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut native_fps = o.native_fps;
+    let mut native_width = o.native_width;
+    let mut native_height = o.native_height;
+    let mut native_quality = o.native_quality;
+    let mut native_control_sequence = 0u64;
+    let mut native: Vec<native::NativeRenderer> = Vec::new();
+    let mut native_failure = None;
+    if native_requested {
+        let style = native::RenderStyle {
+            color_mode: o.native_color,
+            neural_gain: o.native_neural_gain,
+            supersample: o.native_supersample,
+            reference_population: o.initial,
+            ..Default::default()
+        };
+        for world in &worlds {
+            match native::NativeRenderer::new(
+                Arc::clone(&world.gpu.device),
+                Arc::clone(&world.gpu.queue),
+                o.cap,
+                o.grid,
+                o.live_stride() as u32 / 4,
+                o.cell_stride() as u32 / 4,
+                (o.cell_stride() as u32 / 4) - 5,
+                o.native_fields != 0,
+                o.polar_signals != 0,
+                o.cic != 0,
+                o.native_width,
+                o.native_height,
+                style,
+                native_format,
+                o.native_quality,
+            ) {
+                Ok(renderer) => native.push(renderer),
+                Err(error) => { native_failure = Some(error); break; }
+            }
+        }
+    }
+    let native_mode = native_requested && native.len() == worlds.len();
+    if !native_mode && native_requested {
+        eprintln!("Native renderer initialization failed; using the legacy observation renderer: {}",
+            native_failure.as_deref().unwrap_or("incomplete renderer set"));
+        native.clear();
+    }
+    let backend_tmp = o.out.join("native.backend.tmp");
+    if fs::write(&backend_tmp, if native_mode {"native"} else {"legacy"}).is_ok() {
+        let _ = fs::rename(backend_tmp, o.out.join("native.backend"));
+    }
+    let mut last_native: Option<Instant> = None;
+    let mut native_viewer_lease = NativeViewerLease::new();
+    let mut native_bytes = 0u64;
+    let mut native_frames = 0u64;
+    let mut native_published = 0u64;
     let telemetry: Vec<_> = if o.live_telemetry && stream.is_some() { worlds.iter().map(|w| telemetry::Reduction::new(w,&o)).collect() } else { Vec::new() };
     let mut last_telemetry: Option<Instant> = None;
     let mut telemetry_bytes=0u64;
@@ -2925,9 +3302,15 @@ fn main() {
     for tick in start_tick..=horizon {
         final_tick = tick;
         let tick_start = Instant::now();
-        let control_poll=checked.elapsed().as_millis()>=50;
+        let native_viewer_active = native_mode && native_viewer_lease.active(&o.out, &o.native_run_id);
+        let control_poll=tick==start_tick || checked.elapsed().as_millis()>=50;
         if control_poll {
             visual = view_settings(&o.out);
+            if !native.is_empty() {
+                native_commands(&mut native, &o.out, o.grid, &o.native_run_id,
+                    &mut native_control_sequence, &mut native_fps, &mut native_width,
+                    &mut native_height, &mut native_format, &mut native_quality);
+            }
             if stream.is_some(){
                 field_mask_request=field_view::request_mask(&o.out,"fields.view",0,0x1ffff);
                 if o.live_field_control(){step_opt.field_mask=field_view::simulation_mask(&o);}
@@ -3011,7 +3394,10 @@ fn main() {
                 && last_analysis.map_or(true, |t| {
                     t.elapsed() >= Duration::from_millis(o.analysis_min_ms as u64)
                 });
-        if !video && (routine || ending || early || pausing || requested_analysis) {
+        // Native observation suppresses unsolicited detailed samples, not explicit recording.
+        // Explicit analysis requests and terminal/pause-boundary snapshots remain available.
+        if !video && (requested_analysis || (native_mode && (ending || pausing || (write_files && (routine || early))))
+            || (!native_mode && (routine || ending || early || pausing))) {
             if requested_analysis { manual_analysis_count += 1; requested_analysis = false; }
             let profile_start = Instant::now();
             let (snapshots, readback_ms) = snapshot_all(&worlds, &o);
@@ -3127,6 +3513,7 @@ fn main() {
                 analysis_stream_bytes += bytes.len() as u64 + 5;
                 if !telemetry.is_empty() {
                     let totals:Vec<_>=snapshots.iter().map(telemetry::Totals::from_snapshot).collect();
+
                     let packet=serde_json::to_vec(&serde_json::json!({"tick":tick,"worlds":totals,"field_mask":applied_field_mask})).unwrap();
                     publish(&mut stream,3,&packet).expect("publish telemetry");
                     telemetry_bytes+=packet.len() as u64+5; wire_bytes+=packet.len() as u64+5; telemetry_samples+=1; last_telemetry=Some(Instant::now());
@@ -3179,6 +3566,7 @@ fn main() {
         if !telemetry.is_empty() && last_telemetry.map_or(true,|t|t.elapsed()>=Duration::from_secs(1)) {
             let started=Instant::now();
             let totals:Vec<_>=telemetry.iter().zip(&worlds).map(|(r,w)|r.sample(w)).collect();
+
             let packet=serde_json::to_vec(&serde_json::json!({"tick":tick,"worlds":totals,"field_mask":applied_field_mask})).unwrap();
             publish(&mut stream,3,&packet).expect("publish telemetry");
             telemetry_bytes+=packet.len() as u64+5; wire_bytes+=packet.len() as u64+5; telemetry_samples+=1;
@@ -3190,7 +3578,7 @@ fn main() {
             publish_pending_live(pending_live.pop_front().unwrap(), &worlds, &o, &mut stream,
                 &mut perf, &mut counts, &mut latency, &mut live_publish_age, &mut wire_bytes, &mut disk_bytes);
         }
-        if !video && visual.0 > 0
+        if !video && visual.0 > 0 && !native_mode
             && (tick == start_tick || ending || pausing
                 || last_live.map_or(true, |t| t.elapsed().as_secs_f64() >= 1.0 / visual.0 as f64))
         {
@@ -3208,8 +3596,39 @@ fn main() {
             } else { live_skipped += 1; }
             last_live = Some(Instant::now());
         }
-        if !video && stream.is_some() {
-            let bytes=field_view.service(&worlds,&o,&mut stream,tick,if visual.0>0 {field_mask_request}else{0},ending||pausing);
+        // Native presentation path: no per-cell readback, no browser reconstruction. The GPU
+        // renders directly from the authoritative live projection into an offscreen target and
+        // only the finished image is staged. Independent camera/FPS changes never touch a tick.
+        if !native.is_empty() && !video {
+            // Retire completions before checking the next frame's admission gate.
+            for (i, r) in native.iter_mut().enumerate() {
+                if let Some(frame) = r.poll_frame() {
+                    native_bytes += publish_native(&mut stream, &frame, i);
+                    native_published += 1;
+                }
+            }
+            let wanted = o.native_force || (native_viewer_active && visual.0 > 0) || ending || pausing;
+            let due = wanted && (tick == start_tick || ending || pausing
+                || last_native.map_or(true, |t| {
+                    t.elapsed().as_secs_f64() >= 1.0 / native_fps as f64
+                }));
+            if due {
+                for (i, r) in native.iter_mut().enumerate() {
+                    if r.can_begin_frame() { pack_live_for_native(&worlds[i], o.cap); }
+                    if r.begin_frame(&worlds[i].live, &worlds[i].cells, &worlds[i].field, tick, submitted).is_some() { native_frames += 1; }
+                }
+                // Preserve the requested presentation cadence across tick boundaries.
+                // Reset after a missed full interval rather than accumulating catch-up
+                // work; never submit more than one image per simulation observation.
+                let now = Instant::now();
+                let period = Duration::from_secs_f64(1.0 / native_fps as f64);
+                let scheduled = last_native.map(|t| t + period).unwrap_or(now);
+                last_native = Some(if ending || pausing || scheduled > now
+                    || now.saturating_duration_since(scheduled) >= period { now } else { scheduled });
+            }
+        }
+        if !video && stream.is_some() && (!native_mode || field_mask_request != 0) {
+            let bytes=field_view.service(&worlds,&o,&mut stream,tick,if visual.0>0 || native_mode {field_mask_request}else{0},ending||pausing);
             field_stream_bytes+=bytes; wire_bytes+=bytes;
         }
         if pausing && pause.exists() && !ending {
@@ -3233,14 +3652,56 @@ fn main() {
             let ack = o.out.join("paused.ack");
             fs::write(&ack, tick.to_string()).unwrap();
             let pause_start = Instant::now();
+            let mut paused_checked = Instant::now();
+            let mut paused_native_dirty = true;
+            let mut paused_native_sequence = native_control_sequence;
+            let mut paused_native_visible = false;
             while pause.exists() && !o.out.join("stop.request").exists() {
-                if stream.is_some(){
-                    if !video {video_feed::checkpoint_request(&o,&worlds,tick,&adapter,applied_field_mask);}
-                    let mask=field_view::request_mask(&o.out,"fields.view",0,0x1ffff);
-                    let bytes=field_view.service(&worlds,&o,&mut stream,tick,if view_settings(&o.out).0>0 {mask}else{0},false);
-                    field_stream_bytes+=bytes;wire_bytes+=bytes;
+                if paused_checked.elapsed() >= Duration::from_millis(50) {
+                    visual = view_settings(&o.out);
+                    if !native.is_empty() {
+                        native_commands(&mut native, &o.out, o.grid, &o.native_run_id,
+                            &mut native_control_sequence, &mut native_fps, &mut native_width,
+                            &mut native_height, &mut native_format, &mut native_quality);
+                    }
+                    if stream.is_some(){
+                        if !video {video_feed::checkpoint_request(&o,&worlds,tick,&adapter,applied_field_mask);}
+                        let mask=field_view::request_mask(&o.out,"fields.view",0,0x1ffff);
+                        let bytes=field_view.service(&worlds,&o,&mut stream,tick,if visual.0>0 || native_mode {mask}else{0},false);
+                        field_stream_bytes+=bytes;wire_bytes+=bytes;
+                    }
+                    paused_checked = Instant::now();
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                for (i, renderer) in native.iter_mut().enumerate() {
+                    if let Some(frame) = renderer.poll_frame() {
+                        native_bytes += publish_native(&mut stream, &frame, i);
+                        native_published += 1;
+                    }
+                }
+                let visible = !native.is_empty() && !video && (o.native_force
+                    || (visual.0 > 0 && native_viewer_lease.active(&o.out, &o.native_run_id)));
+                if (visible && !paused_native_visible) || paused_native_sequence != native_control_sequence {
+                    paused_native_dirty = true;
+                }
+                paused_native_visible = visible;
+                paused_native_sequence = native_control_sequence;
+                // A paused, unchanged world has no new pixels. Render promptly on controls or
+                // viewer activation; retain a cheap one-second retry/heartbeat for recovery.
+                if visible && (paused_native_dirty || last_native.map_or(true, |t| t.elapsed() >= Duration::from_secs(1)))
+                    && last_native.map_or(true, |t| t.elapsed().as_secs_f64() >= 1.0 / native_fps as f64) {
+                    let mut all_submitted = true;
+                    for (i, renderer) in native.iter_mut().enumerate() {
+                        // The pause-boundary frame may have been skipped due to backpressure.
+                        // Refresh the committed projection before an accepted paused frame.
+                        if renderer.can_begin_frame() { pack_live_for_native(&worlds[i], o.cap); }
+                        if renderer.begin_frame(&worlds[i].live, &worlds[i].cells, &worlds[i].field, tick, submitted).is_some() {
+                            native_frames += 1;
+                        } else { all_submitted = false; }
+                    }
+                    paused_native_dirty = !all_submitted;
+                    last_native = Some(Instant::now());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             if o.live_field_control(){step_opt.field_mask=field_view::simulation_mask(&o);}
             paused_time += pause_start.elapsed();
@@ -3291,6 +3752,19 @@ fn main() {
     let bytes=field_view.finish(&mut stream);field_stream_bytes+=bytes;wire_bytes+=bytes;
     for gpu in devices.values() {
         gpu.finish_profile_readbacks();
+        gpu.device.poll(wgpu::Maintain::Wait);
+    }
+    // Retire in-flight native frames at terminal boundaries without extending the tick horizon.
+    for _ in 0..32 {
+        let mut any = false;
+        for (i, r) in native.iter_mut().enumerate() {
+            any |= r.has_pending();
+            if let Some(frame) = r.poll_frame() {
+                native_bytes += publish_native(&mut stream, &frame, i);
+            }
+        }
+        if !any { break; }
+        std::thread::sleep(Duration::from_millis(4));
     }
     if let Some(path) = &o.save {
         checkpoint::save(path, &o, &worlds[0], final_tick, &adapter).expect("save world A");
@@ -3353,6 +3827,12 @@ fn main() {
         "analysis_stream_bytes":analysis_stream_bytes,"live_stream_bytes":wire_bytes.saturating_sub(analysis_stream_bytes),
         "live_samples_per_second":counts[2] as f64 / wall_seconds.max(1e-9),
         "analysis_samples_per_second":counts[1] as f64 / wall_seconds.max(1e-9),
+        "native_observation":native_mode,"native_resolution":[o.native_width,o.native_height],
+        "native_fps_target":o.native_fps,"native_format":o.native_format.clone(),
+        "native_color_mode":o.native_color,"native_supersample":o.native_supersample,
+        "native_frames_attempted":native_frames,"native_stream_bytes":native_bytes,
+        "native_frames_published":native_published,
+        "native_delivered_fps":native_published as f64 / wall_seconds.max(1e-9),
         "notes":"V2 readback latency ends at host map callback (includes queue wait and polling cadence). Publish age includes retirement, pack and transport. V1 latency included delayed retirement; not directly comparable. GPU buffer totals exclude driver memory. CPU intervals include waits; kernel times require --gpu-profile."
     });
     let _ = fs::write(

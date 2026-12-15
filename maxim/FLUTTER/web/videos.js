@@ -37,15 +37,15 @@ function createVideoRenderer(job){
  function dispose(){optics?.dispose();fieldRenderer?.dispose();down?.dispose();holder.remove();}
  try{particle=canvas();optics=createParticleLayer(particle,{recording:true});particle=optics.canvas||particle;composite=canvas();ctx=composite.getContext('2d',{alpha:false,willReadFrequently:false});if(!ctx)throw Error('Video canvas unavailable');if(channels.length){fieldCanvas=canvas();try{fieldRenderer=FlutterFieldView.renderer(fieldCanvas,signalPalette);}catch(e){fieldCanvas.remove();fieldCanvas=null;}}
  down=downsampler(job.width,job.height,holder);}catch(e){dispose();throw e;}
- const contourState={};
+ const contourState={},instanceBuffers={},positionSample={},positionColors=[0,0],colorScratch={identity:[0,0,0],neural:[0,0,0],gain:[0,0,0]};
  function render(packet){const {frame,field}=packet,rows=frame.worlds[index];if(!rows)throw Error('Missing selected world');const prior=prev?.map,blend=Number(style.neuralSmoothing)===0?1:1-Math.exp(-Math.max(1,frame.tick-(prev?.tick??frame.tick-1))/Number(style.neuralSmoothing)),map=new Map();for(const p of rows){const key=identity(p);if(p.hidden){const raw=neuralChroma(p.hidden),old=prior?.get(key)?.chroma;if(old){raw[0]=old[0]+blend*(raw[0]-old[0]);raw[1]=old[1]+blend*(raw[1]-old[1]);}p.chroma=raw;}map.set(key,p);}
   if(job.follow==='selected'){const sel=job.style.selected,p=rows.find(p=>p.slot===sel.slot&&p.born===sel.born);if(p){camera.x=p.x/frame.grid;camera.y=p.y/frame.grid;}}else if(job.follow==='organism')followOrganism(rows,frame.grid,camera);
-  frame.alpha=1;frame.maps=style.motionTrails&&prior?frame.worlds.map((_,i)=>i===index?prior:null):null;
+  frame.alpha=1;frame.maps=null;
   const kind=style.field||'off',fixed=!!style.fixedContours||kind==='contoursFixed',fw=field?.worlds[index];if(job.field_mask&&!fw)throw Error('Missing requested recording field data');
   ctx.setTransform(w/logicalW,0,0,h/640,0,0);ctx.fillStyle='#070d14';ctx.fillRect(0,0,logicalW,640);
   if(fw&&maskForBackground(kind)){const arr=kind==='food'?fw.food:kind==='reserve'?fw.reserve:kind==='resource'?fw.resources:kind==='density'?fw.density:kind==='smooth'?smoothCached(fw,field.n):kind==='polar'?fw.signals[11]:null;bg(ctx,field.n,arr,kind,kind==='polar'?fw.signals[12]:null,camera,logicalW);}
   if(style.worldBoundary)drawWorldBounds(ctx,camera,logicalW);
-  const geometry=buildInstances(frame,index,camera,style,w,h,{config:job.config,cohesion:style.color==='cohesion'?FlutterMorphology.cohesion(rows,frame.grid):null,selected:job.style.selected,overlay:channels.length>0||maskForBackground(kind)!==0||style.worldBoundary},logicalW);
+  const geometry=buildInstances(frame,index,camera,style,w,h,{config:job.config,cohesion:style.color==='cohesion'?FlutterMorphology.cohesion(rows,frame.grid):null,selected:job.style.selected,instanceBuffers,positionSample,positionColors,colorScratch},logicalW);
   optics.paint(geometry.data,geometry.micro,geometry.settings);ctx.setTransform(1,0,0,1,0,0);ctx.drawImage(particle,0,0);
   if(channels.length){if(fieldRenderer&&fieldRenderer.paint(field,index,channels,camera,fixed,[w,h]))ctx.drawImage(fieldCanvas,0,0);else{ctx.setTransform(w/logicalW,0,0,h/640,0,0);contours(ctx,fw,field.n,contourState,channels,!fixed,camera,logicalW);ctx.setTransform(1,0,0,1,0,0);}}
   prev={tick:frame.tick,map};return down.read(composite);

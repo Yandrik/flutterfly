@@ -1,0 +1,139 @@
+{
+  "analysis_encode_publish_seconds": 1.1922717999999999,
+  "analysis_json_bytes": 537138844,
+  "analysis_min_ms": 750,
+  "analytical_readback_latency_ms_p50_p95_p99": [
+    92.13300000000001,
+    186.98999999999998,
+    190.3135
+  ],
+  "canonical_genome_bytes_per_world": 291000000,
+  "capacity": 25000,
+  "checkpoint_cell_record_bytes_per_slot": 392,
+  "cohort_sizes": [
+    2813,
+    2813,
+    2812,
+    2812
+  ],
+  "configured_ticks": 0,
+  "counts": [
+    7457,
+    39,
+    256,
+    234
+  ],
+  "cpu_wall_stage_seconds": {
+    "analytics_read_and_decode": 5.1779120999999995,
+    "live_map_pack_and_publish": 0.7881007000000001,
+    "live_schedule": 0.05039440000000004,
+    "queue_backpressure": 36.50128389999999,
+    "submit": 0.9310819000000021
+  },
+  "device_genome_entries": 25000,
+  "final_only_files": false,
+  "frame_file_bytes_attempted": 0,
+  "frozen_bank": false,
+  "genome_entries": 25000,
+  "gpu_buffer_bytes": 318252560,
+  "gpu_cell_layout": "compact-H16",
+  "gpu_cell_record_bytes_per_slot": 296,
+  "gpu_profile": [
+    {
+      "adapter_index": 0,
+      "genome_shader_shard_floats": 4294967295,
+      "genome_shard_bytes": 291000000,
+      "genome_shards_per_world": 1,
+      "profile": {
+        "adapter": "NVIDIA GeForce RTX 4050 Laptop GPU",
+        "enabled": true,
+        "passes": {
+          "claim_birth": {
+            "mean_ms": 0.007104,
+            "p50_ms": 0.00704,
+            "p95_ms": 0.007616,
+            "p99_ms": 0.007808,
+            "samples": 32
+          },
+          "clear": {
+            "mean_ms": 0.11788799999999999,
+            "p50_ms": 0.118304,
+            "p95_ms": 0.120032,
+            "p99_ms": 0.120928,
+            "samples": 32
+          },
+          "deposit": {
+            "mean_ms": 0.025062,
+            "p50_ms": 0.019488,
+            "p95_ms": 0.022912,
+            "p99_ms": 0.191008,
+            "samples": 32
+          },
+          "diffuse": {
+            "mean_ms": 0.101504,
+            "p50_ms": 0.101952,
+            "p95_ms": 0.102624,
+            "p99_ms": 0.10992,
+            "samples": 32
+          },
+          "finalize": {
+            "mean_ms": 0.08854100000000002,
+            "p50_ms": 0.088448,
+            "p95_ms": 0.093376,
+            "p99_ms": 0.093856,
+            "samples": 32
+          },
+          "propose": {
+            "mean_ms": 2.968522000000001,
+            "p50_ms": 2.89344,
+            "p95_ms": 3.244928,
+            "p99_ms": 3.285728,
+            "samples": 32
+          },
+          "settle": {
+            "mean_ms": 0.390764,
+            "p50_ms": 0.38256,
+            "p95_ms": 0.401184,
+            "p99_ms": 0.590912,
+            "samples": 32
+          },
+          "spawn": {
+            "mean_ms": 0.44592099999999996,
+            "p50_ms": 0.432768,
+            "p95_ms": 0.578208,
+            "p99_ms": 0.636896,
+            "samples": 32
+          }
+        },
+        "requested": true,
+        "sample_ticks": 32,
+        "timestamp_query_supported": true,
+        "warmup_ticks": 16
+      }
+    }
+  ],
+  "gpu_staging_bytes_allocated": 17508416,
+  "live_bytes_per_slot": 96,
+  "live_ms_first_4096_p50_p95_p99": [
+    356.9529,
+    428.6178,
+    444.3299
+  ],
+  "live_readback_groups_per_sample": 1,
+  "live_readback_latency_ms_p50_p95_p99": [
+    356.9529,
+    428.6178,
+    444.3299
+  ],
+  "live_readback_source_bytes_per_slot": 96,
+  "live_wire_format": "FLV3",
+  "notes": "Readback latency is host-observed time from mapped-copy scheduling to map completion; it includes queue wait and can overlap simulation work. GPU buffer and staging totals are engine allocations, not total board VRAM. CPU stage intervals include waits; kernel times require --gpu-profile.",
+  "record_snapshots": false,
+  "requested_batch": 1,
+  "stream_bytes": 974878943,
+  "tick_submissions": 7457,
+  "ticks": 7457,
+  "wall_seconds": 44.7939654,
+  "wall_ticks_per_second": 166.47331696157448,
+  "worlds": 1
+}

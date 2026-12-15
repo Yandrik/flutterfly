@@ -1,0 +1,62 @@
+# Rust build output
+/target/
+/out*/
+**/*.rs.bk
+*.pdb
+
+# Generated simulation and research output
+/runs/
+/studies/
+/discovery/
+/benchmarks/
+/checkpoints/
+/checkpoints-*/
+
+# Python environments, bytecode, and test caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Local environment settings and secrets
+.env
+.env.*
+!.env.example
+!.env.template
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/workspace.xml
+.idea/tasks.xml
+.idea/shelf/
+.idea/httpRequests/
+*.swp
+*.swo
+*~
+*.tmp
+*.bak
+
+/kernel-candidates/
+
+# Opt-in video and candidate campaign output
+/videos/
+/campaigns/
+/profiles/
+/exports/
+/reference/target/
+/reference/out*/
+/node_modules/
+/web/node_modules/
+/playwright-report/
+/test-results/
+# Captured UI evidence is opt-in; the regression writes this specific image.
+/docs/evidence/v037/observatory.png

@@ -1,10 +1,30 @@
-# FLUTTER 0.40
+# FLUTTER 0.52
 
 GPU neural-particle artificial life, deterministic counterfactual experiments and evolutionary discovery. One Rust/wgpu simulator, Python manager and browser observatory. This is not the Flutter UI toolkit.
 
 The authoritative application version is `application-version` in `Cargo.toml` under `[package.metadata.flutter]`. The manager reads that value for `/api/meta`; the browser renders it from the manager response. The Rust package version (`0.22.0`) is an independent internal package identity and is not the application release.
 
-**v0.40:** consistent global environment randomization with genome protection, aligned help controls, and independent FLUTTER intensity with brighter defaults. Global draws may switch between regulated turnover and energy-dependent survival, with compatible feedback settings. New named setups preserve the intensity; older named setups use legacy intensity 1. See `docs/OBSERVATION_v040.md`.
+**v0.52:** Scale-capped inset cores and conforming halos, thinner adaptive optical detail, GPU render timestamps and overlapped bounded JPEG receive/decode. See `docs/NATIVE_OBSERVATION.md`.
+
+**v0.51:** Voronoi-inset energy-scaled cores with rounded contact deformation and a screen-space padding rule, plus reusable JPEG input scratch storage. See `docs/NATIVE_OBSERVATION.md` and `docs/RENDER_STREAM_REVIEW_v051.md`.
+
+**v0.50:** Screen-space optical LOD (contacts → exterior envelopes → points), bounded rim/fade width and compact per-world rendering diagnostics beneath telemetry. See `docs/NATIVE_OBSERVATION.md`.
+
+**v0.49:** Fixed optical scale per run, capped native envelope radius, balanced environment randomization with opt-in broad exploration, and a configuration-based survivability/energy-support indicator. See `docs/NATIVE_OBSERVATION.md` for semantics and validation.
+
+**v0.48:** Subpixel analytic mutual-contact rims, smoothly resolved coarse halos, and a full-width aspect-aware native viewport between anchored display controls and telemetry. See `docs/NATIVE_OBSERVATION.md` for scope and validation.
+
+**v0.47:** GPU screen-space optical distance field with merged exterior rims, signed recurrent-state neural contrast, smooth two-part edge falloff and ID-only boundary rasterization. See `docs/NATIVE_OBSERVATION.md` for scope and verification.
+
+**v0.46:** Continuous translucent edge fades, exposed lineage envelopes, independent full-height viewport and fullscreen, renderer settings tab, and bounded frame-production scheduling. See `docs/NATIVE_OBSERVATION.md` for the validation boundary.
+
+**v0.45:** Native observation restores the FLUTTER glass-and-core visual language; peer soft microscopy is a separate live optical style. Native canvases initialize before analytical snapshots, and the renderer backend is selected for the next run. See `docs/NATIVE_OBSERVATION.md` for controls and the v0.45 patch validation boundary.
+
+**v0.44:** cell clicks select the Voronoi region under the pointer, and the redundant Focus cell button is gone. The edge shading is antialiased with a restrained directional rim; selectable Soft glass, Lineage contact, Neural contrast and Color affinity rules tune neighboring-cell boundaries.
+
+**v0.43:** display settings now use one titled sidebar group with aligned checkboxes and compact sliders. Cell-edge fade and opacity are adjustable, and help tooltips open on hover or stay pinned on click. Redundant zoom, group-focus and freeze-view controls were removed.
+
+**v0.42:** restored full Voronoi cell regions at every zoom. Each edge carries a blend of its touching cell colors that fades to transparency halfway toward the vitality-sized core. Display settings moved beside the canvas. The v0.41 buffer reuse and startup fixes remain; v0.40 ecology and setup changes are documented in `docs/OBSERVATION_v040.md`.
 
 ## Start
 

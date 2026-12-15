@@ -1,0 +1,131 @@
+{
+  "base64": {
+    "tick": 64,
+    "state": [
+      "80d1ec361a9f0863",
+      "80d1ec361a9f0863",
+      "80d1ec361a9f0863"
+    ],
+    "population": 156,
+    "genomes": "94c216dec073db34",
+    "ac": true
+  },
+  "base": {
+    "tick": 128,
+    "state": [
+      "2d5f1df24e28ef94",
+      "2d5f1df24e28ef94",
+      "2d5f1df24e28ef94"
+    ],
+    "population": 216,
+    "genomes": "dd12ae2a798b687c",
+    "ac": true
+  },
+  "base128": {
+    "tick": 128,
+    "state": [
+      "2d5f1df24e28ef94",
+      "2d5f1df24e28ef94",
+      "2d5f1df24e28ef94"
+    ],
+    "population": 216,
+    "genomes": "dd12ae2a798b687c",
+    "ac": true
+  },
+  "after128": {
+    "tick": 128,
+    "state": [
+      "2d5f1df24e28ef94",
+      "2d5f1df24e28ef94",
+      "2d5f1df24e28ef94"
+    ],
+    "population": 216,
+    "genomes": "dd12ae2a798b687c",
+    "ac": true
+  },
+  "binaries": {
+    "baseline.exe": "232143d4e03e82ee4fa8ad77724194a1a8862b6e1e39b164ce67f9b81cbdda75",
+    "study-build.exe": "211a01c8aeddf1c2509d917729c8cdebc2ab86c407de3c364b042e4acf873202",
+    "peer/debug/sim-server.exe": "e0110d2150af5c3bd67e04cc4158ad5e99ae96975b383d28f9464501f6148744",
+    "single/debug/sim-server.exe": "d5b284d2b80697927a2f6fde9fb3ae80b1f32bdfd8d42e9b769ef8fa5c8b5400",
+    "release/flutter-wgpu.exe": "16344b2ce67fc99832aff4791e932c6c054e237419c57cb62fdec40f7cb8f69d",
+    "peer/debug/flutter-reference.exe": "8da4f197b088cb6e7e97b7b4e103faf322c1f040a58040d902a28586b31edfbc"
+  },
+  "native_study_exe": "93D10C694FFE3365422CA9E57DBC008074BE68133B9C3CA2C6C95AAEBF1B1E0D",
+  "driver": "591.59",
+  "device": "NVIDIA GeForce RTX 4050 Laptop GPU 6141 MiB Vulkan index 0",
+  "revision": "cb3da3b3f79be24d49d949da92ba81cbe825b712",
+  "original_128_perf": {
+    "analysis_encode_publish_seconds": 0.0108047,
+    "analysis_json_bytes": 1811098,
+    "analysis_min_ms": 0,
+    "analytical_readback_latency_ms_p50_p95_p99": [
+      6.4716000000000005,
+      12.7452,
+      12.7452
+    ],
+    "canonical_genome_bytes_per_world": 3230000,
+    "capacity": 1250,
+    "checkpoint_cell_record_bytes_per_slot": 392,
+    "configured_ticks": 128,
+    "counts": [
+      128,
+      3,
+      0,
+      5
+    ],
+    "cpu_wall_stage_seconds": {
+      "analytics_read_and_decode": 0.0290842,
+      "live_map_pack_and_publish": 0.0,
+      "live_schedule": 0.0,
+      "queue_backpressure": 0.0107946,
+      "submit": 0.03806340000000001
+    },
+    "final_only_files": false,
+    "frame_file_bytes_attempted": 1811098,
+    "gpu_buffer_bytes": 13086504,
+    "gpu_cell_layout": "compact-H8",
+    "gpu_cell_record_bytes_per_slot": 168,
+    "gpu_profile": [
+      {
+        "adapter_index": 0,
+        "genome_shader_shard_floats": 4294967295,
+        "genome_shard_bytes": 3230000,
+        "genome_shards_per_world": 1,
+        "profile": {
+          "adapter": "NVIDIA GeForce RTX 4050 Laptop GPU",
+          "enabled": false,
+          "passes": {},
+          "requested": false,
+          "sample_ticks": 32,
+          "timestamp_query_supported": true,
+          "warmup_ticks": 16
+        }
+      }
+    ],
+    "gpu_staging_bytes_allocated": 4646432,
+    "live_bytes_per_slot": 48,
+    "live_ms_first_4096_p50_p95_p99": [
+      null,
+      null,
+      null
+    ],
+    "live_readback_groups_per_sample": 1,
+    "live_readback_latency_ms_p50_p95_p99": [
+      null,
+      null,
+      null
+    ],
+    "live_readback_source_bytes_per_slot": 48,
+    "live_wire_format": "FLV1",
+    "notes": "Readback latency is host-observed time from mapped-copy scheduling to map completion; it includes queue wait and can overlap simulation work. GPU buffer and staging totals are engine allocations, not total board VRAM. CPU stage intervals include waits; kernel times require --gpu-profile.",
+    "record_snapshots": true,
+    "requested_batch": 1,
+    "stream_bytes": 0,
+    "tick_submissions": 128,
+    "ticks": 128,
+    "wall_seconds": 0.0990924,
+    "wall_ticks_per_second": 1291.7236841574127,
+    "worlds": 3
+  }
+}

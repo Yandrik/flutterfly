@@ -1,0 +1,12 @@
+const assert=require('node:assert/strict'),m=require('../web/morphology.js');
+const n=32,uniform=Array.from({length:n*n},(_,i)=>({x:i%n+.5,y:Math.floor(i/n)+.5}));
+const field=new Uint32Array(n*n).fill(100),a=m.seamStats(uniform,field,n);
+assert.equal(a.xRatio,1);assert.equal(a.yRatio,1);assert.deepEqual(a.resourceX,{seam:0,interior:0});
+const ridge=uniform.filter(p=>p.x<2||p.x>=n-2);for(let y=0;y<n;y++)field[y*n]=300;
+const b=m.seamStats(ridge,field,n);assert.equal(b.xRatio,8);assert.equal(b.yRatio,1);assert.equal(b.resourceX.seam,200);assert(b.resourceX.interior<200);
+assert.equal(m.seamStats(ridge.map(p=>({x:(p.x+8)%n,y:p.y})),field,n).xRatio,0);
+const members=(a,b)=>new Set(Array.from({length:b-a},(_,i)=>String(a+i)));
+const old={tick:10,groups:[{id:7,members:members(0,30)}]},cur={tick:20,groups:[{id:7,members:members(0,15)},{id:8,members:members(15,30)}]};
+assert.deepEqual(m.splitCandidates(old,cur),[{parent:7,children:[{id:7,shared:15},{id:8,shared:15}],fromTick:10,toTick:20}]);
+assert.equal(m.splitCandidates(old,{tick:20,groups:[{id:7,members:members(0,30)}]}).length,0);
+console.log('PASS: uniform/seam/translated occupancy, energy seam contrast, observed split candidates.');

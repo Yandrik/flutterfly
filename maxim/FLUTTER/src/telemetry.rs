@@ -12,7 +12,7 @@ fn shader(feed:bool)->String{
 }
 #[derive(Serialize,Debug,PartialEq)]
 pub(super) struct Totals {
-    population:u64,births:u64,deaths:u64,immigrants:u64,total_energy:u64,
+    pub(super) population:u64,births:u64,deaths:u64,immigrants:u64,total_energy:u64,
     field_energy:u64,reserve_energy:u64,corpse_units:u64,mean_generation:f64,mean_age:f64,food_energy:u64,kills:u64,grazes:u64,
 }
 impl Totals {

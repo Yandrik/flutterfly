@@ -1,0 +1,21 @@
+{
+  "adapter": "0: AdapterInfo { name: \"NVIDIA GeForce RTX 4050 Laptop GPU\", vendor: 4318, device: 10465, device_type: DiscreteGpu, driver: \"NVIDIA\", driver_info: \"591.59\", backend: Vulkan }",
+  "capacity": 840000,
+  "tick": 1,
+  "state_hash": "ee306602f4e3d8d6",
+  "genome_hash": "328ee931f94c60d8",
+  "canonical_genome_bytes_per_world": 2170560000,
+  "genome_shards_per_world": 2,
+  "genome_shard_bytes": 2147483648,
+  "gpu_buffer_bytes": 2359798468,
+  "gpu_staging_bytes_allocated": 147750912,
+  "wall_ticks_per_second": 0.17013624374289937,
+  "build_fingerprints": {
+    "target\\x86_64-pc-windows-msvc\\release\\flutter-wgpu.exe": "b0d10a440fdc345fe0844f7eaf8c542b6952b6bdf053577afe374ec0a014f1a2",
+    "src\\main.rs": "fda83f9b2995f63621434d58ef49e130778104fbdf90ad9a35fa7f94ce0be1c2",
+    "src\\sim.wgsl": "8f2a0df0d901d451080706d61615d5c80b2ef0367070d13aaa5ec7000daeb760",
+    "src\\live.wgsl": "1c543a63b887e596817e611f8d3d152826524fc277df336ae39e1d91b667ae0f",
+    "tests\\sharded_capacity.py": "cce66ac675315326b75ef1c6c85c6a1f9527aba5b6dce3eb0f298ade317adcae"
+  },
+  "measurement_notes": "Current-build one-world, one-tick acceptance run on adapter 0 Vulkan. The engine allocated two genome bindings and verified the canonical logical genome across the shard boundary. Initialization and readback dominate reported wall TPS; it is not a throughput benchmark."
+}
