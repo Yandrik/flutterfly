@@ -1,2 +1,0 @@
-Contour renderer: Canvas2D
-PASS: repeated live fields, persistence (59837 alpha pixels), independent backgrounds, resize and zero mask without detailed sampling.

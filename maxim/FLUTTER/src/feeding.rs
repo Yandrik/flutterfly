@@ -8,31 +8,34 @@ pub(super) fn shader(o:&Opt)->String{
     // Reuse the exact generated layout, not a second hand-maintained Cell ABI.
     let base=o.shader_with_shards(u32::MAX);
     let prefix=base.split("@group(0) @binding(0)").next().unwrap();
-    format!("{prefix}\nconst PREDATION_RATIO:u32={}u;\nconst PREDATION_EFFICIENCY:u32={}u;\nconst FOOD_SPAWN:u32={}u;\nconst FOOD_ENERGY:u32={}u;\nconst FOOD_DECAY:u32={}u;\nconst FOOD_EFFICIENCY:u32={}u;\n{SOURCE}",o.predation_ratio_percent,o.predation_efficiency_percent,o.food_spawn_permille,o.food_energy,o.food_decay,o.food_efficiency_percent)
+    let lineage_capacity=if o.predation_lineage_diagnostics{o.lineage_founder_capacity().unwrap_or(1)}else{1};
+    format!("{prefix}\nconst PREDATION_RATIO:u32={}u;\nconst PREDATION_EFFICIENCY:u32={}u;\nconst FOOD_SPAWN:u32={}u;\nconst FOOD_ENERGY:u32={}u;\nconst FOOD_DECAY:u32={}u;\nconst FOOD_EFFICIENCY:u32={}u;\nconst LINEAGE_DIAGNOSTICS:u32={}u;\nconst LINEAGE_FOUNDER_CAPACITY:u32={}u;\nconst LINEAGE_METRIC_STRIDE:u32=6u;\n{SOURCE}",o.predation_ratio_percent,o.predation_efficiency_percent,o.food_spawn_permille,o.food_energy,o.food_decay,o.food_efficiency_percent,o.predation_lineage_diagnostics as u32,lineage_capacity)
 }
 pub(super) struct Pipelines{layout:wgpu::BindGroupLayout,pipes:Vec<wgpu::ComputePipeline>}
 impl Pipelines{
     pub(super) fn new(device:&wgpu::Device,o:&Opt)->Self{
-        let entries:Vec<_>=(0..7).map(|binding|wgpu::BindGroupLayoutEntry{binding,visibility:wgpu::ShaderStages::COMPUTE,ty:wgpu::BindingType::Buffer{ty:if binding==0{wgpu::BufferBindingType::Uniform}else{wgpu::BufferBindingType::Storage{read_only:binding==2}},has_dynamic_offset:false,min_binding_size:None},count:None}).collect();
+        let entries:Vec<_>=(0..8).map(|binding|wgpu::BindGroupLayoutEntry{binding,visibility:wgpu::ShaderStages::COMPUTE,ty:wgpu::BindingType::Buffer{ty:if binding==0{wgpu::BufferBindingType::Uniform}else{wgpu::BufferBindingType::Storage{read_only:binding==2}},has_dynamic_offset:false,min_binding_size:None},count:None}).collect();
         let layout=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:Some("feeding"),entries:&entries});
         let pl=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("feeding"),bind_group_layouts:&[&layout],push_constant_ranges:&[]});
         let module=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("feeding"),source:wgpu::ShaderSource::Wgsl(shader(o).into())});
-        let pipes=PHASES.iter().map(|&entry|device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some(entry),layout:Some(&pl),module:&module,entry_point:entry})).collect();
+        let pipes=PHASES.iter().map(|&entry|device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some(entry),layout:Some(&pl),module:&module,entry_point: Some(entry), compilation_options: Default::default(), cache: None, })).collect();
         Self{layout,pipes}
     }
 }
-pub(super) struct Feeding{pub(super) state:wgpu::Buffer,heads:wgpu::Buffer,meals:wgpu::Buffer,bind:wgpu::BindGroup}
+pub(super) struct Feeding{pub(super) state:wgpu::Buffer,pub(super) lineage_metrics:Option<wgpu::Buffer>,heads:wgpu::Buffer,meals:wgpu::Buffer,bind:wgpu::BindGroup}
 impl Feeding{
     pub(super) fn new(gpu:&Gpu,o:&Opt,cfg:&wgpu::Buffer,cells:&wgpu::Buffer,mid:&wgpu::Buffer,acc:&wgpu::Buffer)->Option<Self>{
         let pipes=gpu.feeding.as_ref()?;
         let heads=gpu.zero_storage("feeding spatial heads",u64::from(o.grid*o.grid)*4);
         let meals=gpu.zero_storage("feeding scratch",u64::from(o.cap)*20);
         let state=gpu.zero_storage("feeding committed state",state_words(o) as u64*4);
-        let entries:Vec<_>=[cfg,cells,mid,acc,&heads,&meals,&state].iter().enumerate().map(|(i,b)|wgpu::BindGroupEntry{binding:i as u32,resource:b.as_entire_binding()}).collect();
+        let metric_words=if o.predation_lineage_diagnostics{o.lineage_founder_capacity().unwrap_or(1) as u64*6}else{1};
+        let lineage_metrics=gpu.zero_storage("transient predation lineage metrics",metric_words*4);
+        let entries:Vec<_>=[cfg,cells,mid,acc,&heads,&meals,&state,&lineage_metrics].iter().enumerate().map(|(i,b)|wgpu::BindGroupEntry{binding:i as u32,resource:b.as_entire_binding()}).collect();
         let bind=gpu.device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("feeding"),layout:&pipes.layout,entries:&entries});
-        Some(Self{state,heads,meals,bind})
+        Some(Self{state,lineage_metrics:o.predation_lineage_diagnostics.then_some(lineage_metrics),heads,meals,bind})
     }
-    pub(super) fn bytes(&self)->u64{self.state.size()+self.heads.size()+self.meals.size()}
+    pub(super) fn bytes(&self)->u64{self.state.size()+self.heads.size()+self.meals.size()+self.lineage_metrics.as_ref().map_or(0,wgpu::Buffer::size)}
     pub(super) fn encode(&self,gpu:&Gpu,o:&Opt,enc:&mut wgpu::CommandEncoder,query_set:Option<&wgpu::QuerySet>,cursor:&mut u32,ranges:&mut Vec<ProfileRange>){
         enc.clear_buffer(&self.heads,0,None);
         for (i,pipeline) in gpu.feeding.as_ref().unwrap().pipes.iter().enumerate(){
@@ -47,8 +50,8 @@ impl Feeding{
 #[cfg(test)]
 #[test]
 fn feeding_shader_validates(){
-    for (h,dev,full) in [(8,0,false),(16,1,false),(32,1,false),(64,0,true),(16,1,true)]{
-        let o=Opt{hidden_size:h,developmental_controller:dev,full_cell_layout:full,food_particles:1,predation:1,..Opt::default()};
+    for (h,dev,full,lineage) in [(8,0,false,false),(16,1,false,false),(32,1,false,false),(64,0,true,false),(16,1,true,false),(16,1,false,true)]{
+        let o=Opt{hidden_size:h,developmental_controller:dev,full_cell_layout:full,food_particles:1,predation:1,predation_lineage_diagnostics:lineage,..Opt::default()};
         let m=naga::front::wgsl::parse_str(&shader(&o)).expect("feeding WGSL parse");
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(),naga::valid::Capabilities::all()).validate(&m).expect("feeding WGSL validation");
     }

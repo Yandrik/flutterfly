@@ -8,6 +8,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from engine_runtime import default_engine
 import kernel_lab
 
 ROOT = kernel_lab.ROOT
@@ -25,7 +26,7 @@ def run(cmd, log):
 
 
 def fingerprint(cargo):
-    files = [ROOT/'Cargo.toml',ROOT/'Cargo.lock',*sorted((ROOT/'src').rglob('*')),
+    files = [ROOT/'Cargo.toml',ROOT/'Cargo.lock',*sorted((ROOT/'src').rglob('*')), *sorted((ROOT/'crates').rglob('*')),
              *sorted((ROOT/'tools').glob('*.py'))]
     def version(command):
         try:
@@ -40,8 +41,7 @@ def fingerprint(cargo):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--config',type=Path,required=True)
-    default='x86_64-pc-windows-msvc/release/flutter-wgpu.exe' if os.name=='nt' else 'release/flutter-wgpu'
-    p.add_argument('--engine',type=Path,default=ROOT/'target'/default)
+    p.add_argument('--engine',type=Path,default=default_engine())
     p.add_argument('--variants',default='genome-tile32,stencil,propose-wg32')
     p.add_argument('--adapter',default='auto')
     p.add_argument('--ticks',type=int,default=2000)

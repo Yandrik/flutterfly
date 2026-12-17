@@ -1,5 +1,7 @@
 # Validation record — FLUTTER v0.40 synchronization
 
+This is a historical v0.40 record. Its `repo_cleanup_checks.py` result referred to a one-off cleanup helper removed on 2026-12-17; that command is not part of current validation.
+
 ## Environment
 
 - Windows x64, MSVC Build Tools 2022 and Windows SDK.
@@ -21,7 +23,7 @@
 | `node --check web/app.js` | Passed |
 | Manager version source | Python manager reports `0.40`, sourced from Cargo package metadata |
 | Normal launcher | Built/checked the locked MSVC release target and reached manager startup; the app process was stopped after this CLI smoke |
-| Browser interaction/render smoke | Not rerun in this synchronization; see the manual checklist in [Known issues](KNOWN_ISSUES.md) |
+| Browser interaction/render smoke | Not rerun in this synchronization; see the manual checklist in [Known issues](OPERATIONS.md) |
 
 The seven native tests covered evaluation maps; feeding conflicts, capacity and zero-yield protection; native field controls and projection; food-field projection; periodic boundary indexing at G24/G96/G128; and telemetry comparisons over seven configurations. The former `QueueId is invalid` native observation failures did not recur. No assertion was removed or weakened.
 

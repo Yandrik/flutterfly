@@ -1,9 +1,0 @@
-{
-  "yannik/crates/sim-core/src/config.rs": "0ea5ac25c703d5133cd43e60300ef99c25f83109270d66d87e43efd087745ee4",
-  "yannik/crates/sim-core/src/rnn.rs": "532daca4bb26ac6055e41dd22bccb47a9494952b40eff627dedaeba45014fd3f",
-  "yannik/crates/sim-core/shaders/cell_sense_rnn.wgsl": "466b3757a5d27c1dd9689dd1fb6b6b0bf0b36b33919ca9d54e51fad7ff7a08af",
-  "yannik/crates/sim-core/shaders/cell_uptake_demand.wgsl": "82682c706575d6ed35e31f992c85b78af6311e6d5c95d2088c64dba2f944af53",
-  "yannik/crates/sim-core/shaders/lifecycle_scan.wgsl": "1331a57b4a491ce81d66a42e953174f24689cc00d6ad8bc80798ab71061a9145",
-  "yannik/crates/sim-core/shaders/lifecycle_apply.wgsl": "d9f45e0222330cf819aa1d58b7e60297512270e9f5915bd49aef0a4f323d3fef",
-  "yannik_singlecell/crates/sim-core/src/config.rs": "0a3a43db9c959aa24e43021126d7fa56139828c1c6370b9ab6cffe4d3e6e69ef"
-}

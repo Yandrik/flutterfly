@@ -1,4 +1,4 @@
-> [Local integration and checkpoint commands](../../docs/INTEGRATION.md) · [Measured results](../../docs/BASELINE_BENCHMARKS.md) · [Peer audit](../../docs/PEER_COMPARISON.md) · [Merge plan](../../docs/MERGE_PLAN.md) | [Medium field study](../../docs/MEDIUM_FLOW.md)
+> [Local integration and checkpoint commands](../../docs/INTEGRATION.md) · [Measured results](../../docs/BASELINE_BENCHMARKS.md) · [Peer audit](../../docs/PEER_COMPARISON.md) · [Merge plan](../HISTORY.md) | [Medium field study](../../docs/MEDIUM_FLOW.md)
 
 # FLUTTER 0.20 — Shared Reference
 
@@ -16,7 +16,7 @@ The v0.19 host adds balanced founding-genome cohorts while retaining the validat
 
 The environment categories retain independent Shuffle and Reset controls. Shuffle now advances a deterministic profile sequence, covers all eligible profiles before repeating, and optionally varies numeric values. The shuffle seed and action sequence are independent of the simulation seed. General shuffling keeps genome allocation and closed frozen inheritance unchanged. Use Restart sequence to reproduce a draw; Undo restores settings, not the sequence. Save config exports exact values. Changes are staged for the next run.
 
-World & run settings includes geometry examples, local-only world shuffle and size reset. Select the world before applying a relative-radius environment. See [GENOME_COHORTS.md](../../docs/GENOME_COHORTS.md) for experiments, migration and current validation, and [ENVIRONMENT_LAB.md](../../docs/ENVIRONMENT_LAB.md) for the previous environment catalog.
+World & run settings includes geometry examples, local-only world shuffle and size reset. Select the world before applying a relative-radius environment. See [GENOME_COHORTS.md](../SIMULATION.md) for experiments, migration and current validation, and [ENVIRONMENT_LAB.md](../../docs/ENVIRONMENT_LAB.md) for the previous environment catalog.
 
 ## Shared reference (v0.20)
 
@@ -24,7 +24,7 @@ The main observatory and new standalone discovery runs start from **Reference (m
 
 **Renderer → Peer microscopy** applies a finite-radius, depth-tested Voronoi power-falloff with one-sided seams and sampled neural-state coloration. Switch back to FLUTTER to recover your selected color and glyph without restarting. The normal renderer and archive retain founder coloring. Peer microscopy is an approximation of the reference shader, not a port of its whole render pipeline.
 
-Exact native peer config downloads are next to the experiment selector. Run those files with the supplied `yannik/` engine, not FLUTTER. The 512² file preserves all 73 native clonal preset settings; 128² scales area and counts only. The optional 128² fixed-ambient control removes the resource thermostat and uses 6/1024 nominal energy injection; it retains peer lifecycle feedback. See [REFERENCE_PARITY.md](../../docs/REFERENCE_PARITY.md) for limitations, source evidence, native commands and the next integration plan.
+Exact native peer config downloads are next to the experiment selector. Run those files with the supplied `yannik/` engine, not FLUTTER. The 512² file preserves all 73 native clonal preset settings; 128² scales area and counts only. The optional 128² fixed-ambient control removes the resource thermostat and uses 6/1024 nominal energy injection; it retains peer lifecycle feedback. See [REFERENCE_PARITY.md](../REFERENCE.md) for limitations, source evidence, native commands and the next integration plan.
 
 ## First experiment
 
@@ -88,6 +88,6 @@ docs/                  current engine contract, validation, roadmap and historic
 
 Use a supported native Rust toolchain, Python 3.9+ and hardware Vulkan/DX12/Metal where supported by the current wgpu version. Run `python tests/run_reference.py`, `cargo test --release`, `cargo build --release`, then `python tools/launch.py --engine target/release/flutter-wgpu` (use `.exe` on Windows and the actual target directory). This is a manual path, not a tested Linux deployment. On Windows, use the launcher for MSVC/Windows SDK and Rust setup. If an installation needs a restart, complete it then rerun. If validation fails, keep the console output; the script will not silently skip a failed check.
 
-See [engine contract](../../docs/ENGINE.md), [validation status](../../docs/VALIDATION.md), and [roadmap](../../docs/ROADMAP.md). No physical membrane generation or functional multicellularity is claimed. Voronoi seams are visual only.
+See [engine contract](../ARCHITECTURE.md), [validation status](../../docs/VALIDATION.md), and [roadmap](../../docs/ROADMAP.md). No physical membrane generation or functional multicellularity is claimed. Voronoi seams are visual only.
 
-For the shared Flutterfly repository audit, see [local agent handoff](../../docs/LOCAL_AGENT_HANDOFF.md).
+For the shared Flutterfly repository audit, see [local agent handoff](../HISTORY.md).

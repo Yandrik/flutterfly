@@ -16,6 +16,33 @@ struct Meal {
 // One fixed energy-bearing pellet per fine bin, then cumulative kills and
 // grazes per cell slot. All persistent words participate in checkpoints.
 @group(0) @binding(6) var<storage, read_write> feeding_state: array<u32>;
+// Optional transient counters grouped by inherited founder ID. This buffer is
+// diagnostic only and is excluded from saved state and canonical state hashes.
+@group(0) @binding(7) var<storage, read_write> lineage_metrics: array<atomic<u32>>;
+fn add_lineage_metric(founder:u32,metric:u32,amount:u32){
+    if LINEAGE_DIAGNOSTICS==0u || founder>=LINEAGE_FOUNDER_CAPACITY {return;}
+    let index=founder*LINEAGE_METRIC_STRIDE+metric;
+    var prior=atomicLoad(&lineage_metrics[index]);
+    loop {
+        var next=prior+amount;
+        if next<prior {next=0xffffffffu;}
+        if next==prior {break;}
+        let result=atomicCompareExchangeWeak(&lineage_metrics[index],prior,next);
+        if result.exchanged {break;}
+        prior=result.old_value;
+    }
+}
+fn mark_lineage_seen(founder:u32){
+    if LINEAGE_DIAGNOSTICS==0u || founder>=LINEAGE_FOUNDER_CAPACITY {return;}
+    let index=founder*LINEAGE_METRIC_STRIDE+5u;
+    var prior=atomicLoad(&lineage_metrics[index]);
+    loop {
+        if prior!=0u {return;}
+        let result=atomicCompareExchangeWeak(&lineage_metrics[index],0u,1u);
+        if result.exchanged {return;}
+        prior=result.old_value;
+    }
+}
 fn fine_count()->u32 { return cfg.grid*cfg.grid; }
 fn wrap_coord(x:i32)->u32 {
     if x>=0 {return u32(x)%cfg.grid;}
@@ -60,6 +87,7 @@ fn index_feeding(@builtin(global_invocation_id) gid:vec3<u32>){
     meals[i].link=0u;meals[i].hunter=0u;
     atomicStore(&meals[i].credit,0u);atomicStore(&meals[i].kills,0u);atomicStore(&meals[i].grazes,0u);
     if cells[i].alive==0u {return;}
+    mark_lineage_seen(cells[i].founder);
     let p=position(i);let j=bin(i32(floor(p.x)),i32(floor(p.y)));
     meals[i].link=atomicExchange(&heads[j],i+1u);
 }
@@ -97,6 +125,7 @@ fn eater(p:vec2<f32>,radius:f32,prey:u32)->u32{
 fn hunt_feeding(@builtin(global_invocation_id) gid:vec3<u32>){
     let i=gid.x;if i>=cfg.cap || cells[i].alive==0u || cells[i].energy*PREDATION_EFFICIENCY/100u==0u {return;}
     meals[i].hunter=eater(position(i),1.25,i+1u);
+    if meals[i].hunter!=0u {add_lineage_metric(cells[i].founder,0u,1u);}
 }
 // A threatened hunter cannot eat. This conservative rule prevents chains and
 // simultaneous kill/credit conflicts without a per-cell lock.
@@ -109,8 +138,13 @@ fn killed(i:u32)->bool{
 fn credit_hunts(@builtin(global_invocation_id) gid:vec3<u32>){
     let i=gid.x;if i>=cfg.cap || cells[i].alive==0u || !killed(i) {return;}
     let h=meals[i].hunter-1u;
-    add_credit(h,cells[i].energy*PREDATION_EFFICIENCY/100u);
+    let offered=cells[i].energy*PREDATION_EFFICIENCY/100u;
+    add_credit(h,offered);
     atomicAdd(&meals[h].kills,1u);
+    add_lineage_metric(cells[h].founder,1u,1u);
+    add_lineage_metric(cells[i].founder,2u,1u);
+    add_lineage_metric(cells[i].founder,3u,cells[i].energy);
+    add_lineage_metric(cells[h].founder,4u,offered);
 }
 @compute @workgroup_size(64)
 fn graze_feeding(@builtin(global_invocation_id) gid:vec3<u32>){

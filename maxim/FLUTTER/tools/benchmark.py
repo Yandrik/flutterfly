@@ -2,6 +2,7 @@
 import argparse, csv, hashlib, json, math, platform, statistics, subprocess, time
 from datetime import datetime
 from pathlib import Path
+from engine_runtime import default_engine
 import launch
 import analysis_wire
 from config import PEER_DEVELOPMENT
@@ -205,7 +206,7 @@ def checkpoint_check(engine,adapter,c,root,a):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--engine',type=Path,default=launch.ROOT/'target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe')
+    p.add_argument('--engine',type=Path,default=default_engine())
     p.add_argument('--compact-verified',action='store_true',help='Retain hashes instead of newly generated same-build verified checkpoint files')
     p.add_argument('--candidate',action='append',type=Path,default=[],help='Optional independently built candidate executable (repeatable)')
     p.add_argument('--config',type=Path,help='Named setup or plain config JSON')

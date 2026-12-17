@@ -18,7 +18,7 @@ with sync_playwright() as p:
     page.select_option('#preset',str(next(i for i,p in enumerate(launch.PRESETS) if p[0]=='Morphology lab')));assert page.locator('#c_native_fields').input_value()=='1';assert page.locator('#c_smooth_transport').is_disabled()
     page.check('#archivePresets');assert not page.locator('#preset optgroup').evaluate('(e)=>e.disabled');page.uncheck('#archivePresets')
     page.locator('#appearance summary').click();assert page.locator('#bioGlow').is_visible()
-    page.check('#worldBoundary');page.check('#followCell');page.click('#reset');assert not page.locator('#followCell').is_checked()
+    page.check('#worldBoundary');page.click('#reset');assert page.locator('#followCell').count()==0
     page.locator('#worldSetup').evaluate('(e)=>e.open=true');page.select_option('#gridPreset','128');assert page.locator('#c_grid').input_value()=='128' and page.locator('#c_initial').input_value()=='6144' and page.locator('#c_capacity').input_value()=='12288';assert page.locator('#c_immigration_period').input_value()=='12'
     page.select_option('#gridPreset','192');assert page.locator('#c_capacity').input_value()=='27648'
     page.select_option('#gridPreset','256');assert page.locator('#c_capacity').input_value()=='49152';assert 'limited to' not in page.locator('#error').text_content()

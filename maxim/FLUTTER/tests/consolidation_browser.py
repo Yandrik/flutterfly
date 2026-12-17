@@ -12,6 +12,7 @@ from playwright.sync_api import sync_playwright
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tools'))
 import launch
+from engine_runtime import default_engine
 import analysis_wire
 
 
@@ -36,7 +37,7 @@ def check_wire(packet, frame):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--engine',type=Path,default=ROOT/'target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe')
+    parser.add_argument('--engine',type=Path,default=default_engine())
     parser.add_argument('--config',type=Path)
     parser.add_argument('--ticks',type=int,default=600)
     a = parser.parse_args()

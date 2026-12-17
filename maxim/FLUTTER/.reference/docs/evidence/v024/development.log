@@ -1,8 +1,0 @@
-test_ablation (__main__.DevelopmentChecks.test_ablation) ... ok
-test_algebra (__main__.DevelopmentChecks.test_algebra) ... ok
-test_defaults (__main__.DevelopmentChecks.test_defaults) ... ok
-
-----------------------------------------------------------------------
-Ran 3 tests in 0.003s
-
-OK

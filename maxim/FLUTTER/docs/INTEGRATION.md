@@ -1,6 +1,6 @@
 # Local integration update
 
-Read [the comparison](PEER_COMPARISON.md), [measured baseline](BASELINE_BENCHMARKS.md) and [decisions and memory budget](MERGE_PLAN.md). The launcher, browser workflow, founder palette and field-only model remain in place.
+Read [the comparison](PEER_COMPARISON.md), [measured baseline](BASELINE_BENCHMARKS.md) and [decisions and memory budget](HISTORY.md). The launcher, browser workflow, founder palette and field-only model remain in place.
 
 ## Reproducible mature forks
 

@@ -24,7 +24,7 @@ impl Projection {
         let settings=gpu.device.create_buffer(&wgpu::BufferDescriptor{label:Some("field view settings"),size:32,usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         let output=gpu.zero_storage("field view planes",u64::from(n)*u64::from(n)*17*4);
         let module=gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("field view projection"),source:wgpu::ShaderSource::Wgsl(shader(w.feeding.is_some()).into())});
-        let pipeline=gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("field view projection"),layout:None,module:&module,entry_point:"project"});
+        let pipeline=gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("field view projection"),layout:None,module:&module,entry_point: Some("project"), compilation_options: Default::default(), cache: None, });
         let mut entries=vec![
             wgpu::BindGroupEntry{binding:0,resource:settings.as_entire_binding()},wgpu::BindGroupEntry{binding:1,resource:w.field.as_entire_binding()},wgpu::BindGroupEntry{binding:2,resource:output.as_entire_binding()},
         ];

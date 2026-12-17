@@ -28,7 +28,7 @@ impl Reduction {
         let cfg=gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("telemetry settings"),contents:bytemuck::cast_slice(&[o.cap,o.grid*o.grid,(o.cell_stride()/4) as u32,o.banked() as u32,o.corpse_field,0,0,0]),usage:wgpu::BufferUsages::UNIFORM});
         let partial=gpu.zero_storage("telemetry partial sums",u64::from(groups)*metrics as u64*8);
         let module=gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("telemetry reduction"),source:wgpu::ShaderSource::Wgsl(shader(w.feeding.is_some()).into())});
-        let pipeline=gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("telemetry reduction"),layout:None,module:&module,entry_point:"reduce"});
+        let pipeline=gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("telemetry reduction"),layout:None,module:&module,entry_point: Some("reduce"), compilation_options: Default::default(), cache: None, });
         let mut entries=vec![
             wgpu::BindGroupEntry{binding:0,resource:cfg.as_entire_binding()},wgpu::BindGroupEntry{binding:1,resource:w.cells.as_entire_binding()},wgpu::BindGroupEntry{binding:2,resource:w.field.as_entire_binding()},wgpu::BindGroupEntry{binding:3,resource:partial.as_entire_binding()},
         ];
@@ -79,7 +79,7 @@ fn native_telemetry_matches_snapshot(){
             w.gpu.queue.write_buffer(&feed.state,0,bytemuck::cast_slice(&state));
         }
         let r=Reduction::new(&w,&o);let before=w.read_cells_canonical(&o);
-        let (s,_)=w.finish_snapshot(&o,w.begin_snapshot(&o));
+        let (s,_)=w.finish_snapshot(&o,false,w.begin_snapshot(&o,false));
         let totals=r.sample(&w);assert_eq!(totals,Totals::from_snapshot(&s));
         assert_eq!(totals.food_energy,if food!=0{4352}else{0});
         assert_eq!(totals.kills,if predation!=0{u32::MAX as u64+73}else{0});

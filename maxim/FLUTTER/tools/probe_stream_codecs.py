@@ -8,12 +8,12 @@ import argparse
 import json
 from pathlib import Path
 import re
-import shutil
+from ffmpeg_runtime import ffmpeg_path
 import subprocess
 import tempfile
 import time
 import struct
-from urllib.request import urlopen
+from urllib.request import urlopen, Request
 from urllib.parse import urlencode
 
 
@@ -45,35 +45,47 @@ def invoke(args, timeout):
 def capture_rgba(port, world, frames, path, timeout):
     """Read existing local stream; no presentation or simulation changes."""
     base=f'http://127.0.0.1:{port}'
-    deadline=time.monotonic()+timeout
+    start=time.perf_counter();deadline=start+timeout
     with urlopen(base+'/api/status', timeout=5) as response:
         status=json.load(response)
     if not status.get('native_observation') or not status.get('run'):
-        raise ValueError('Start a native run and select raw RGBA in the viewer first')
+        raise ValueError('Start a native run with an active viewer first')
+    with urlopen(base+'/api/meta',timeout=20) as response:meta=json.load(response)
+    if status.get('native_input_formats',{}).get(str(world))=='GPU NV12 staging':
+        raise ValueError('GPU NV12 staging active. Use ?stream=rgba for exact RGBA reference capture.')
+    capture=bool(meta.get('native_stream_version'))
+    if capture and status.get('native_presentation',{}).get('format') not in ('av1','h264','rgba'):
+        raise ValueError('Capture requires automatic hardware video or ?stream=rgba (JPEG has no raw source cache)')
+    endpoint='/api/native/capture' if capture else '/api/native'
+    headers={'X-Flutter-Token':meta['token']} if capture else {}
     tag=''; size=None; sequences=[]
     with path.open('wb') as out:
         while len(sequences)<frames:
-            if time.monotonic()>=deadline: raise TimeoutError('Capture timed out; keep the raw viewer active')
+            if time.perf_counter()>=deadline: raise TimeoutError('Capture timed out; keep the native viewer visible and simulation running')
             q=urlencode(dict(run=status['run'],world=world,after=tag,wait=1))
-            with urlopen(base+'/api/native?'+q,timeout=5) as response:
+            with urlopen(Request(base+endpoint+'?'+q,headers=headers),timeout=5) as response:
                 if response.status==204:
                     time.sleep(.03);continue
                 tag=response.headers.get('ETag',tag)
                 head=response.read(46)
-                if len(head)!=46 or head[:4]!=b'FLN2':raise ValueError('Not an FLN2 frame')
+                if len(head)!=46 or head[:4] not in (b'FLN2',b'FLN3'):raise ValueError('Not a native image frame')
+                if head[:4]==b'FLN3':
+                    camera=response.read(12)
+                    if len(camera)!=12:raise ValueError('Truncated camera metadata')
+                    head+=camera
                 seq,tick,_,w,h,fmt=struct.unpack_from('<IIIHHB',head,4)
-                if fmt!=0:raise ValueError('Set native image format to raw RGBA before capture')
+                if fmt!=0:raise ValueError('Open the viewer with ?stream=rgba before capture')
                 if struct.unpack_from('<I',head,42)[0]!=world:raise ValueError('Wrong world')
                 if not (16<=w<=4096 and 16<=h<=4096 and w%2==h%2==0):raise ValueError('Capture requires even dimensions between 16 and 4096')
                 if size is None:size=(w,h)
                 if size!=(w,h):raise ValueError('Do not resize the viewer during capture')
                 n=w*h*4
                 if n*frames>512*1024*1024:raise ValueError('Capture exceeds 512 MiB; reduce frame count or resolution')
-                if int(response.headers.get('Content-Length','0'))!=46+n:raise ValueError('Bad raw frame length')
+                if int(response.headers.get('Content-Length','0'))!=len(head)+n:raise ValueError('Bad raw frame length')
                 data=response.read(n)
                 if len(data)!=n:raise ValueError('Truncated raw frame')
                 if sequences and sequences[-1]['seq']==seq:continue
-                out.write(data);sequences.append({'seq':seq,'tick':tick})
+                out.write(data);sequences.append({'seq':seq,'tick':tick,'capture_ms':round((time.perf_counter()-start)*1000,3)})
     return size,sequences
 
 
@@ -87,7 +99,7 @@ def main():
     p.add_argument('--rgba', type=Path, help='optional tightly packed RGBA8 frames at specified dimensions')
     p.add_argument('--timeout', type=int, default=20, help='timeout per encode/decode in seconds')
     p.add_argument('--out', type=Path, help='optional JSON report')
-    p.add_argument('--capture-port', type=int, help='capture existing local RGBA stream, e.g. 8000 (viewer must be open and set to RGBA)')
+    p.add_argument('--capture-port', type=int, help='capture raw source from active hardware-video or RGBA viewer, e.g. 8000')
     p.add_argument('--world', type=int, choices=(0,1,2), default=0)
     p.add_argument('--bitrate', type=int, default=30, help='target inter-frame video bitrate in Mbps')
     p.add_argument('--encoder', action='append', help='restrict trials to this encoder name; repeat for several')
@@ -106,7 +118,7 @@ def main():
             capture_dir.cleanup();p.error(str(exc))
     if a.rgba and (not a.rgba.is_file() or a.rgba.stat().st_size < a.width*a.height*4*a.frames):
         p.error('RGBA file has fewer than the requested number of complete frames')
-    ffmpeg=a.ffmpeg or shutil.which('ffmpeg')
+    ffmpeg=a.ffmpeg or ffmpeg_path()
     report={'input': 'provided RGBA8' if a.rgba else 'synthetic testsrc2',
             'size':[a.width,a.height], 'fps':a.fps, 'frames':a.frames,
             'scope':'Process-level smoke test, including CPU input upload, encoder start/flush and file output. Software decode only. Not live latency, quality, browser acceleration, zero-copy or a simulation benchmark.',

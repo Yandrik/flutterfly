@@ -1,0 +1,81 @@
+name: Portable stack
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - 'src/**'
+      - 'web/**'
+      - 'crates/**'
+      - 'tools/**'
+      - 'tests/**'
+      - 'Start-FLUTTER.*'
+      - '.github/workflows/portable-stack.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Native Rust toolchain
+        run: rustup show
+      - name: Resolve peer lock seed once
+        run: python tools/foundation_lock.py
+      - name: Locked compilation (including tests)
+        run: cargo check --locked --workspace --all-targets
+      - name: Workspace CPU and WGSL tests
+        run: cargo test --locked --workspace
+      - name: Native HTTP edge integration
+        run: |
+          cargo build --locked -p flutter-observatory
+          python tests/observatory_edge_checks.py --binary target/debug/flutter-observatory${{ runner.os == 'Windows' && '.exe' || '' }}
+      - name: Host and encoder qualification contracts
+        run: |
+          python tests/foundation65_checks.py
+          python tests/portable_stack_checks.py
+          python tests/ffmpeg_runtime_checks.py
+      - name: Software codec regressions (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          python tests/foundation66_checks.py
+          python tests/foundation67_checks.py
+          python tests/manager_checks.py
+          node tests/native_timing_checks.js
+          node tests/native_wire_checks.js
+          python tests/live_video_quality_checks.py
+          python tests/live_video_checks.py
+          python tests/nv12_staging_checks.py
+          python tests/persistent_video_checks.py
+      - name: Ordered draw parity on software Vulkan
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y mesa-vulkan-drivers
+          cargo test --locked -p flutter-wgpu --lib ordered_visibility_matches_direct_pixels -- --ignored --nocapture
+      - name: Browser recovery and presentation
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+          export FLUTTER_CHROMIUM="$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
+          python tests/native_startup_browser_checks.py
+          python tests/native_camera_browser.py
+          python tests/native_stale_stream_browser.py
+          python tests/native_presenter_browser.py
+          python tests/native_decode_pipeline_browser.py
+          python tests/native_video_backpressure_browser.py
+          for mode in worker worker-fallback transport-retry encoder-retry; do
+            python tests/native_video_backpressure_browser.py --$mode
+          done

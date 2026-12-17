@@ -1,9 +1,0 @@
-test_controls_and_legacy_import (__main__.CheckpointChecks.test_controls_and_legacy_import) ... ok
-test_native_gradient_units (__main__.CheckpointChecks.test_native_gradient_units) ... ok
-test_native_layout_and_flux (__main__.CheckpointChecks.test_native_layout_and_flux) ... ok
-test_source_contract (__main__.CheckpointChecks.test_source_contract) ... ok
-
-----------------------------------------------------------------------
-Ran 4 tests in 0.463s
-
-OK

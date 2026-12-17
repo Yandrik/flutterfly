@@ -51,7 +51,7 @@ class PolarChecks(unittest.TestCase):
         r=m.measure([dict(tick=0,morphology_points=a),dict(tick=100,morphology_points=c)],16)
         self.assertIsNone(r['neighbor_retention']);self.assertEqual(r['neighbor_pair_survival'],0);self.assertEqual(r['neighbor_retention_all'],0)
     def test_source(self):
-        s=(ROOT/'src/sim.wgsl').read_text();h=(ROOT/'src/main.rs').read_text()
+        s=(ROOT/'src/sim.wgsl').read_text();h=(ROOT/'src/engine.rs').read_text()
         self.assertIn('!is_polar_channel(c)',s);self.assertIn('cells[j].a[16]*polar/(1.0+length(polar))',s)
         self.assertIn('cfg.polar_signals==1u && cfg.alignment_strength>0u',s)
         self.assertIn('self.mutation_budget/self.parameters()asf32',re.sub(r'\s+','',h))

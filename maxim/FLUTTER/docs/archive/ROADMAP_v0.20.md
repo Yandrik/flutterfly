@@ -1,4 +1,4 @@
-> **v0.19 update:** balanced founding-genome cohorts and frozen-cohort controls are implemented, with reproducible shuffle sequences and optional numeric variations. See [GENOME_COHORTS.md](../GENOME_COHORTS.md). The native GPU validation and subsequent Peer Ecology milestones remain separate.
+> **v0.19 update:** balanced founding-genome cohorts and frozen-cohort controls are implemented, with reproducible shuffle sequences and optional numeric variations. See [GENOME_COHORTS.md](../SIMULATION.md). The native GPU validation and subsequent Peer Ecology milestones remain separate.
 
 # FLUTTER roadmap — 12 December 2026 integration baseline
 

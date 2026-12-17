@@ -23,7 +23,7 @@ class Iteration(unittest.TestCase):
                         raw=tiled[first*stride:end*stride]
                         self.assertEqual([raw[index(i)-first*stride] for i in range(lo,hi)],source[lo:hi])
     def test_dispatch_and_host(self):
-        shader=(ROOT/'src/sim.wgsl').read_text();host=(ROOT/'src/main.rs').read_text()
+        shader=(ROOT/'src/sim.wgsl').read_text();host=(ROOT/'src/engine.rs').read_text()
         for w in (32,128):
             v=f'propose-wg{w}';s=lab.generate(shader,v);h=lab.host_variant(host,v)
             self.assertEqual(s.replace(f'@compute @workgroup_size({w})\nfn propose(','@compute @workgroup_size(64)\nfn propose('),shader)

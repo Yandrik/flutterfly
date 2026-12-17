@@ -1,6 +1,6 @@
 # Native observation backend
 
-Native observation is integrated into FLUTTER's primary observatory. It uses the GPU-resident simulation projection to render and stream finished images while keeping the simulation state and rules authoritative and unchanged. See [NATIVE_OBSERVATION_VALIDATION.md](NATIVE_OBSERVATION_VALIDATION.md) for the release checkpoint, deterministic evidence, GPU results, and measurements. That validation report describes the previous build; v0.45 changes and tests are summarized below.
+Native observation is integrated into FLUTTER's primary observatory. It uses the GPU-resident simulation projection to render and stream finished images while keeping the simulation state and rules authoritative and unchanged. See [NATIVE_OBSERVATION_VALIDATION.md](RENDERING.md) for the release checkpoint, deterministic evidence, GPU results, and measurements. That validation report describes the previous build; v0.45 changes and tests are summarized below.
 
 ## Architecture
 

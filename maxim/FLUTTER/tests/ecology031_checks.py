@@ -72,7 +72,7 @@ class Consolidation(unittest.TestCase):
             for slot in range(start//stride,(end-1)//stride+1):
                 founder,born=history[slot];row=founder if slot<initial or born else groups;lo=max(start,slot*stride)-slot*stride;hi=min(end,(slot+1)*stride)-slot*stride;out+=pool[row][lo:hi]
             self.assertEqual(bytes(out),raw[start:end])
-        host=kernel_lab.host_variant((ROOT/'src/main.rs').read_text(),'clone-pool');self.assertIn('nonidentical clone rows',host);self.assertIn('self.perturb!="weight"',host);self.assertIn('self.trait_mutation==0.0',host)
+        host=kernel_lab.host_variant((ROOT/'src/engine.rs').read_text(),'clone-pool');self.assertIn('nonidentical clone rows',host);self.assertIn('self.perturb!="weight"',host);self.assertIn('self.trait_mutation==0.0',host)
     def test_map(self):
         data=b'FLE1'+struct.pack('<5I',256,256,37,128,24)+struct.pack('<IiiIII',2,512,0,1024,500,7)+bytes((256*256-1)*24)
         s=evaluation_map.summary(data);self.assertEqual(s['population'],2);self.assertEqual(s['occupied_bins'],1);self.assertEqual(s['mean_energy'],1000);self.assertEqual(s['polar_order'],.5)

@@ -1,2 +1,0 @@
-{'skip': 'No WebGL2 context'}
-SKIP: HDR pipeline execution not verified in this environment

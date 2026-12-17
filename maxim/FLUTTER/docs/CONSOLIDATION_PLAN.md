@@ -2,6 +2,8 @@
 
 # Consolidation plan and current contracts
 
+> Historical plan: this describes the former offline peer integration. The owner retired that runner and its comparison-only tools on 2026-12-17. The current production engine and launcher no longer use this peer build path. See [the retirement record](REFERENCE.md).
+
 ## One application, two numerical models
 
 The Windows starter builds the F executable and a small Rust adapter. The Python manager owns stop, pause acknowledgments, session directories, the authenticated latest-frame stream and one viewer. No peer web server or dashboard runs. Select the model first. The evolutionary editor owns its schema, environment shuffle, allocation, intervention, checkpoints and Universe. Developmental mode exposes a native fixture selector, seed, absolute end tick, sample cadence, optional genome and .flf continuation. Parameter changes take effect on Start. The native adapter uses its own hardware index zero. A deployment with multiple physical GPUs needs an explicit cross-version device mapping.

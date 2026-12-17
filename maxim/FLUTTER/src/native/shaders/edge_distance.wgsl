@@ -102,6 +102,7 @@ fn footprint() -> f32 {
     let ppw = min(u.viewport.x, u.viewport.y) / u.world_size * max(u.zoom, 1e-3);
     return min(u.mean_spacing, 2.0 * u.splat_radius_cells * u.cell_diameter_texels) * ppw / u.px_scale;
 }
+fn tissue_fill_lod() -> f32 { return 1.0 - smoothstep(6.0, 14.0, footprint()); }
 fn contact_lod() -> f32 { return smoothstep(20.0, 32.0, footprint()); }
 fn exterior_lod() -> f32 {
     // Group modes keep their outside envelope at all resolved scales. Soft glass
@@ -462,6 +463,29 @@ fn core_intersection(a: f32, b: f32, rounding: f32) -> f32 {
     return min(a, b) - 0.25 * rounding * h * h;
 }
 
+// Average across nearby cell owners in linear light. This softens only the overview fill;
+// the independent contact and exterior edge passes retain their crisp microscope detail.
+fn softened_tissue_tint(at: vec2<i32>, owner: u32, dims: vec2<i32>) -> vec3<f32> {
+    let background = vec3<f32>(16.0, 24.0, 35.0) / 255.0;
+    let radius = max(1, i32(round(u.px_scale)));
+    let base = tint(cells[owner - 1u]);
+    var sum = 2.0 * pow(base, vec3<f32>(2.2));
+    var weight = 2.0;
+    var dirs = array<vec2<f32>, 4>(
+        vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, 0.0),
+        vec2<f32>(0.0, 1.0), vec2<f32>(0.0, -1.0),
+    );
+    for (var i = 0u; i < 4u; i++) {
+        let q = clamp(at + vec2<i32>(round(dirs[i] * f32(radius))), vec2<i32>(0), dims - 1);
+        let adjacent = textureLoad(ids, q, 0).r;
+        var color = background;
+        if (valid_id(adjacent)) { color = tint(cells[adjacent - 1u]); }
+        sum += 0.75 * pow(color, vec3<f32>(2.2));
+        weight += 0.75;
+    }
+    return pow(sum / weight, vec3<f32>(1.0 / 2.2));
+}
+
 @fragment
 fn fs_core_inset(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let at = frag.xy;
@@ -474,14 +498,28 @@ fn fs_core_inset(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let dist = length(relative_site(c, world, ppw));
     let e = clamp(c.energy * 0.5, 0.0, 1.0);
     let spacing = u.mean_spacing * ppw;
-    // Same energy-dependent target radius as macro_lod.wgsl. Only the visible
-    // silhouette is changed: no radius, position or energy is written back.
+    let fp = footprint();
     let core = max(0.32 * min(u.viewport.x, u.viewport.y) / 640.0,
         min(spacing * 0.42, spacing * (0.05 + 0.20 * sqrt(e)) * u.core_scale));
+
+    let fill_lod = tissue_fill_lod();
+    var result = vec4<f32>(0.0);
+    if (fill_lod > 0.001) {
+        let fill_alpha = 0.76 * fill_lod * smoothstep(0.75 * core, 1.25 * core, dist);
+        let fill_color = softened_tissue_tint(vec2<i32>(at), owner, dims);
+        result = vec4<f32>(fill_color * fill_alpha, fill_alpha);
+    }
+
+    // Keep the existing deformed core at resolved scales. The far-view tier only
+    // fills and gently blends Voronoi owners; the independent macro pass supplies
+    // its small, sharp cell centres until inset geometry takes over at 10 px.
+    if (fp <= 10.0) { return result; }
+
+    // Same energy-dependent target radius as macro_lod.wgsl. Only the visible
+    // silhouette is changed: no radius, position or energy is written back.
     // Inset at microscope scales; a fixed pixel margin must not consume the
     // entire core at intermediate scales. The cap is relative to the *target*
     // radius, not surviving population. All distances here are internal pixels.
-    let fp = footprint();
     let margin = min(1.5 * fade_width(), core * mix(0.16, 0.45, smoothstep(30.0, 90.0, fp)))
         * smoothstep(14.0, 36.0, fp);
     let aa = min(0.85 * u.px_scale, max(0.35 * u.px_scale, core * 0.18));
@@ -492,35 +530,38 @@ fn fs_core_inset(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let halo_width = select(0.0, min(ppw * u.halo_radius * (0.55 + 0.45 * sqrt(e)) * 0.15, core * 0.40), u.bloom_strength > 0.001);
     let disk = core - dist;
     let outer = u.splat_radius_cells * u.cell_diameter_texels * ppw - dist - margin;
-    if (min(disk, outer) <= -halo_width) { return vec4<f32>(0.0); }
-    let reach = rounding + aa;
-    var clearance = reach;
-    // Cheap interior case; near a contact approximate signed distance to the
-    // inset boundary. The zero-inset branch never rejects a valid owner pixel.
-    // Restrict the negative search to the halo's useful range.
-    if (!core_ring_owned(at, owner, margin + reach, dims)) {
-        var lo = max(0.0, margin - halo_width);
-        var hi = margin + reach;
-        if (!core_ring_owned(at, owner, lo, dims)) { return vec4<f32>(0.0); }
-        for (var j = 0u; j < 5u; j++) {
-            let mid = (lo + hi) * 0.5;
-            if (core_ring_owned(at, owner, mid, dims)) { lo = mid; }
-            else { hi = mid; }
+    if (min(disk, outer) > -halo_width) {
+        let reach = rounding + aa;
+        var clearance = reach;
+        // Cheap interior case; near a contact approximate signed distance to the
+        // inset boundary. The zero-inset branch never rejects a valid owner pixel.
+        // Restrict the negative search to the halo's useful range.
+        if (!core_ring_owned(at, owner, margin + reach, dims)) {
+            var lo = max(0.0, margin - halo_width);
+            var hi = margin + reach;
+            if (!core_ring_owned(at, owner, lo, dims)) { return result; }
+            for (var j = 0u; j < 5u; j++) {
+                let mid = (lo + hi) * 0.5;
+                if (core_ring_owned(at, owner, mid, dims)) { lo = mid; }
+                else { hi = mid; }
+            }
+            // The lower endpoint is always an accepted conservative clearance.
+            clearance = lo - margin;
         }
-        // The lower endpoint is always an accepted conservative clearance.
-        clearance = lo - margin;
+        let d = core_intersection(disk, min(outer, clearance), rounding);
+        let solid = smoothstep(0.0, aa, d) * min(1.0, 0.92 * u.exposure);
+        let speed = clamp(length(c.vel) / 0.35, 0.0, 1.0);
+        // Never spill into another owner's pixels. Fade into the actual cell wall
+        // as well as away from the deformed silhouette; no detached bright disk.
+        let wall = smoothstep(0.0, max(aa, min(halo_width, margin + aa)), clearance + margin)
+            * smoothstep(0.0, max(aa, min(halo_width, margin + aa)), outer + margin);
+        let glow = select(0.0, 0.24 * clamp(u.bloom_strength * u.exposure, 0.0, 1.0)
+            * (0.45 + 0.35 * e + 0.20 * speed)
+            * (1.0 - smoothstep(0.0, max(halo_width, 1e-4), max(0.0, -d))) * wall,
+            halo_width > 0.0);
+        let alpha = solid + (1.0 - solid) * glow;
+        result = vec4<f32>(tint(c) * alpha + result.rgb * (1.0 - alpha),
+            alpha + result.a * (1.0 - alpha));
     }
-    let d = core_intersection(disk, min(outer, clearance), rounding);
-    let solid = smoothstep(0.0, aa, d) * min(1.0, 0.92 * u.exposure);
-    let speed = clamp(length(c.vel) / 0.35, 0.0, 1.0);
-    // Never spill into another owner's pixels. Fade into the actual cell wall
-    // as well as away from the deformed silhouette; no detached bright disk.
-    let wall = smoothstep(0.0, max(aa, min(halo_width, margin + aa)), clearance + margin)
-        * smoothstep(0.0, max(aa, min(halo_width, margin + aa)), outer + margin);
-    let glow = select(0.0, 0.24 * clamp(u.bloom_strength * u.exposure, 0.0, 1.0)
-        * (0.45 + 0.35 * e + 0.20 * speed)
-        * (1.0 - smoothstep(0.0, max(halo_width, 1e-4), max(0.0, -d))) * wall,
-        halo_width > 0.0);
-    let alpha = solid + (1.0 - solid) * glow;
-    return vec4<f32>(tint(c) * alpha, alpha);
+    return result;
 }

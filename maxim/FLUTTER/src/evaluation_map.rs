@@ -19,8 +19,8 @@ fn extract(w:&World,o:&Opt)->Vec<u8> {
     let layout=gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:Some("evaluation map"),entries:&entries});
     let pl=gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[&layout],push_constant_ranges:&[]});
     let module=gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("evaluation map"),source:wgpu::ShaderSource::Wgsl(SHADER.into())});
-    let scatter=gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("bin cells"),layout:Some(&pl),module:&module,entry_point:"bin_cells"});
-    let resolve=gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("resolve bins"),layout:Some(&pl),module:&module,entry_point:"resolve_bins"});
+    let scatter=gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("bin cells"),layout:Some(&pl),module:&module,entry_point: Some("bin_cells"), compilation_options: Default::default(), cache: None, });
+    let resolve=gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("resolve bins"),layout:Some(&pl),module:&module,entry_point: Some("resolve_bins"), compilation_options: Default::default(), cache: None, });
     let bind=gpu.device.create_bind_group(&wgpu::BindGroupDescriptor{label:None,layout:&layout,entries:&[
         wgpu::BindGroupEntry{binding:0,resource:cfg.as_entire_binding()},
         wgpu::BindGroupEntry{binding:1,resource:w.cells.as_entire_binding()},

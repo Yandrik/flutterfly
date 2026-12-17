@@ -44,7 +44,7 @@ class Checks(unittest.TestCase):
         rng=random.Random(11)
         for _ in range(100):launch.validate(discover.mutate(c,rng),FOUND)
     def test_source_abi_and_binding(self):
-        host=(ROOT/'src/main.rs').read_text();shader=(ROOT/'src/sim.wgsl').read_text()
+        host=(ROOT/'src/engine.rs').read_text();shader=(ROOT/'src/sim.wgsl').read_text()
         self.assertIn('const GENE_STRIDE: u32 = P+4u;',shader)
         self.assertNotRegex(shader,r'\b(?:j|dst)\*P\b')
         self.assertIn('o.genome_stride()',host);self.assertIn('o.resolved_weight()',host)

@@ -20,12 +20,12 @@ with sync_playwright() as p:
  assert json.loads(Path(d.value.path()).read_text())==base
  summary={'all_complete':True,'all_sample_hashes_match':True,'groups':{'baseline/headless':{'completed':3,'planned':3,'exact_sample_match':True,'median_ticks_per_second':1000,'relative_to_same_mode_baseline':1,'gpu_buffer_bytes':12345}}}
  page.locator('#benchmarkSummary').set_input_files({'name':'summary.json','mimeType':'application/json','buffer':json.dumps(summary).encode()});page.wait_for_function("document.querySelector('#benchmarkResults').innerText.includes('baseline/headless')");assert 'MATCH' in page.locator('#benchmarkResults').inner_text()
- page.evaluate("()=>{busy=true;run='mock';resetBrowserPerf();browserPerf.live_packets=5;browserPerf.live_bytes=10000;browserPerf.live_decode_ingest_ms=20;drawBrowserPerf();document.querySelector('#analysisNow').disabled=false;}")
+ page.evaluate("()=>{busy=true;run='mock';resetBrowserPerf();browserPerf.live_packets=5;browserPerf.live_bytes=10000;browserPerf.live_decode_ingest_ms=20;drawBrowserPerf();document.querySelector('#refreshAnalysis').disabled=false;}")
  assert page.evaluate('()=>{resetBrowserPerf();for(let i=0;i<600;i++)noteRedraw(i*16);return redrawIntervals()}')==[16,16,16]
  page.evaluate("()=>{resetBrowserPerf();browserPerf.live_packets=5;browserPerf.live_bytes=10000;browserPerf.live_decode_ingest_ms=20;drawBrowserPerf()}")
  assert '4.00 ms' in page.locator('#browserPerfStats').inner_text()
  with page.expect_download() as d:page.click('#downloadBrowserPerf')
  assert json.loads(Path(d.value.path()).read_text())['live_packets']==5
- page.evaluate("()=>{busy=true;run='mock';$('analysisNow').disabled=false;}");page.locator('#appearance').evaluate('e=>e.open=true');page.click('#analysisNow');page.wait_for_function("requests.some(([p,c])=>p==='/api/analysis'&&c.run==='mock')");page.evaluate('()=>{busy=false}')
+ page.evaluate("()=>{busy=true;run='mock';$('refreshAnalysis').disabled=false;}");page.evaluate("showTab('morphPanel')");page.click('#refreshAnalysis');page.wait_for_function("requests.some(([p,c])=>p==='/api/analysis'&&c.run==='mock')");page.evaluate("()=>{busy=false;showTab('performancePanel')}")
  assert page.locator('#analysisPolicy').input_value()=='manual';assert not page.locator('#saveDiagnostics').is_checked();page.check('#saveDiagnostics');page.check('#profileNext');page.fill('#profileStartTick','5000');page.select_option('#analysisPolicy','sparse');page.click('#start');page.wait_for_function("requests.some(([p,c])=>p==='/api/start'&&c.gpu_profile===true&&c.save_diagnostics===true&&c.profile_start_tick===5000&&c.analysis_policy==='sparse')");assert not errors,errors;b.close()
 print('PASS: memory diagnostics, report fetch/render/export, benchmark configuration export, summary import, profile flag.')

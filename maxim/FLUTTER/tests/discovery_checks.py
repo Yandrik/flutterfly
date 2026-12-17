@@ -53,6 +53,6 @@ class Checks(unittest.TestCase):
     def test_shader_host_layout(self):
         root=Path(__file__).resolve().parents[1];import re
         def params(p):return re.search(r'struct Params \{([^}]+)\}',p.read_text()).group(1).strip().rstrip(',').replace(' ','').replace('\n','')
-        self.assertEqual(params(root/'src/main.rs'),params(root/'src/sim.wgsl'))
-        self.assertEqual(len(params(root/'src/main.rs').split(',')),50)
+        self.assertEqual(params(root/'src/engine.rs'),params(root/'src/sim.wgsl'))
+        self.assertEqual(len(params(root/'src/engine.rs').split(',')),50)
 if __name__=='__main__':unittest.main(verbosity=2)

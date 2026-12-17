@@ -24,12 +24,14 @@ param(
     [ValidateRange(1,2147483647)][int]$Every = 100,
     [ValidateRange(0,2147483647)][int]$Seed = 42,
     [ValidateSet('position','weight','none')][string]$Perturb = 'weight',
-    [ValidateRange(1,65535)][int]$Port = 8000,
+    [ValidateSet('Axum','Python','Auto')][string]$Server,
+    [ValidateRange(0,65535)][int]$Port = 8000,
     [ValidateRange(0,200)][int]$Pressure = 0,
     [ValidateRange(0,200)][int]$Affinity = 0,
     [ValidateRange(0,200)][int]$Chemotaxis = 0,
     [ValidateRange(1,8)][int]$Reach = 3,
     [switch]$SetupOnly,
+    [switch]$NoProvision,
     [switch]$Validate,
     [switch]$Rebuild,
     [switch]$NoBrowser,
@@ -192,6 +194,22 @@ function Find-Python {
     }
     return $null
 }
+function Ensure-FFmpeg([string]$Python) {
+    $ffmpeg = & $Python 'tools/ffmpeg_runtime.py' '--hardware-path' | Select-Object -First 1
+    if (-not $ffmpeg -and -not $env:FLUTTER_FFMPEG) {
+        try {
+            Install-Package 'Gyan.FFmpeg'
+            Refresh-Path
+        } catch { Write-Warning "FFmpeg provisioning failed: $($_.Exception.Message). JPEG remains available." }
+        $ffmpeg = & $Python 'tools/ffmpeg_runtime.py' '--hardware-path' | Select-Object -First 1
+    }
+    if (-not $ffmpeg) { $ffmpeg = & $Python 'tools/ffmpeg_runtime.py' | Select-Object -First 1 }
+    if ($ffmpeg) {
+        $env:FLUTTER_FFMPEG = $ffmpeg.Trim()
+        Write-Host "FFmpeg: $env:FLUTTER_FFMPEG (hardware availability checked by manager)"
+    } else { Write-Warning 'FFmpeg unavailable; live JPEG fallback. Install Gyan.FFmpeg or set FLUTTER_FFMPEG to a valid executable.' }
+}
+
 try {
     if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'This onboarding script targets native x64 Windows 10/11 PowerShell. Use the manual README for other architectures.' }
     if (-not (Test-Path -LiteralPath 'Cargo.toml')) { throw 'Extract the complete ZIP before starting.' }
@@ -203,29 +221,34 @@ try {
     $isSetup = [bool]$SetupOnly
     Say $(if ($isSetup) { 'Checking setup prerequisites (only missing prerequisites are installed)' } elseif ($Validate) { 'Checking validation prerequisites' } else { 'Checking launch prerequisites' })
     Refresh-Path
-    if ($isSetup) { Ensure-BuildTools $true }
+    $allowProvision = -not ($Validate -or $NoProvision)
+    if ($allowProvision) { Ensure-BuildTools $true }
     elseif (-not (Find-MSVC) -or -not (Find-SDK)) { throw 'MSVC Build Tools and the Windows SDK are required to build. Run Start-FLUTTER.cmd -SetupOnly to install missing prerequisites.' }
-    Ensure-Rust $isSetup
+    Ensure-Rust $allowProvision
     $pythonExe = Find-Python
-    if (-not $pythonExe -and $isSetup) { Install-Package 'Python.Python.3.14'; $pythonExe = Find-Python }
+    if (-not $pythonExe -and $allowProvision) { Install-Package 'Python.Python.3.14'; $pythonExe = Find-Python }
     if (-not $pythonExe) { throw 'Python 3.9+ not detected. Run Start-FLUTTER.cmd -SetupOnly to install missing prerequisites.' }
     Write-Host "Python: $pythonExe"
+    if ($allowProvision -and ($isSetup -or $Task -eq 'Observatory')) { Ensure-FFmpeg $pythonExe }
+    # Resolve the archived peer lock only on the first v0.65 launch.
+    if ($script:RustupExe) { Run-Checked $pythonExe @('tools/foundation_lock.py',$script:RustupExe,'run',$script:RustToolchain,'cargo') }
+    else { Run-Checked $pythonExe @('tools/foundation_lock.py',$script:CargoExe) }
     Write-Host "Cargo target: $script:CargoTarget; release profile; target directory: $script:TargetDir"
 
     if ($Validate) {
-        Say 'Running portable reference tests'
+        Say 'Running portable validation suite'
         Run-Checked $pythonExe @('tests/run_reference.py')
         Say 'Running Rust unit tests'
-        Invoke-Cargo @('test','--locked','--release','--target',$script:CargoTarget,'--','--nocapture')
+        Invoke-Cargo @('test','--workspace','--locked','--release','--target',$script:CargoTarget,'--','--nocapture')
         Say 'Running native GPU regression tests sequentially'
-        Invoke-Cargo @('test','--locked','--release','--target',$script:CargoTarget,'--','--ignored','--nocapture','--test-threads=1')
+        Invoke-Cargo @('test','--workspace','--locked','--release','--target',$script:CargoTarget,'--','--ignored','--nocapture','--test-threads=1')
         Say 'Portable and native validation complete'
         exit 0
     }
 
     if ($isSetup) {
         Say 'Building locked release engine'
-        Invoke-Cargo @('build','--locked','--release','--bin','flutter-wgpu','--target',$script:CargoTarget)
+        Invoke-Cargo @('build','--locked','--release','--workspace','--bins','--target',$script:CargoTarget)
         if (-not (Test-Path -LiteralPath $script:Engine)) { throw "Release executable missing after successful Cargo build: $script:Engine" }
         Write-Host "Release executable: $script:Engine"
         Say 'Setup and release build complete'
@@ -240,7 +263,7 @@ try {
         Invoke-Cargo @('clean','--package','flutter-wgpu','--profile','release')
     }
     Say 'Checking Cargo freshness and building only when inputs require it'
-    Invoke-Cargo @('build','--locked','--release','--bin','flutter-wgpu','--target',$script:CargoTarget)
+    Invoke-Cargo @('build','--locked','--release','--workspace','--bins','--target',$script:CargoTarget)
     if (-not (Test-Path -LiteralPath $script:Engine)) { throw "Release executable missing after successful Cargo build: $script:Engine" }
     Write-Host "Release executable: $script:Engine"
     $engine = $script:Engine
@@ -281,6 +304,7 @@ try {
         }
     }
     if ($Adapters) { $argsForLauncher += @('--adapters',$Adapters) }
+    if ($Server) { $argsForLauncher += @('--server',$Server.ToLowerInvariant()) }
     if ($NoBrowser) { $argsForLauncher += '--no-browser' }
     if ($AutoStart) { $argsForLauncher += '--auto-start' }
     if ($LegacyStart) { $argsForLauncher += '--legacy-start' }

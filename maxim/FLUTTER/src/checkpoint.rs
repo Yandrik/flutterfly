@@ -3,16 +3,23 @@ use super::*;
 use std::io::{BufReader, BufWriter, Read};
 use std::path::Path;
 
-fn metadata(o: &Opt, adapter: &str, weight_shard_floats: u32) -> Vec<u8> {
-    let mut shader = Fnv::new();
-    shader.add(o.shader_with_shards(weight_shard_floats).as_bytes());
+const PRE_DIAGNOSTIC_ABI_SOURCE_HASH: u64 = 0xbabb610b997acd86;
+const LINEAGE_DIAGNOSTIC_ABI_SOURCE_HASH: u64 = 0x9bb28ffd70822b4d;
+
+fn abi_source_hash() -> u64 {
     let mut abi = Fnv::new();
     abi.add(include_bytes!("main.rs"));
     abi.add(include_bytes!("feeding.rs"));
     abi.add(include_bytes!("feeding.wgsl"));
+    abi.0
+}
+
+fn metadata_with_abi(o: &Opt, adapter: &str, weight_shard_floats: u32, abi_source: u64) -> Vec<u8> {
+    let mut shader = Fnv::new();
+    shader.add(o.shader_with_shards(weight_shard_floats).as_bytes());
     serde_json::to_vec(&serde_json::json!({
         "model":"NPF-WGPU-24","developmental_controller":o.developmental_controller,"identity_enabled":o.identity_enabled,"developmental_lifecycle":o.developmental_lifecycle,"cubic_sampling":o.cubic_sampling,"independent_steering":o.independent_steering,"neural_tanh":o.neural_tanh,"turnover_rate":o.turnover_rate,"turnover_target":o.turnover_target,"medium_lifetime":o.medium_lifetime,"long_lifetime":o.long_lifetime,"bank":o.banked(),"entries":o.genome_slots(),"percent":o.cohort_percent,"genome_seed":o.genome_seed,"spatial_seed":o.spatial_seed, "medium_flow":o.medium_flow, "daughter_noise":o.daughter_noise, "precision":"f32/i32", "adapter":adapter,
-        "abi_source":abi.0, "shader":shader.0, "initial":o.initial,"initial_nutrient":o.initial_nutrient,"founder_memory_percent":o.founder_memory_percent,
+        "abi_source":abi_source, "shader":shader.0, "initial":o.initial,"initial_nutrient":o.initial_nutrient,"founder_memory_percent":o.founder_memory_percent,
         "cell_layout":if o.compact_cells(){format!("compact-H{}",o.hidden_size)}else{"full-H64".into()},
         "cell_stride_bytes":o.cell_stride(), "checkpoint_cell_record_bytes":CELL_CANONICAL_BYTES,
         "weight_shard_floats":weight_shard_floats,
@@ -21,6 +28,20 @@ fn metadata(o: &Opt, adapter: &str, weight_shard_floats: u32) -> Vec<u8> {
         "physics":o.params(0), "parameter_bits":bytemuck::bytes_of(&o.params(0))
     }))
     .unwrap()
+}
+
+fn metadata(o: &Opt, adapter: &str, weight_shard_floats: u32) -> Vec<u8> {
+    metadata_with_abi(o, adapter, weight_shard_floats, abi_source_hash())
+}
+
+fn pre_diagnostic_metadata(o: &Opt, adapter: &str, weight_shard_floats: u32) -> Option<Vec<u8>> {
+    (abi_source_hash() == LINEAGE_DIAGNOSTIC_ABI_SOURCE_HASH).then(|| {
+        metadata_with_abi(o, adapter, weight_shard_floats, PRE_DIAGNOSTIC_ABI_SOURCE_HASH)
+    })
+}
+
+fn metadata_compatible(found: &[u8], current: &[u8], pre_diagnostic: Option<&[u8]>) -> bool {
+    found == current || pre_diagnostic == Some(found)
 }
 
 pub(super) fn save(
@@ -86,7 +107,10 @@ pub(super) fn load(path: &Path, o: &Opt, adapter: &str, gpu: &Gpu) -> std::io::R
     let meta = metadata(o, adapter, gpu.weight_shard_floats);
     let mut header = vec![0; 10 + meta.len()];
     input.read_exact(&mut header)?;
-    if &header[..6] != b"FLCP01" || header[10..] != meta {
+    let legacy_meta = pre_diagnostic_metadata(o, adapter, gpu.weight_shard_floats);
+    if &header[..6] != b"FLCP01"
+        || !metadata_compatible(&header[10..], &meta, legacy_meta.as_deref())
+    {
         return Err(invalid());
     }
     let tick = u32::from_le_bytes(header[6..10].try_into().unwrap());
@@ -117,4 +141,17 @@ pub(super) fn load(path: &Path, o: &Opt, adapter: &str, gpu: &Gpu) -> std::io::R
         return Err(invalid());
     }
     Ok((tick, cells, weights, fields, feed))
+}
+
+#[cfg(test)]
+#[test]
+fn pre_diagnostic_flcp01_metadata_is_narrowly_compatible() {
+    let o = Opt::default();
+    let current_hash = abi_source_hash();
+    assert_eq!(current_hash, LINEAGE_DIAGNOSTIC_ABI_SOURCE_HASH);
+    let current = metadata_with_abi(&o, "adapter", 4096, current_hash);
+    let legacy = metadata_with_abi(&o, "adapter", 4096, PRE_DIAGNOSTIC_ABI_SOURCE_HASH);
+    assert!(metadata_compatible(&current, &current, Some(&legacy)));
+    assert!(metadata_compatible(&legacy, &current, Some(&legacy)));
+    assert!(!metadata_compatible(&legacy, &current, None));
 }

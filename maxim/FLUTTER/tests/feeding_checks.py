@@ -83,7 +83,7 @@ class Feeding(unittest.TestCase):
         for k,v in [('food_energy',4097),('food_decay',0),('predation_ratio_percent',100),('predation_efficiency_percent',101)]:
             with self.assertRaises(ValueError):launch.validate(ENERGY_SELECTION|{k:v},found)
     def test_source_contract(self):
-        host=(ROOT/'src/main.rs').read_text();shader=(ROOT/'src/feeding.wgsl').read_text();cp=(ROOT/'src/checkpoint.rs').read_text()
+        host=(ROOT/'src/engine.rs').read_text();shader=(ROOT/'src/feeding.wgsl').read_text();cp=(ROOT/'src/checkpoint.rs').read_text()
         self.assertIn('if i==6 {if let Some(feed)',host);self.assertIn('sources.push((&feed.state',host);self.assertIn('include_bytes!("feeding.wgsl")',cp)
         self.assertIn('atomicAdd(&acc[i].used,FOOD_ENERGY)',shader);self.assertIn('atomicCompareExchangeWeak',shader);self.assertIn('cells[i].deaths+=1u',shader);self.assertIn('cells[j].founder==cells[v].founder',shader)
         self.assertIn('feeding is not yet qualified with experimental kernels',host)

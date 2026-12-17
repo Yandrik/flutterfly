@@ -150,11 +150,17 @@ def parse_native(data: bytes) -> dict:
     if len(data) < HEADER.size:
         raise IntegrationFailure(f"native frame is shorter than FLN2 header ({len(data)} bytes)")
     magic, sequence, tick, committed, width, height, fmt, quality, render, submit, readback, encode, dropped, world = HEADER.unpack_from(data)
-    if magic != b"FLN2" or not (1 <= width <= 4096 and 1 <= height <= 4096):
+    if magic not in (b"FLN2",b"FLN3") or not (1 <= width <= 4096 and 1 <= height <= 4096):
         raise IntegrationFailure("invalid FLN2 magic or dimensions")
     if fmt not in (0, 1) or not (1 <= quality <= 100) or world > 2:
         raise IntegrationFailure("invalid FLN2 metadata")
-    payload = data[HEADER.size:]
+    offset = HEADER.size
+    if magic == b"FLN3":
+        if len(data)<offset+12:raise IntegrationFailure("Truncated FLN3 camera")
+        cx,cy,z=struct.unpack_from("<fff",data,offset)
+        if not all(map(math.isfinite,(cx,cy,z))) or not .5<=z<=250:raise IntegrationFailure("Invalid FLN3 camera")
+        offset+=12
+    payload = data[offset:]
     if fmt == 0 and len(payload) != width * height * 4:
         raise IntegrationFailure("native RGBA payload length does not match dimensions")
     if fmt == 1 and (len(payload) < 4 or payload[:2] != b"\xff\xd8" or payload[-2:] != b"\xff\xd9"):

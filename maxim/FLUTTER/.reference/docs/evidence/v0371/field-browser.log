@@ -1,3 +1,0 @@
-Contour renderer: Canvas2D
-PASS: all 13 biased fields, explicit CPU fallback and exact raw-packet probe
-PASS: repeated live fields, persistence (60770 alpha pixels), independent backgrounds, resize and zero mask without detailed sampling.

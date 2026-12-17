@@ -74,7 +74,7 @@ mod tests {
         let point = Point {x: 1.25,y: -0.5,vx: 0.125,vy: -0.25,energy: 123,founder: 44,
             cohort: None,genome_index: 8,slot: 7,born: 9,age: 10,generation: 11,polarity: [0.5,-0.5],actions: [-123;O],hidden:[456;H]};
         let snapshot = Snapshot{name:"A".into(),adapter:"fixture".into(),population:1,total_energy:123,field_energy:5,food_energy:0,kills:0,grazes:0,
-            generations:11,lineages:1,births:12,deaths:3,immigrants:0,immigration_energy:0,mean_age:10.,mean_generation:11.,state_hash:"abc".into(),
+            generations:11,lineages:1,lineage_metrics:None,births:12,deaths:3,immigrants:0,immigration_energy:0,mean_age:10.,mean_generation:11.,state_hash:"abc".into(),
             points:vec![point],density:vec![1,0,0,0],resources:vec![5,0,0,0],reserve:vec![7,0,0,0],reserve_energy:7,corpse_units:0,reserve_kind:"energy",
             signals:(0..13).map(|i|vec![-i,0,0,0]).collect(),cell_bytes:vec![],field_bytes:vec![]};
         let intervention=Intervention{scope:"cell",bank_changes:vec![],kind:"none".into(),slot:0,requested_delta:0.,before:0.,after:0.,before_bits:"".into(),after_bits:"".into(),scheduled_tick:0,applied_tick:None,weight_index:0,resolved_weight_index:0,target_born:None,status:"none"};

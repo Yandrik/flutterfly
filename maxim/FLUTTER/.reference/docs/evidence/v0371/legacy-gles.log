@@ -1,4 +1,0 @@
-EGL software renderer: llvmpipe (LLVM 19.1.7, 256 bits) OpenGL ES 3.2 Mesa 25.0.7-2
-PASS: field contours
-weak field alpha pixels: 8303 90..100 plateau alpha pixels: 0
-REPRODUCED: old peak thresholds exclude the entire varying field

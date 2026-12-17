@@ -20,20 +20,22 @@ def main():
     root=(a.output or ROOT/'kernel-candidates'/a.variant).resolve()
     if root==ROOT or root in ROOT.parents or root.is_relative_to(ROOT/'src'):p.error('Candidate must be separate from production source')
     root.mkdir(parents=True,exist_ok=False)
-    shutil.copytree(ROOT/'src',root/'src');shutil.copytree(ROOT/'.cargo',root/'.cargo');shutil.copy2(ROOT/'Cargo.toml',root);shutil.copy2(ROOT/'Cargo.lock',root);shutil.copy2(ROOT/'rust-toolchain.toml',root)
+    shutil.copytree(ROOT/'crates',root/'crates');shutil.copytree(ROOT/'src',root/'src');shutil.copytree(ROOT/'.cargo',root/'.cargo');shutil.copy2(ROOT/'Cargo.toml',root);shutil.copy2(ROOT/'Cargo.lock',root);shutil.copy2(ROOT/'rust-toolchain.toml',root)
     original=(ROOT/'src/sim.wgsl').read_bytes();candidate=generate(original.decode('utf-8').replace('\r\n','\n'),a.variant)
     candidate += '\n// FLUTTER_KERNEL_CANDIDATE\n'
     (root/'src/sim.wgsl').write_bytes(candidate.encode('utf-8'))
-    host=root/'src/main.rs'
+    host=root/'src/engine.rs'
     original_host=host.read_text(encoding='utf8')
     generated_host=host_variant(original_host,a.variant)
     if generated_host!=original_host:
         host.write_bytes(generated_host.encode('utf8'))
     manifest={'variant':a.variant,'baseline_shader_sha256':hashlib.sha256(original).hexdigest(),'candidate_shader_sha256':hashlib.sha256(candidate.encode()).hexdigest(),'host_sha256':hashlib.sha256(host.read_bytes()).hexdigest(),'status':'generated, native validation pending'}
     manifest['sources']={str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
-                         for p in [root/'Cargo.toml',root/'Cargo.lock',*sorted((root/'src').rglob('*'))] if p.is_file()}
+                         for p in [root/'Cargo.toml',root/'Cargo.lock',*sorted((root/'src').rglob('*')),*sorted((root/'crates').rglob('*'))] if p.is_file()}
     (root/'manifest.json').write_text(json.dumps(manifest,indent=2))
     if a.build:
+        from foundation_lock import prepare
+        prepare((a.cargo,), root)
         target_dir=(a.target_dir.resolve() if a.target_dir else root/'target');opts=['--locked','--release','--target-dir',str(target_dir)]+(['--target',a.target] if a.target else [])
         manifest['commands']=[]
         for task in ('test','build'):

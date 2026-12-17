@@ -3,6 +3,7 @@ import argparse
 import json
 import subprocess
 from pathlib import Path
+from engine_runtime import default_engine
 
 import launch
 
@@ -14,7 +15,7 @@ def main():
     parser.add_argument('--steps', type=int, default=200)
     parser.add_argument('--delta', type=float, default=.01)
     parser.add_argument('--noop', action='store_true')
-    parser.add_argument('--engine', type=Path, default=launch.ROOT/'target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe')
+    parser.add_argument('--engine', type=Path, default=default_engine())
     args = parser.parse_args()
     trial = args.trial.resolve()
     row = json.loads((trial/'result.json').read_text(encoding='utf-8'))

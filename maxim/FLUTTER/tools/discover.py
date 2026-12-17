@@ -5,6 +5,7 @@ The descriptor archive is a lightweight binned quality-diversity search, NOT CLI
 import argparse, concurrent.futures, csv, html, json, math, random, subprocess, sys, time, threading
 from datetime import datetime
 from pathlib import Path
+from engine_runtime import default_engine
 import launch
 import morphology_study
 ROOT=launch.ROOT
@@ -215,7 +216,7 @@ def representative_rows(archive,limit=24):
     return chosen
 
 
-def run_trial(engine,folder,index,adapter,config,parent,timeout,cancel=None,checkpoint=False):
+def run_trial(engine,folder,index,adapter,config,parent,timeout,cancel=None,checkpoint=False,extra_args=()):
     trial=folder/f'trial-{index:04d}';trial.mkdir();out=trial/'out';out.mkdir();log=trial/'simulation.log'
     # Config is directly importable for the three-world UI. Trial itself uses one world.
     c=config|{'adapters':f'{adapter},{adapter},{adapter}'}
@@ -223,6 +224,7 @@ def run_trial(engine,folder,index,adapter,config,parent,timeout,cancel=None,chec
     args=launch.engine_args(engine,c,[adapter],out)+["--final-only-files"]
     args.remove('--verify-weights')
     args.append('--hash-genomes')
+    args.extend(extra_args)
     if checkpoint:args.extend(['--checkpoint',str(trial/'world.flcp')])
     row={'id':index,'parent':parent,'adapter':adapter,'path':trial.name,'config':c}
     try:
@@ -239,6 +241,7 @@ def run_trial(engine,folder,index,adapter,config,parent,timeout,cancel=None,chec
         frame=launch.read_frame(out)
         if code or not frame:raise RuntimeError(f'engine exit {code}; inspect simulation.log')
         row.update(state_hash=frame['worlds'][0]['state_hash'],genome_hash=frame.get('final_genome_hash'))
+        if 'lineage_metrics' in frame['worlds'][0]:row['lineage_metrics']=frame['worlds'][0]['lineage_metrics']
         if checkpoint:row['checkpoint']='world.flcp'
         records=read_records(log)
         row.update(score(c,frame,records),status='complete')
@@ -353,7 +356,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--checkpoints',action='store_true',help='Keep exact world A per trial (large)')
     p.add_argument('--resume-search',type=Path,help='Extend a compatible completed search')
-    p.add_argument('--engine',type=Path,default=ROOT/'target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe');p.add_argument('--adapters',default='auto');p.add_argument('--trials',type=int,default=12);p.add_argument('--ticks',type=int,default=8000);p.add_argument('--every',type=int,default=250);p.add_argument('--seed',type=int,default=42);p.add_argument('--search-seed',type=int,default=701);p.add_argument('--seed-policy',choices=('vary','fixed'),default='vary');p.add_argument('--exploration',choices=('wide','focused','genome','both'),default='wide');p.add_argument('--timeout',type=int,default=1800);p.add_argument('--base',type=Path);p.add_argument('--output',type=Path);p.add_argument('--grid',type=int);p.add_argument('--initial',type=int);p.add_argument('--capacity',type=int);a=p.parse_args()
+    p.add_argument('--engine',type=Path,default=default_engine());p.add_argument('--adapters',default='auto');p.add_argument('--trials',type=int,default=12);p.add_argument('--ticks',type=int,default=8000);p.add_argument('--every',type=int,default=250);p.add_argument('--seed',type=int,default=42);p.add_argument('--search-seed',type=int,default=701);p.add_argument('--seed-policy',choices=('vary','fixed'),default='vary');p.add_argument('--exploration',choices=('wide','focused','genome','both'),default='wide');p.add_argument('--timeout',type=int,default=1800);p.add_argument('--base',type=Path);p.add_argument('--output',type=Path);p.add_argument('--grid',type=int);p.add_argument('--initial',type=int);p.add_argument('--capacity',type=int);a=p.parse_args()
     if not 1<=a.trials<=10000 or a.timeout<1 or a.every<1 or a.ticks//a.every<4:p.error('Require 1..10000 trials, positive timeout and at least four analysis intervals.')
     engine=str(a.engine.resolve(strict=True));listing=subprocess.run([engine,'--list-adapters'],cwd=ROOT,capture_output=True,text=True,check=True);found=launch.parse_adapters(listing.stdout+'\n'+listing.stderr)
     ids=[launch.choose_adapters(found)[0]] if a.adapters=='auto' else list(dict.fromkeys(int(v) for v in a.adapters.split(',')))

@@ -165,7 +165,7 @@ fn shade_cells(pixel: vec2<i32>) -> vec3<f32> {
     if (u.flutter_optics != 0u) {
         // Composite in the original microscope's display colour space. No global bloom,
         // Gaussian density mapping or filmic curve: dark gaps remain genuinely dark.
-        var picture = vec3<f32>(7.0, 13.0, 20.0) / 255.0;
+        var picture = vec3<f32>(16.0, 24.0, 35.0) / 255.0;
         if (u.voronoi_blend > BLEND_EPS) {
             let seam = textureLoad(voronoi_hdr_tex, p, 0);
             picture = picture * (1.0 - seam.a * u.voronoi_blend) + seam.rgb * u.voronoi_blend;

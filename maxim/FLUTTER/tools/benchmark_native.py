@@ -10,6 +10,7 @@ Python standard library only. Example:
 
 import argparse, csv, json, os, random, secrets, socket, struct, subprocess, threading, time
 from pathlib import Path
+from engine_runtime import default_engine
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -120,7 +121,7 @@ def run_mode(engine, args, mode, ticks, repeat_index, dest, width, height, fps):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--engine', type=Path,
-                   default=ROOT / 'target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe')
+                   default=default_engine())
     p.add_argument('--adapter', type=int, default=0)
     p.add_argument('--grid', type=int, default=64)
     p.add_argument('--initial', type=int, default=2048)

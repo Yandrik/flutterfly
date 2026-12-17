@@ -1,6 +1,0 @@
-Energy Source Lifetime - Metabolism
-
-Environment energy => "sunlight", exists naturally
-Cells can develop to turn energy into a complex (no particular names like sugar, any cell can have their own result, but there is underlying rules that make common results likely)
-These complexes can be turned into energy (as they store energy), cells can specialize to turn complexes back into energy, this can turn into higher efficiency conversions, and specialists that seek complexes over natural energy sources
-Metabolism => Food Chain

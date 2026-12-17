@@ -2,6 +2,8 @@
 
 # Reference experiments · 12 December 2026
 
+> Historical workflow: the peer runner and peer-only commands described below were retired on 2026-12-17. Use these results as historical evidence, not as current setup instructions. See [the retirement record](REFERENCE.md).
+
 All machine records are in [evidence/consolidation](evidence/consolidation/). The results apply to this Windows run on hardware index 0, RTX 4050 Laptop GPU, 6141 MiB, driver 591.59, Vulkan. Cargo 1.100.1, wgpu 0.19.4 for F and 24.0.5 for D/S. F reported 2,147,483,648 bytes maximum storage binding and timestamp support. D reported 2,147,483,647. These are API limits. The other DX12 entries alias the same board. No AMD or cross-vendor test. Vulkan validation layer unavailable.
 
 ## Baseline and native parity

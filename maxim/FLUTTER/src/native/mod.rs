@@ -11,6 +11,8 @@
 //! tick, genome, identity or field word.
 
 pub mod jpeg;
+mod nv12;
+mod visibility;
 
 use std::{
     borrow::Cow,
@@ -125,7 +127,7 @@ const _: () = assert!(std::mem::size_of::<FrameUniforms>() == 12 * 16);
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ProjectParams {
     cap: u32,
-    live_words: u32,
+    identity_offset: u32,
     color_mode: u32,
     neural_gain_bits: u32,
     grid: u32,
@@ -198,7 +200,7 @@ pub struct RenderStyle {
 impl Default for RenderStyle {
     fn default() -> Self {
         Self {
-            color_mode: 0,
+            color_mode: 2,
             neural_gain: 2.4,
             seam_strength: 0.68,
             exposure: 1.8,
@@ -211,7 +213,7 @@ impl Default for RenderStyle {
             contour_channels: [0, 1, 2, 15],
             supersample: false,
             flutter_optics: true,
-            edge_mode: 0,
+            edge_mode: 1,
             core_scale: 2.0,
             halo_radius: 2.0,
             edge_fade: 0.18,
@@ -250,7 +252,9 @@ pub struct NativeFrame {
     pub tick: u32,
     pub sequence: u32,
     pub committed_tick: u32,
-    /// Raw RGBA bytes, or a complete JPEG when `format_code == 1`.
+    /// Exact camera used to produce these pixels (world units).
+    pub camera: NativeCamera,
+    /// Raw RGBA (0), complete JPEG (1), or packed NV12 (4, internal engine transport).
     pub rgba: Vec<u8>,
     pub format_code: u8,
     /// GPU timestamps are unavailable unless the device exposes and enables timestamp queries.
@@ -276,6 +280,7 @@ pub struct NativePick {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameFormat {
     Rgba,
+    Nv12,
     Jpeg,
     /// Render into the offscreen target without image readback or encoding.
     Offscreen,
@@ -286,6 +291,7 @@ impl FrameFormat {
         match s.to_ascii_lowercase().as_str() {
             "jpeg" | "jpg" => Ok(Self::Jpeg),
             "rgba" => Ok(Self::Rgba),
+            "nv12" => Ok(Self::Nv12),
             "offscreen" => Ok(Self::Offscreen),
             _ => Err(format!("unsupported native frame format: {s}")),
         }
@@ -357,6 +363,7 @@ impl Layouts {
                 uniform(S::VERTEX_FRAGMENT),
                 storage(1, S::VERTEX, 64),
                 storage(2, S::VERTEX, 4),
+                storage(3, S::VERTEX, 4),
             ]),
             shade: layout("native voronoi shade", &[
                 uniform(S::FRAGMENT),
@@ -443,16 +450,6 @@ impl Layouts {
                     visibility: S::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: S::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
@@ -568,8 +565,15 @@ fn inset_cores(frame: &FrameUniforms) -> bool {
         frame.base.splat_radius_cells * frame.base.cell_diameter_texels,
         pixels_per_world(frame) / frame.px_scale) > 10.0
 }
+fn tissue_fill_lod(frame: &FrameUniforms) -> f32 {
+    if frame.flutter_optics == 0 { return 0.0; }
+    let footprint = edge_footprint(frame.mean_spacing,
+        frame.base.splat_radius_cells * frame.base.cell_diameter_texels,
+        pixels_per_world(frame) / frame.px_scale);
+    1.0 - smooth_lod(6.0, 14.0, footprint)
+}
 fn frame_has_ids(frame: &FrameUniforms) -> bool {
-    frame.base.voronoi_blend > BLEND_EPS || inset_cores(frame)
+    frame.base.voronoi_blend > BLEND_EPS || inset_cores(frame) || tissue_fill_lod(frame) > BLEND_EPS
 }
 fn id_geometry(frame: &FrameUniforms) -> [f32; 4] {
     [frame.base.viewport_w, frame.base.viewport_h,
@@ -663,7 +667,7 @@ struct StagingSlot {
 
 struct Pending {
     slot: usize,
-    receiver: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    receiver: mpsc::Receiver<(Result<(), wgpu::BufferAsyncError>, Instant)>,
     started: Instant,
     tick: u32,
     committed_tick: u32,
@@ -672,6 +676,7 @@ struct Pending {
     quality: u8,
     host_submit_ms: f32,
     timestamp_period_ns: Option<f32>,
+    camera: NativeCamera,
 }
 
 struct EncodeJob {
@@ -704,9 +709,24 @@ struct AwaitingEncode {
     host_submit_ms: f32,
     readback_ms: f32,
     render_ms: Option<f32>,
+    camera: NativeCamera,
 }
 
 /// Bounded, asynchronous frame pipeline. Stale frames are dropped rather than accumulated.
+// A small process-wide pool for finished CPU image buffers. No GPU resource ownership.
+static IMAGE_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+fn take_image_buffer(size:usize)->Vec<u8>{
+    let mut pool=IMAGE_POOL.lock().unwrap();
+    if let Some(i)=pool.iter().position(|b|b.capacity()>=size && b.capacity()<=size.saturating_mul(2)) { return pool.swap_remove(i); }
+    drop(pool); Vec::with_capacity(size)
+}
+pub(super) fn recycle_image(frame:NativeFrame){
+    if !matches!(frame.format_code,0|4) {return;}
+    let mut buf=frame.rgba;buf.clear();
+    let mut pool=IMAGE_POOL.lock().unwrap();
+    if pool.len()<3 && pool.iter().map(|b|b.capacity()).sum::<usize>()+buf.capacity()<=32*1024*1024 {pool.push(buf);}
+}
+
 struct FramePipeline {
     device: Arc<wgpu::Device>,
     slots: Vec<StagingSlot>,
@@ -738,7 +758,7 @@ impl FramePipeline {
                         let data = jpeg::encode_rgba(&job.rgba, job.width, job.height, job.quality);
                         (data, Some(job.rgba))
                     }
-                    FrameFormat::Rgba => (Ok(job.rgba), None),
+                    FrameFormat::Rgba | FrameFormat::Nv12 => (Ok(job.rgba), None),
                     FrameFormat::Offscreen => (Err("offscreen frames cannot be encoded".into()), None),
                 };
                 let encode_ms = (started.elapsed().as_secs_f64() * 1000.0) as f32;
@@ -816,17 +836,19 @@ impl FramePipeline {
         quality: u8,
         host_submit_ms: f32,
         timestamp_period_ns: Option<f32>,
+        camera: NativeCamera,
     ) -> u32 {
         self.seq = self.seq.wrapping_add(1);
         let (tx, rx) = mpsc::channel();
+        let started=Instant::now();
         self.slots[slot].buffer.slice(..bytes).map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
+            let _ = tx.send((r,Instant::now()));
         });
         self.slots[slot].busy = true;
         self.pending.push_back(Pending {
             slot,
             receiver: rx,
-            started: Instant::now(),
+            started,
             tick,
             committed_tick,
             seq: self.seq,
@@ -834,6 +856,7 @@ impl FramePipeline {
             quality,
             host_submit_ms,
             timestamp_period_ns,
+            camera,
         });
         self.seq
     }
@@ -849,10 +872,10 @@ impl FramePipeline {
         self.drain_encoded();
         let mut i = 0;
         while i < self.pending.len() {
-            let result = match self.pending[i].receiver.try_recv() {
+            let (result, mapped_at) = match self.pending[i].receiver.try_recv() {
                 Ok(r) => r,
                 Err(mpsc::TryRecvError::Empty) => { i += 1; continue; }
-                Err(mpsc::TryRecvError::Disconnected) => Err(wgpu::BufferAsyncError),
+                Err(mpsc::TryRecvError::Disconnected) => (Err(wgpu::BufferAsyncError),Instant::now()),
             };
             if result.is_err() {
                 let p = self.pending.remove(i).unwrap();
@@ -862,36 +885,51 @@ impl FramePipeline {
             }
             let p = self.pending.remove(i).unwrap();
             let slot = &mut self.slots[p.slot];
-            if self.worker_failed || self.awaiting.len() >= MAX_READY_FRAMES {
+            if p.format == FrameFormat::Jpeg && (self.worker_failed || self.awaiting.len() >= MAX_READY_FRAMES) {
                 // The map callback has finished. Retire this frame without allocating RGBA.
                 slot.buffer.unmap();
                 slot.busy = false;
                 self.dropped = self.dropped.saturating_add(1);
                 continue;
             }
-            let readback_ms = (p.started.elapsed().as_secs_f64() * 1000.0) as f32;
-            let padded = padded_row(width) as usize * height as usize;
+            let readback_ms = (mapped_at.saturating_duration_since(p.started).as_secs_f64() * 1000.0) as f32;
+            let nv = p.format == FrameFormat::Nv12;
+            let stride = if nv { nv12::row(width) } else { padded_row(width) };
+            let row_bytes = if nv { width } else { width * 4 };
+            let rows = if nv { height + height/2 } else { height };
+            let padded = stride as usize * rows as usize;
             let trailer = if p.timestamp_period_ns.is_some() { RENDER_TIMESTAMP_BYTES as usize } else { 0 };
             let mapped = slot.buffer.slice(..(padded + trailer) as u64).get_mapped_range();
             let render_ms = p.timestamp_period_ns.and_then(|period| timestamp_ms(&mapped[padded..], period));
             let view = &mapped[..padded];
-            let size = width as usize * height as usize * 4;
+            let size = row_bytes as usize * rows as usize;
             let mut rgba = if p.format == FrameFormat::Jpeg {
                 self.recycled_rgba.take().unwrap_or_else(|| Vec::with_capacity(size))
-            } else { Vec::with_capacity(size) };
+            } else { take_image_buffer(size) };
             rgba.clear();
-            if padded_row(width) == width * 4 {
+            if stride == row_bytes {
                 rgba.extend_from_slice(view);
             } else {
-                for row in view.chunks_exact(padded_row(width) as usize) {
-                    rgba.extend_from_slice(&row[..width as usize * 4]);
+                for row in view.chunks_exact(stride as usize) {
+                    rgba.extend_from_slice(&row[..row_bytes as usize]);
                 }
             }
             drop(mapped);
             slot.buffer.unmap();
             slot.busy = false;
 
-            // Checkpoint C: encoding runs on a dedicated worker, not the simulation thread.
+            // Hardware video consumes RGBA on the manager side. Do not send an
+            // already complete raw frame through the CPU JPEG worker and back.
+            if matches!(p.format, FrameFormat::Rgba | FrameFormat::Nv12) {
+                self.offer_ready(NativeFrame {
+                    width, height, tick: p.tick, sequence: p.seq,
+                    committed_tick: p.committed_tick, camera: p.camera,
+                    rgba, format_code: if nv { 4 } else { 0 }, render_ms, host_submit_ms: p.host_submit_ms,
+                    readback_ms, encode_ms: 0.0, quality: p.quality, dropped: self.dropped,
+                });
+                continue;
+            }
+            // Checkpoint C: JPEG encoding runs on a dedicated worker, not the simulation thread.
             self.encode_id = self.encode_id.wrapping_add(1);
             let id = self.encode_id;
             self.awaiting.push_back(AwaitingEncode {
@@ -906,6 +944,7 @@ impl FramePipeline {
                 host_submit_ms: p.host_submit_ms,
                 readback_ms,
                 render_ms,
+                camera: p.camera,
             });
             let Some(encode_tx) = &self.encode_tx else {
                 self.awaiting.pop_back();
@@ -931,8 +970,8 @@ impl FramePipeline {
     }
 
     fn drain_encoded(&mut self) {
-        let Some(encode_rx) = &self.encode_rx else { return; };
         loop {
+            let Some(encode_rx) = &self.encode_rx else { return; };
             let done = match encode_rx.try_recv() {
                 Ok(done) => done,
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -960,33 +999,37 @@ impl FramePipeline {
                 self.dropped += 1;
                 continue;
             };
-            // A map callback can arrive after a later frame was already published.
-            // Never let an older completion replace or follow a newer image.
-            if self.last_published.is_some_and(|seq| !sequence_is_newer(a.seq, seq))
-                || self.ready.as_ref().is_some_and(|f| !sequence_is_newer(a.seq, f.sequence)) {
-                self.dropped = self.dropped.saturating_add(1);
-                continue;
-            }
-            if self.ready.is_some() {
-                self.dropped = self.dropped.saturating_add(1);
-            }
-            {
-                self.ready = Some(NativeFrame {
-                    width: a.width,
-                    height: a.height,
-                    tick: a.tick,
-                    sequence: a.seq,
-                    committed_tick: a.committed_tick,
-                    rgba: data,
-                    format_code: if done.format == FrameFormat::Jpeg { 1 } else { 0 },
-                    render_ms: a.render_ms,
-                    host_submit_ms: a.host_submit_ms,
-                    readback_ms: a.readback_ms,
-                    encode_ms: done.encode_ms,
-                    quality: done.quality,
-                    dropped: self.dropped,
-                });
-            }
+            self.offer_ready(NativeFrame {
+                width: a.width,
+                height: a.height,
+                tick: a.tick,
+                sequence: a.seq,
+                committed_tick: a.committed_tick,
+                camera: a.camera,
+                rgba: data,
+                format_code: if done.format == FrameFormat::Jpeg { 1 } else { 0 },
+                render_ms: a.render_ms,
+                host_submit_ms: a.host_submit_ms,
+                readback_ms: a.readback_ms,
+                encode_ms: done.encode_ms,
+                quality: done.quality,
+                dropped: self.dropped,
+            });
+        }
+    }
+
+    fn offer_ready(&mut self, frame: NativeFrame) {
+        // Map and JPEG worker completion may be out of order, including on a
+        // format switch. Both paths use the same run-scoped sequence gate.
+        if self.last_published.is_some_and(|seq| !sequence_is_newer(frame.sequence, seq))
+            || self.ready.as_ref().is_some_and(|f| !sequence_is_newer(frame.sequence, f.sequence)) {
+            self.dropped = self.dropped.saturating_add(1);
+            recycle_image(frame);
+            return;
+        }
+        if let Some(old) = self.ready.replace(frame) {
+            recycle_image(old);
+            self.dropped = self.dropped.saturating_add(1);
         }
     }
 
@@ -1011,7 +1054,7 @@ impl FramePipeline {
         if !self.pending.is_empty() {
             self.device.poll(wgpu::Maintain::Wait);
             for pending in self.pending.drain(..) {
-                if pending.receiver.recv().is_ok() {
+                if matches!(pending.receiver.recv(),Ok((Ok(()),_))) {
                     self.slots[pending.slot].buffer.unmap();
                 }
             }
@@ -1087,14 +1130,19 @@ pub struct NativeRenderer {
     pipeline: FramePipeline,
     timing: Option<RenderTiming>,
     projected: wgpu::Buffer,
+    visibility: Option<visibility::Visibility>,
     proj_params: wgpu::Buffer,
+    frame_uniform_buffer: wgpu::Buffer,
+    output_view: wgpu::TextureView,
+    nv12: Option<nv12::Converter>,
+    nv12_failed: bool,
     adhesion: wgpu::Buffer,
     food: wgpu::Buffer,
     cap: u32,
     width: u32,
     height: u32,
     grid: u32,
-    live_words: u32,
+    identity_offset: u32,
     cell_stride_words: u32,
     action_offset: u32,
     field_native: bool,
@@ -1117,7 +1165,7 @@ impl NativeRenderer {
         queue: Arc<wgpu::Queue>,
         cap: u32,
         grid: u32,
-        live_words: u32,
+        identity_offset: u32,
         cell_stride_words: u32,
         action_offset: u32,
         field_native: bool,
@@ -1156,8 +1204,15 @@ impl NativeRenderer {
         let internal_h = h * if style.supersample { 2 } else { 1 };
         let targets = Targets::new(&device, internal_w, internal_h);
         let output = create_target(
-            &device, "native output", w, h, OUT_FORMAT, wgpu::TextureUsages::COPY_SRC,
+            &device, "native output", w, h, OUT_FORMAT, wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
         );
+        let output_view = output.create_view(&Default::default());
+        let frame_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("native frame uniforms"),
+            size: std::mem::size_of::<FrameUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let projected = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("native projected cells"),
             size: u64::from(cap) * 64,
@@ -1187,6 +1242,12 @@ impl NativeRenderer {
         } else {
             FramePipeline::new(device.clone(), staging_bytes)
         };
+        let visibility = if std::env::var("FLUTTER_GPU_COMPACT").as_deref() == Ok("1") {
+            match visibility::Visibility::new(&device, &projected, cap) {
+                Ok(v) => { eprintln!("Native visibility: ordered indirect (capacity {cap})"); Some(v) }
+                Err(e) => { eprintln!("Native visibility: direct fallback ({e})"); None }
+            }
+        } else { None };
         let adhesion = word("native adhesion stub");
         let food = word("native food stub");
         let timing = RenderTiming::new(&device);
@@ -1203,14 +1264,19 @@ impl NativeRenderer {
             pipeline,
             timing,
             projected,
+            visibility,
             proj_params,
+            frame_uniform_buffer,
+            output_view,
+            nv12: None,
+            nv12_failed: false,
             adhesion,
             food,
             cap,
             width: w,
             height: h,
             grid,
-            live_words,
+            identity_offset,
             cell_stride_words,
             action_offset,
             field_native,
@@ -1249,18 +1315,24 @@ impl NativeRenderer {
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &m[shader],
-                    entry_point: if shader == MACRO_LOD && entry == "fs_core" { "vs_core" } else { "vs_main" },
+                    entry_point: Some(if shader == MACRO_LOD && entry == "fs_core" { "vs_core" } else { "vs_main" }), compilation_options: Default::default(),
                     buffers: &[],
                 },
-                primitive: wgpu::PrimitiveState::default(),
+                primitive: wgpu::PrimitiveState {
+                    topology: if shader == MACRO_LOD || shader == VORONOI_SPLAT {
+                        wgpu::PrimitiveTopology::TriangleStrip
+                    } else { wgpu::PrimitiveTopology::TriangleList },
+                    ..Default::default()
+                },
                 depth_stencil: depth,
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &m[shader],
-                    entry_point: entry,
+                    entry_point: Some(entry), compilation_options: Default::default(),
                     targets,
                 }),
                 multiview: None,
+                cache: None,
             })
         };
         let opaque = |format| Some(wgpu::ColorTargetState::from(format));
@@ -1318,8 +1390,7 @@ impl NativeRenderer {
                 label: Some("native project_live"),
                 layout: Some(&project_layout),
                 module: &m[PROJECT],
-                entry_point: "project",
-            }),
+                entry_point: Some("project"), compilation_options: Default::default(), cache: None, }),
         };
         let err = pollster::block_on(device.pop_error_scope());
         match err {
@@ -1328,6 +1399,7 @@ impl NativeRenderer {
         }
     }
 
+    pub fn uses_indirect(&self) -> bool { self.visibility.is_some() }
     pub fn camera_mut(&mut self) -> &mut NativeCamera { &mut self.camera }
     pub fn style_mut(&mut self) -> &mut RenderStyle { &mut self.style }
     pub fn set_format(&mut self, format: FrameFormat, quality: u8) {
@@ -1363,7 +1435,7 @@ impl NativeRenderer {
         }
         let next_targets = Targets::new(&self.device, internal_width, internal_height);
         let next_output = create_target(
-            &self.device, "native output", width, height, OUT_FORMAT, wgpu::TextureUsages::COPY_SRC,
+            &self.device, "native output", width, height, OUT_FORMAT, wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
         );
         let mut next_pipeline = if self.format == FrameFormat::Offscreen {
             FramePipeline::offscreen(self.device.clone())
@@ -1376,7 +1448,10 @@ impl NativeRenderer {
         let previous_pipeline = std::mem::replace(&mut self.pipeline, next_pipeline);
         drop(previous_pipeline);
         self.targets = next_targets;
+        self.output_view = next_output.create_view(&Default::default());
         self.output = next_output;
+        self.nv12 = None;
+        self.nv12_failed = false;
         self.width = width;
         self.height = height;
         self.last_id_tick = 0;
@@ -1477,18 +1552,26 @@ impl NativeRenderer {
         self.bind("native cells", &self.layouts.cells, uniforms, &[
             (1, self.projected.as_entire_binding()),
             (2, self.adhesion.as_entire_binding()),
+            (3, self.visibility.as_ref().map_or(&self.adhesion, |v| &v.ids).as_entire_binding()),
         ])
     }
 
     fn draw_cells(&self, pass: &mut wgpu::RenderPass<'_>, frame: &FrameUniforms, half_px: f32) {
+        // The saved picking uniforms stay on the original direct path.
+        if frame._pad_style0 != 0 {
+            if let Some(v) = &self.visibility {
+                pass.draw_indirect(&v.args, 0);
+                return;
+            }
+        }
         let period = frame.base.world_size * pixels_per_world(frame);
         let nx = images_along_axis(frame.base.viewport_w, half_px, period);
         let ny = images_along_axis(frame.base.viewport_h, half_px, period);
         for y in 0..ny {
-            for x in 0..nx {
-                let first = (y * IMAGE_STRIDE + x) * self.cap;
-                pass.draw(0..6, first..first + self.cap);
-            }
+            // Adjacent periodic images are contiguous in instance-index space.
+            // Keep the existing row-major order (premultiplied alpha is order-sensitive).
+            let first = y * IMAGE_STRIDE * self.cap;
+            pass.draw(0..4, first..first + nx * self.cap);
         }
     }
 
@@ -1530,17 +1613,16 @@ impl NativeRenderer {
     fn encode_frame(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        live: &wgpu::Buffer,
         raw_cells: &wgpu::Buffer,
         field: &wgpu::Buffer,
         tick: u32,
         committed_tick: u32,
         slot: usize,
-        frame: FrameUniforms,
+        mut frame: FrameUniforms,
     ) {
         let params = ProjectParams {
             cap: self.cap,
-            live_words: self.live_words,
+            identity_offset: self.identity_offset,
             color_mode: self.style.color_mode,
             neural_gain_bits: self.style.neural_gain.to_bits(),
             grid: self.grid,
@@ -1550,12 +1632,11 @@ impl NativeRenderer {
         };
         self.queue.write_buffer(&self.proj_params, 0, bytemuck::bytes_of(&params));
 
-        // 1. GPU-resident projection from FLUTTER's authoritative live cell buffer.
+        // 1. GPU-resident projection from FLUTTER's authoritative cell buffer.
         {
             let group = self.bind("native project bind", &self.layouts.project, &self.proj_params, &[
-                (1, live.as_entire_binding()),
+                (1, raw_cells.as_entire_binding()),
                 (2, self.projected.as_entire_binding()),
-                (3, raw_cells.as_entire_binding()),
             ]);
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("native project live"),
@@ -1568,14 +1649,17 @@ impl NativeRenderer {
             pass.dispatch_workgroups(self.cap.div_ceil(64), 1, 1);
         }
 
-        let uniforms = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("native frame uniforms"),
-            contents: bytemuck::bytes_of(&frame),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let cells = self.cells_bind(&uniforms);
+        if let Some(v) = &self.visibility {
+            frame._pad_style0 = v.encode(&self.queue, encoder, &frame);
+        }
+        // Each begin_frame submits immediately. Queue writes are ordered after prior
+        // submissions and before this submission, so one persistent buffer is safe.
+        let uniforms = &self.frame_uniform_buffer;
+        self.queue.write_buffer(uniforms, 0, bytemuck::bytes_of(&frame));
+        let cells = self.cells_bind(uniforms);
         let t = &self.targets;
         let inset = inset_cores(&frame);
+        let tissue_fill = tissue_fill_lod(&frame) > BLEND_EPS;
         let edges = frame.base.voronoi_blend > BLEND_EPS;
 
         if frame.base.macro_blend > BLEND_EPS {
@@ -1621,11 +1705,12 @@ impl NativeRenderer {
                 );
                 pass.set_pipeline(if flutter { &self.pipelines.voronoi_id } else { &self.pipelines.voronoi_splat });
                 pass.set_bind_group(0, &cells, &[]);
-                let half = frame.base.splat_radius_cells * frame.base.cell_diameter_texels
-                    * pixels_per_world(&frame);
+                let site_radius = (frame.base.splat_radius_cells * frame.base.cell_diameter_texels)
+                    .max(if tissue_fill { 1.5 * frame.mean_spacing } else { 0.0 });
+                let half = site_radius * pixels_per_world(&frame);
                 self.draw_cells(&mut pass, &frame, half);
             }
-            if inset {
+            if inset || tissue_fill {
                 let group = self.bind("native inset cores", &self.layouts.edge_seed, &uniforms, &[
                     (1, wgpu::BindingResource::TextureView(&t.voronoi_id)),
                     (2, self.projected.as_entire_binding()),
@@ -1696,11 +1781,10 @@ impl NativeRenderer {
         } else {
             &self.pipelines.composite
         };
-        let view = self.output.create_view(&Default::default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("native composite"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view, resolve_target: None,
+                view: &self.output_view, resolve_target: None,
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
@@ -1716,18 +1800,17 @@ impl NativeRenderer {
         let _ = (tick, committed_tick, slot);
     }
 
-    /// Cheap gate for the caller: do not dispatch a full live-cell projection just to
+    /// Cheap gate for the caller: do not dispatch a full render projection just to
     /// discover that no image can be accepted by the staging/encoding pipeline.
     pub fn can_begin_frame(&self) -> bool {
-        self.format == FrameFormat::Offscreen || (!self.pipeline.worker_failed
-            && self.pipeline.awaiting.len() < MAX_READY_FRAMES
-            && self.pipeline.free_slot().is_some())
+        self.format == FrameFormat::Offscreen || (self.pipeline.free_slot().is_some()
+            && (matches!(self.format, FrameFormat::Rgba | FrameFormat::Nv12) || (!self.pipeline.worker_failed
+                && self.pipeline.awaiting.len() < MAX_READY_FRAMES)))
     }
 
     /// Records and submits one frame. Returns `None` when presentation backpressure blocks.
     pub fn begin_frame(
         &mut self,
-        live: &wgpu::Buffer,
         raw_cells: &wgpu::Buffer,
         field: &wgpu::Buffer,
         tick: u32,
@@ -1737,7 +1820,16 @@ impl NativeRenderer {
             self.pipeline.dropped = self.pipeline.dropped.saturating_add(1);
             return None;
         }
-        let offscreen = self.format == FrameFormat::Offscreen;
+        // Odd dimensions retain the previous RGBA staging path.
+        let mut format = if self.format == FrameFormat::Nv12 && (self.nv12_failed || !nv12::supported(self.width,self.height)
+            || nv12::size(self.width,self.height) > u64::from(self.device.limits().max_storage_buffer_binding_size)) { FrameFormat::Rgba } else { self.format };
+        if format == FrameFormat::Nv12 && self.nv12.is_none() {
+            match nv12::Converter::new(&self.device,&self.output_view,self.width,self.height) {
+                Ok(converter)=>self.nv12=Some(converter),
+                Err(error)=>{eprintln!("GPU NV12 staging unavailable, using RGBA: {error}");self.nv12_failed=true;format=FrameFormat::Rgba;}
+            }
+        }
+        let offscreen = format == FrameFormat::Offscreen;
         let slot = if offscreen { 0 } else { self.pipeline.free_slot()? };
         let started = Instant::now();
         let px_scale = if self.style.supersample { 2 } else { 1 };
@@ -1745,21 +1837,25 @@ impl NativeRenderer {
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("native frame"),
         });
-        self.encode_frame(&mut encoder, live, raw_cells, field, tick, committed_tick, slot, frame);
+        self.encode_frame(&mut encoder, raw_cells, field, tick, committed_tick, slot, frame);
         let bytes = if offscreen {
             0
         } else {
+            let bytes = if format == FrameFormat::Nv12 {
+                self.nv12.as_ref().unwrap().encode(&mut encoder,&self.pipeline.slots[slot].buffer,self.width,self.height);
+                nv12::size(self.width,self.height)
+            } else {
             let bytes = u64::from(padded_row(self.width)) * u64::from(self.height);
             encoder.copy_texture_to_buffer(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &self.output,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::ImageCopyBuffer {
+                wgpu::TexelCopyBufferInfo {
                     buffer: &self.pipeline.slots[slot].buffer,
-                    layout: wgpu::ImageDataLayout {
+                    layout: wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(padded_row(self.width)),
                         rows_per_image: None,
@@ -1767,6 +1863,7 @@ impl NativeRenderer {
                 },
                 wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
             );
+            bytes };
             if let Some(t) = &self.timing {
                 encoder.resolve_query_set(&t.queries, 0..2, &t.resolve, 0);
                 encoder.copy_buffer_to_buffer(&t.resolve, 0, &self.pipeline.slots[slot].buffer, bytes, RENDER_TIMESTAMP_BYTES);
@@ -1779,9 +1876,10 @@ impl NativeRenderer {
             Some(self.pipeline.note_offscreen_frame())
         } else {
             Some(self.pipeline.submit(
-                slot, tick, committed_tick, bytes, self.format, self.quality,
+                slot, tick, committed_tick, bytes, format, self.quality,
                 self.last_host_submit_ms,
                 self.timing.as_ref().map(|_| self.queue.get_timestamp_period()),
+                self.camera,
             ))
         }?;
         self.pick_history.push_back(PickFrame { sequence, tick, camera: self.camera, id_geometry: id_geometry(&frame) });
@@ -1853,15 +1951,15 @@ impl NativeRenderer {
             self.draw_cells(&mut pass, &frame_uniforms, half);
         }
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.targets.voronoi_id_texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d { x: px, y: py, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &id_staging,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
                     rows_per_image: None,
@@ -1942,6 +2040,64 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires native GPU"]
+    fn ordered_visibility_matches_direct_pixels() {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("visibility test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_defaults(),
+                memory_hints: wgpu::MemoryHints::Performance,
+            }, None)).expect("device");
+        let device = Arc::new(device);
+        let queue = Arc::new(queue);
+        // Cross a 128-block scan boundary, leave a partial final block, and
+        // overlap differently coloured cells to make alpha order observable.
+        let cap: u32 = 16_419;
+        let mut r = NativeRenderer::new(device.clone(), queue.clone(), cap, 64, 0, 20, 0,
+            false, false, false, 128, 96, RenderStyle { color_mode: 0, ..Default::default() },
+            FrameFormat::Rgba, 95).expect("renderer");
+        let indirect = visibility::Visibility::new(&device, &r.projected, cap).expect("visibility");
+        r.visibility = None;
+        let mut words = vec![0u32; cap as usize * 20];
+        for id in [0, 1, 31, 32, 63, 64, 127, 128, 129, 7500, 16383, 16384, 16418] {
+            let slot = &mut words[id*20..][..20];
+            slot[0] = (if id == 7500 {32.0f32} else {(id%3) as f32 * 0.02}).to_bits();
+            slot[1] = 63.95f32.to_bits();
+            slot[4] = 2048;
+            slot[5] = 1;
+            slot[6] = id as u32;
+        }
+        let raw = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None, contents: bytemuck::cast_slice(&words), usage: wgpu::BufferUsages::STORAGE,
+        });
+        let field = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None, contents: &[0u8;64], usage: wgpu::BufferUsages::STORAGE,
+        });
+        let render = |r: &mut NativeRenderer| {
+            let sequence = r.begin_frame(&raw,&field,1,1).unwrap();
+            device.poll(wgpu::Maintain::Wait);
+            let frame = r.poll_frame().expect("RGBA image");
+            assert_eq!(frame.sequence,sequence);
+            frame.rgba
+        };
+        let mut compact = Some(indirect);
+        for flutter in [false,true] {
+            r.style.flutter_optics=flutter;
+            for (x,y,zoom) in [(0.0,0.0,0.5),(0.1,0.1,8.0),(16.0,16.0,20.0)] {
+                r.camera = NativeCamera {cx:x,cy:y,zoom};
+                let direct=render(&mut r);
+                r.visibility=compact.take();
+                let ordered=render(&mut r);
+                compact=r.visibility.take();
+                assert!(direct==ordered,"visibility changed pixels at zoom {zoom}, flutter={flutter}");
+            }
+        }
+    }
+
+    #[test]
     fn paused_pick_reuse_requires_the_same_tick_and_camera() {
         let camera = NativeCamera { cx: 4.0, cy: 5.0, zoom: 8.0 };
         let geometry = [128.0, 128.0, 2.5, 1.0];
@@ -1966,34 +2122,27 @@ mod tests {
             &wgpu::DeviceDescriptor {
                 label: Some("native picker test"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
-            },
+                required_limits: wgpu::Limits::downlevel_defaults(), memory_hints: wgpu::MemoryHints::Performance, },
             None,
         ))
         .expect("native picker device");
         let device = Arc::new(device);
         let queue = Arc::new(queue);
         let mut renderer = NativeRenderer::new(
-            device.clone(), queue.clone(), 1, 8, 20, 20, 0,
+            device.clone(), queue.clone(), 1, 8, 0, 20, 0,
             false, false, false, 32, 32, RenderStyle::default(), FrameFormat::Rgba, 85,
         )
         .expect("native renderer");
 
         // One live cell centered on the camera. Its birth tick and founder exercise the
         // stable identity readback as well as the cell-index copy from the projection.
-        let mut live_words = [0u32; 20];
-        live_words[0] = 1;
-        live_words[1] = 23;
-        live_words[2] = 7;
-        live_words[3] = 4.0f32.to_bits();
-        live_words[4] = 4.0f32.to_bits();
-        live_words[7] = 2048;
-        let live = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("native picker test live words"),
-            contents: bytemuck::cast_slice(&live_words),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let raw_cell_words = [0u32; 20];
+        let mut raw_cell_words = [0u32; 20];
+        raw_cell_words[5] = 1;
+        raw_cell_words[7] = 23;
+        raw_cell_words[6] = 7;
+        raw_cell_words[0] = 4.0f32.to_bits();
+        raw_cell_words[1] = 4.0f32.to_bits();
+        raw_cell_words[4] = 2048;
         let raw_cells = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("native picker test source cells"),
             contents: bytemuck::cast_slice(&raw_cell_words),
@@ -2006,7 +2155,7 @@ mod tests {
             usage: wgpu::BufferUsages::STORAGE,
         });
 
-        let displayed_sequence = renderer.begin_frame(&live, &raw_cells, &field, 31, 31)
+        let displayed_sequence = renderer.begin_frame(&raw_cells, &field, 31, 31)
             .expect("native test frame");
         let deadline = Instant::now() + Duration::from_secs(5);
         let displayed = loop {
@@ -2018,7 +2167,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         };
         assert_eq!(displayed.sequence, displayed_sequence);
-        assert!(renderer.begin_frame(&live, &raw_cells, &field, 31, 31).is_some());
+        assert_eq!(displayed.format_code, 0);
+        assert_eq!(displayed.rgba.len(), 32 * 32 * 4);
+        assert_eq!(displayed.encode_ms, 0.0);
+        assert!(renderer.pipeline.awaiting.is_empty(), "RGBA must bypass JPEG worker");
+        assert!(renderer.begin_frame(&raw_cells, &field, 31, 31).is_some());
         let picked = renderer.pick(16, 16, displayed_sequence).expect("cell at camera center");
         assert_eq!(
             picked,
@@ -2034,7 +2187,7 @@ mod tests {
         // Replacing the staging ring for a different viewport cannot restart the
         // per-run sequence, even while the previous image is still in flight.
         renderer.resize(48, 24).expect("resize native renderer");
-        let resized_seq = renderer.begin_frame(&live, &raw_cells, &field, 32, 32)
+        let resized_seq = renderer.begin_frame(&raw_cells, &field, 32, 32)
             .expect("resized native test frame");
         assert!(sequence_is_newer(resized_seq, displayed_sequence));
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2062,12 +2215,12 @@ mod tests {
             &wgpu::DeviceDescriptor {
                 label: Some("native distance field test"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
-            }, None,
+                required_limits: wgpu::Limits::downlevel_defaults(), memory_hints: wgpu::MemoryHints::Performance, }, None,
         )).expect("native device");
         let device = Arc::new(device);
         let queue = Arc::new(queue);
         let mut style = RenderStyle::default();
+        style.color_mode = 0; // fixture uses founder colors, independent of application defaults
         style.edge_mode = 2;
         style.edge_fade = 0.45;
         style.seam_strength = 0.7;
@@ -2075,28 +2228,27 @@ mod tests {
         style.reference_population = 16;
         style.core_scale = 0.25;
         let mut renderer = NativeRenderer::new(
-            device.clone(), queue.clone(), 2, 16, 20, 20, 0,
+            device.clone(), queue.clone(), 2, 16, 0, 20, 0,
             false, false, false, 128, 128, style, FrameFormat::Rgba, 95,
         ).expect("native distance field renderer");
         let buffer = |label: &str, words: &[u32]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label), contents: bytemuck::cast_slice(words), usage: wgpu::BufferUsages::STORAGE,
         });
-        let raw = buffer("raw cells", &[0u32; 40]);
         let field = buffer("field stub", &[0u32; 1]);
         let render = |renderer: &mut NativeRenderer, right: f32, mode: u32| {
             let mut words = [0u32; 40];
             for (i, x) in [6.8f32, 9.2f32].into_iter().enumerate() {
                 let base = i * 20;
-                words[base] = 1;
-                words[base + 2] = i as u32 + 1; // different founder IDs
-                words[base + 3] = x.to_bits();
-                words[base + 4] = 8.0f32.to_bits();
-                words[base + 7] = 2048;
+                words[base + 5] = 1;
+                words[base + 6] = i as u32 + 1; // different founder IDs
+                words[base + 0] = x.to_bits();
+                words[base + 1] = 8.0f32.to_bits();
+                words[base + 4] = 2048;
                 for k in 0..8 { words[base + 12 + k] = if i == 0 { 0.7f32.to_bits() } else { right.to_bits() }; }
             }
             renderer.style_mut().edge_mode = mode;
-            let live = buffer("synthetic live cells", &words);
-            let seq = renderer.begin_frame(&live, &raw, &field, 0, 0).expect("render test frame");
+            let raw = buffer("synthetic source cells", &words);
+            let seq = renderer.begin_frame(&raw, &field, 0, 0).expect("render test frame");
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 device.poll(wgpu::Maintain::Wait);
@@ -2174,8 +2326,7 @@ mod tests {
             &wgpu::DeviceDescriptor {
                 label: Some("native inset core test"),
                 required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
-                required_limits: wgpu::Limits::downlevel_defaults(),
-            }, None,
+                required_limits: wgpu::Limits::downlevel_defaults(), memory_hints: wgpu::MemoryHints::Performance, }, None,
         )).expect("native device");
         let device = Arc::new(device);
         let queue = Arc::new(queue);
@@ -2186,29 +2337,28 @@ mod tests {
         style.seam_strength = 0.0;
         style.bloom_strength = 0.0;
         let mut renderer = NativeRenderer::new(
-            device.clone(), queue.clone(), 2, 16, 20, 20, 0,
+            device.clone(), queue.clone(), 2, 16, 0, 20, 0,
             false, false, false, 128, 128, style, FrameFormat::Rgba, 95,
         ).expect("inset renderer");
         let make_buffer = |label: &str, words: &[u32]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label), contents: bytemuck::cast_slice(words), usage: wgpu::BufferUsages::STORAGE,
         });
-        let raw = make_buffer("raw cells", &[0u32; 40]);
         let field = make_buffer("field stub", &[0u32; 1]);
         let mut words = [0u32; 40];
         for (i, x) in [7.2f32, 8.8f32].into_iter().enumerate() {
             let base = i * 20;
-            words[base] = 1;
-            words[base + 2] = 1; // same founder: hidden contact still constrains cores
-            words[base + 3] = x.to_bits();
-            words[base + 4] = 8.0f32.to_bits();
-            words[base + 7] = 4096;
+            words[base + 5] = 1;
+            words[base + 6] = 1; // same founder: hidden contact still constrains cores
+            words[base + 0] = x.to_bits();
+            words[base + 1] = 8.0f32.to_bits();
+            words[base + 4] = 4096;
         }
-        let live = make_buffer("live cells", &words);
+        let raw = make_buffer("source cells", &words);
         let frame = renderer.frame_uniforms(1);
         assert!(inset_cores(&frame));
         assert!(frame_has_ids(&frame));
         assert_eq!(frame.base.voronoi_blend, 0.0);
-        let seq = renderer.begin_frame(&live, &raw, &field, 0, 0).expect("inset frame");
+        let seq = renderer.begin_frame(&raw, &field, 0, 0).expect("inset frame");
         let deadline = Instant::now() + Duration::from_secs(10);
         let image = loop {
             device.poll(wgpu::Maintain::Wait);

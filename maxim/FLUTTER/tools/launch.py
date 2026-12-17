@@ -2,7 +2,7 @@
 import argparse
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import os, json, math, re, secrets, subprocess, sys, threading, time, webbrowser, io, zipfile, socket, struct, tempfile, shutil
+import os, json, math, re, secrets, subprocess, sys, threading, time, webbrowser, io, zipfile, socket, struct, tempfile, shutil, errno
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,20 +25,65 @@ def application_version():
 APP_VERSION = application_version()
 SMOKE_TICKS = 96
 from videos import VideoManager
+from observatory_edge import ObservatoryEdge
+from live_video import VideoHub, VIDEO_FORMATS, capabilities as video_capabilities, capability_report as video_report, prefer_vendor as video_prefer_vendor, staged_nv12_to_rgba
 from analysis_wire import MAGIC as ANALYSIS_MAGIC, json_payload as analysis_json_payload
 
 def parse_adapters(output):
     found = {}
     for line in output.splitlines():
-        match = re.match(r'^\s*(\d+):\s+AdapterInfo\s*\{(.*)\}\s*$', line)
+        match = re.match(r'^\s*(\d+):?\s+AdapterInfo\s*\{(.*?)\}(?:\s+binding=\d+.*)?\s*$', line)
         if not match:
             continue
         index, info = match.groups()
         kind = re.search(r'\bdevice_type:\s*(\w+)', info)
         backend = re.search(r'\bbackend:\s*(\w+)', info)
         if kind and backend:
-            found[int(index)] = (kind.group(1), backend.group(1), line.strip())
+            found[int(index)] = (kind.group(1), backend.group(1), f'{index}: AdapterInfo {{ {info.strip()} }}')
     return found
+
+
+def parse_adapter_limits(output):
+    result={}
+    for line in output.splitlines():
+        m=re.match(r'^\s*(\d+):?\s+AdapterInfo\s*\{(.*?)\}\s+binding=(\d+) buffer=(\d+) storage_buffers=(\d+) timestamps=(true|false)\s*$',line)
+        if not m: continue
+        i,info,binding,buffer,storage,timestamps=m.groups()
+        name=re.search(r'\bname:\s*("(?:\\.|[^"\\])*")',info)
+        backend=re.search(r'\bbackend:\s*(\w+)',info)
+        try: label=json.loads(name.group(1)) if name else f'Adapter {i}'
+        except ValueError: label=f'Adapter {i}'
+        result[int(i)]={'name':label,'backend':backend.group(1) if backend else None,'binding':int(binding),'buffer':None if int(buffer)==2**64-1 else int(buffer),'storage_buffers':int(storage),'timestamps':timestamps=='true'}
+    return result
+
+
+def adapter_vendor(info):
+    # PCI vendor ID is preferable to a name heuristic. Unknown inventory stays unknown.
+    match=re.search(r'\bvendor:\s*(\d+)',info)
+    if match:
+        return {4318:'nvenc',4098:'amf',32902:'qsv',4203:'videotoolbox'}.get(int(match.group(1)))
+    return next((vendor for pattern,vendor in ((r'\bnvidia\b','nvenc'),(r'\b(?:amd|radeon)\b','amf'),(r'\bintel\b','qsv'),(r'\bapple\b','videotoolbox')) if re.search(pattern,info,re.I)),None)
+
+
+def adapter_presets(found):
+    # Preserve native indices, backend choice and identical-model multi-GPU devices.
+    # The enumeration has no UUID/LUID: physical-device deduplication would be unsafe.
+    result={}
+    for i,(kind,backend,info) in found.items():
+        if kind not in ('DiscreteGpu','IntegratedGpu','VirtualGpu') or backend not in ('Vulkan','Dx12','Metal'):continue
+        name=re.search(r'\bname:\s*("(?:\\.|[^"\\])*")',info)
+        try: label=json.loads(name.group(1)) if name else f'Adapter {i}'
+        except ValueError: label=f'Adapter {i}'
+        result[i]=f'{i}: {label} · {backend}'
+    return result
+
+
+def bind_manager(port):
+    try: return ThreadingHTTPServer(('127.0.0.1',port),Handler)
+    except OSError as e:
+        if e.errno==errno.EADDRINUSE or getattr(e,'winerror',None)==10048:
+            raise RuntimeError(f'Port {port} is already in use. Stop the previous instance or select another port (--port; 0 for automatic).') from e
+        raise
 
 
 def choose_adapters(found, explicit=None):
@@ -94,13 +139,13 @@ from environments import catalog
 
 # Native GPU observation is selected per run (manager options provide defaults). It is a presentation
 # backend only: enabling it must not alter simulation configuration or checkpoint provenance.
-NATIVE = {'enabled':False,'width':1080,'height':1080,'fps':25,'color':0,'neural_gain':10.0,'format':'jpeg','quality':95,'supersample':False}
+NATIVE = {'enabled':False,'width':1080,'height':1080,'fps':120,'color':2,'neural_gain':10.0,'format':'jpeg','quality':95,'supersample':False}
 
 def default_native_presentation(grid, worlds):
     return {'backend':'native' if NATIVE['enabled'] else 'legacy','width':NATIVE['width'],'height':NATIVE['height'],
             'fps':NATIVE['fps'],'color_mode':NATIVE['color'],'neural_gain':NATIVE['neural_gain'],'format':NATIVE['format'],'quality':NATIVE['quality'],
             'camera':[grid/2,grid/2,1.0],'optics':[.68,1.8,.85],
-            'optical_style':'flutter','edge_mode':0,'core_scale':2.0,'halo_radius':2.0,'edge_fade':.18,'max_border_radius':2.5,
+            'optical_style':'flutter','edge_mode':1,'core_scale':2.0,'halo_radius':2.0,'edge_fade':.18,'max_border_radius':2.5,
             'contours':[{'enabled':False,'channels':[0,1,2,15]} for _ in range(worlds)],'contours_fixed':False}
 
 def validate_native_presentation(raw, grid, worlds):
@@ -110,13 +155,14 @@ def validate_native_presentation(raw, grid, worlds):
         value.update(raw)
     if value['backend'] not in ('native','legacy'):raise ValueError('Invalid rendering backend')
     if value['backend']=='native' and not NATIVE['enabled']:raise ValueError('Native GPU rendering is disabled in this launcher')
-    for key,low,high in (('width',1,4096),('height',1,4096),('fps',1,60),('quality',1,100),('color_mode',0,8)):
+    for key,low,high in (('width',1,4096),('height',1,4096),('fps',1,120),('quality',1,100),('color_mode',0,8)):
         item=value[key]
         if type(item) is not int or not low<=item<=high:raise ValueError(f'Invalid native {key}')
     if type(value['neural_gain']) not in (int,float) or not math.isfinite(value['neural_gain']) or not 1<=value['neural_gain']<=20:raise ValueError('Invalid native neural gain')
     value['neural_gain']=float(value['neural_gain'])
     if value['width']*value['height']*4>128*1024*1024:raise ValueError('Native resolution exceeds 128 MiB per frame')
-    if value['format'] not in ('rgba','jpeg'):raise ValueError('Native format must be rgba or jpeg')
+    if value['format'] not in ('rgba','jpeg',*VIDEO_FORMATS):raise ValueError('Invalid native stream format')
+    if value['format'] in VIDEO_FORMATS and value['format'] not in video_capabilities():raise ValueError('Requested hardware encoder unavailable')
     if type(value['contours_fixed']) is not bool:raise ValueError('Invalid native fixed contour setting')
     camera=value['camera'];optics=value['optics']
     if not isinstance(camera,list) or len(camera)!=3 or any(type(x) not in (int,float) or not math.isfinite(x) for x in camera) or not .5<=camera[2]<=250:raise ValueError('Invalid native camera')
@@ -132,18 +178,27 @@ def validate_native_presentation(raw, grid, worlds):
         if not isinstance(item,dict) or set(item)!={'enabled','channels'} or type(item['enabled']) is not bool or not isinstance(item['channels'],list) or len(item['channels'])!=4 or any(type(ch) is not int or not 0<=ch<=16 for ch in item['channels']):raise ValueError('Invalid native contour settings')
     return value
 
+def native_input_format(presentation):
+    mode=presentation['format']
+    if mode not in VIDEO_FORMATS:return mode
+    override=os.environ.get('FLUTTER_GPU_NV12','auto').lower()
+    if override=='0':return 'rgba'
+    if override=='1':return 'nv12' # explicit diagnostic override
+    report=video_report();encoder=report.get('selected',{}).get(mode)
+    return 'nv12' if report.get('checks',{}).get(encoder,{}).get('nv12',{}).get('status')=='Qualified' else 'rgba'
+
 def native_engine_args(run,presentation):
     if not NATIVE['enabled'] or presentation['backend']!='native':return []
     args=['--native-observation','--native-run-id',run,'--native-width',str(presentation['width']),'--native-height',str(presentation['height']),
           '--native-fps',str(presentation['fps']),'--native-color',str(presentation['color_mode']),
-          '--native-neural-gain',str(presentation['neural_gain']),'--native-format',presentation['format'],'--native-quality',str(presentation['quality'])]
+          '--native-neural-gain',str(presentation['neural_gain']),'--native-format',native_input_format(presentation),'--native-quality',str(presentation['quality'])]
     if NATIVE['supersample']:args.append('--native-supersample')
     return args
 
 def native_control_packet(run,sequence,presentation):
     return {'run':run,'sequence':sequence,'camera':presentation['camera'],'color_mode':presentation['color_mode'],
             'neural_gain':presentation['neural_gain'],'optics':presentation['optics'],'contours':presentation['contours'],'fps':presentation['fps'],
-            'width':presentation['width'],'height':presentation['height'],'format':presentation['format'],'quality':presentation['quality'],'contours_fixed':presentation['contours_fixed'],
+            'width':presentation['width'],'height':presentation['height'],'format':native_input_format(presentation),'quality':presentation['quality'],'contours_fixed':presentation['contours_fixed'],
             **{key:presentation[key] for key in ('optical_style','edge_mode','core_scale','halo_radius','edge_fade','max_border_radius')}}
 
 def validate(raw, found):
@@ -213,8 +268,12 @@ class FrameStream:
         self.listener=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
         self.listener.bind(('127.0.0.1',0));self.listener.listen(1);self.listener.settimeout(.2)
         self.port=self.listener.getsockname()[1];self.token=secrets.token_hex(32)
-        self.closed=threading.Event();self.lock=threading.Condition();self.finished=False;self.frames={};self.native_frames={};self.native_received={};self.counter=0;self.received_counts={1:0,2:0,3:0,4:0,6:0};self.received_bytes={1:0,2:0,3:0,4:0,6:0};self.conn=None;self.error=None
+        self.native_listener=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+        self.native_listener.bind(('127.0.0.1',0));self.native_listener.listen(1);self.native_listener.settimeout(.2)
+        self.native_port=self.native_listener.getsockname()[1];self.native_conn=None;self.native_error=None
+        self.video=VideoHub();self.closed=threading.Event();self.lock=threading.Condition();self.finished=False;self.frames={};self.native_frames={};self.native_received={};self.counter=0;self.received_counts={1:0,2:0,3:0,4:0,6:0};self.received_bytes={1:0,2:0,3:0,4:0,6:0};self.conn=None;self.error=None
         self.thread=threading.Thread(target=self.receive,daemon=True);self.thread.start()
+        self.native_thread=threading.Thread(target=self.receive_native,daemon=True);self.native_thread.start()
     @staticmethod
     def exact(conn,n):
         data=bytearray(n);view=memoryview(data);at=0
@@ -238,30 +297,62 @@ class FrameStream:
                     kind,n=struct.unpack('<BI',self.exact(conn,5))
                     if kind not in (1,2,3,4,6) or not 0<n<=({3:65536,4:24+3*17*128*128*4,6:128*1024*1024}.get(kind,512*1024*1024)):raise ValueError('Invalid frame header')
                     data=self.exact(conn,n)
-                    world=None
-                    if kind==6:
-                        world=self.validate_native_frame(data)
-                    with self.lock:
-                        self.counter+=1;entry=(str(self.counter),data)
-                        if kind==6:self.native_frames[world]=entry;self.native_received[world]=time.monotonic()
-                        else:self.frames[kind]=entry
-                        self.received_counts[kind]+=1;self.received_bytes[kind]+=n;self.lock.notify_all()
+                    self.cache(kind,data)
         except EOFError:pass
         except (OSError,ValueError) as e:
             if not self.closed.is_set():self.error=str(e)
         finally:
             self.listener.close()
             with self.lock:self.finished=True;self.lock.notify_all()
+    def cache(self,kind,data):
+        world=self.validate_native_frame(data) if kind==6 else None
+        with self.lock:
+            # A failed dedicated producer may fall back to the primary connection.
+            # Retain modular frame order across the two channels.
+            if kind==6 and world in self.native_frames:
+                old=struct.unpack_from('<I',self.native_frames[world][1],4)[0]
+                seq=struct.unpack_from('<I',data,4)[0]
+                if not 0<((seq-old)&0xffffffff)<0x80000000:return
+            self.counter+=1;entry=(str(self.counter),data)
+            if kind==6:self.native_frames[world]=entry;self.native_received[world]=time.monotonic()
+            else:self.frames[kind]=entry
+            self.received_counts[kind]+=1;self.received_bytes[kind]+=len(data);self.lock.notify_all()
+        if kind==6:self.video.submit(world,data)
+    def receive_native(self):
+        try:
+            while not self.closed.is_set():
+                try:conn,_=self.native_listener.accept();break
+                except socket.timeout:continue
+            else:return
+            self.native_conn=conn
+            with conn:
+                conn.settimeout(10)
+                if self.exact(conn,64)!=self.token.encode():raise ValueError('Invalid native producer token')
+                conn.settimeout(None)
+                while not self.closed.is_set():
+                    kind,n=struct.unpack('<BI',self.exact(conn,5))
+                    if kind!=6 or not 0<n<=128*1024*1024:raise ValueError('Invalid native transfer header')
+                    self.cache(6,self.exact(conn,n))
+        except EOFError:pass
+        except (OSError,ValueError) as e:
+            if not self.closed.is_set():self.native_error=str(e)
+        finally:self.native_listener.close()
     @staticmethod
     def validate_native_frame(data):
-        if len(data)<46 or data[:4]!=b'FLN2':raise ValueError('Invalid native frame header')
+        if len(data)<46 or data[:4] not in (b'FLN2',b'FLN3'):raise ValueError('Invalid native frame header')
+        header=58 if data[:4]==b'FLN3' else 46
+        if len(data)<header:raise ValueError('Truncated native frame header')
+        if header==58:
+            cx,cy,zoom=struct.unpack_from('<fff',data,46)
+            if not all(math.isfinite(v) for v in (cx,cy,zoom)) or not .5<=zoom<=250:raise ValueError('Invalid native camera')
         width,height=struct.unpack_from('<HH',data,16)
         fmt,quality=data[20],data[21]
-        if not 1<=width<=4096 or not 1<=height<=4096 or fmt not in (0,1) or not 1<=quality<=100:
+        if not 1<=width<=4096 or not 1<=height<=4096 or fmt not in (0,1,4) or not 1<=quality<=100:
             raise ValueError('Invalid native frame metadata')
-        payload_len=len(data)-46
+        payload_len=len(data)-header
         if fmt==0 and payload_len!=width*height*4:raise ValueError('Invalid native RGBA payload length')
-        if fmt==1 and (payload_len<4 or data[46:48]!=b'\xff\xd8' or data[-2:]!=b'\xff\xd9'):
+        if fmt==4 and (header!=58 or width%2 or height%2 or payload_len!=width*height*3//2):raise ValueError('Invalid native NV12 payload')
+        if fmt==1 and (payload_len<4 or data[header:header+2]!=b'\xff\xd8' or data[-2:]!=b'\xff\xd9'):
             raise ValueError('Invalid native JPEG payload')
         world=struct.unpack_from('<I',data,42)[0]
         if world>2:raise ValueError('Invalid native world index')
@@ -286,15 +377,17 @@ class FrameStream:
             return current() or (None,None)
     def close(self):
         # Drain final frames on normal producer exit; interrupt only if needed.
-        self.thread.join(3 if self.conn else .5);self.closed.set()
-        if self.conn:
-            try:self.conn.shutdown(socket.SHUT_RDWR)
-            except OSError:pass
-        self.listener.close();self.thread.join(2)
+        self.thread.join(3 if self.conn else .5)
+        self.native_thread.join(2 if self.native_conn else .25);self.closed.set()
+        for conn in (self.conn,self.native_conn):
+            if conn:
+                try:conn.shutdown(socket.SHUT_RDWR)
+                except OSError:pass
+        self.listener.close();self.native_listener.close();self.thread.join(2);self.native_thread.join(2);self.video.finish()
 
 class Manager:
     def __init__(self,engine,found,initial,root,videos_dir=None):
-        self.engine=engine;self.found=found;self.initial=initial;self.root=root
+        self.engine=engine;self.found=found;self.initial=initial;self.root=root;self.adapter_limits={}
         self.lock=threading.RLock();self.command=threading.Lock();self.thread=None;self.cancel=None
         self.validated=set();self.token=secrets.token_urlsafe(32)
         self.native_viewer_run=None;self.native_viewers={}
@@ -311,10 +404,19 @@ class Manager:
         if out and d.get('native_observation'):
             try:backend=(out/'native.backend').read_text(encoding='ascii').strip()
             except OSError:backend=None
+            if backend and backend.startswith('native:'):
+                d['native_draw']=backend.split(':',1)[1].split(',')
+            elif backend=='native':
+                d['native_draw']=['direct']*3
             if backend=='legacy':
                 d['native_observation']=False;d['native_fallback']=True
                 d['native_presentation']=dict(d.get('native_presentation') or {},backend='legacy')
         tag,data=stream.get(1) if stream else (None,None)
+        if stream and d.get('native_observation'):
+            d['native_input_formats']={i: {0:'RGBA8 CPU staging',1:'CPU JPEG',4:'GPU NV12 staging'}.get(data[20],'Unknown')
+                for i in range(3) if (data:=stream.get(6,i)[1]) is not None}
+            # Preserve the analytical frame variable below.
+            tag,data=stream.get(1)
         d['frame_version']=tag;d['frame_bytes']=len(data) if data is not None else 0
         if d['frame_version'] is None:
             try:
@@ -392,6 +494,7 @@ class Manager:
                 tmp.write_text(json.dumps(packet,separators=(',',':'),allow_nan=False),encoding='utf-8')
                 os.replace(tmp,dest)
                 self.state['native_presentation']=merged;self.state['native_control_sequence']=sequence
+                if self.stream:self.stream.video.configure(merged['format'],merged['fps'])
         return {'run':run,'sequence':sequence,'accepted':True}
     def request_native_pick(self,raw):
         if not isinstance(raw,dict) or set(raw)!={'run','value'}:raise ValueError('Invalid native pick request')
@@ -710,6 +813,7 @@ class Manager:
             for key in ('FLUTTER_ABLATION_CONFIG','FLUTTER_ABLATION_SHADERS','FLUTTER_REFERENCE_PORT'):env.pop(key,None)
             if stream:
                 env["FLUTTER_STREAM_TOKEN"]=stream.token
+                env["FLUTTER_NATIVE_STREAM_PORT"]=str(stream.native_port)
             proc=subprocess.Popen(args,cwd=ROOT,stdout=output,stderr=subprocess.STDOUT,env=env)
             def drain_log():
                 if proc.stdout is None:return
@@ -779,7 +883,10 @@ class Manager:
     def run_stream(self,args,folder,out,cancel):
         try:
             stream=FrameStream()
-            with self.lock:self.stream=stream
+            with self.lock:
+                self.stream=stream
+                presentation=self.state.get('native_presentation') or {}
+                stream.video.configure(presentation.get('format'),presentation.get('fps',120))
             args+=['--stream-port',str(stream.port),'--live-telemetry']
             try:code=self.execute(args,folder/'simulation.log',cancel,out,stream)
             finally:stream.close()
@@ -789,6 +896,7 @@ class Manager:
         except Exception as e:self.update(phase='failed',message=str(e))
 
 class Handler(BaseHTTPRequestHandler):
+    video_stream_slots=threading.BoundedSemaphore(8)
     def log_message(self,*args):pass
     def local(self):
         hosts=(f'127.0.0.1:{self.server.server_port}',f'localhost:{self.server.server_port}')
@@ -802,14 +910,60 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         try:self.wfile.write(data)
         except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):pass
+    def native_video_stream(self,m,q):
+        # HTTP/1.0 close-delimited body. Each record is <u32 bytes, f32 queue age ms> + FLN4.
+        # Zero length is a heartbeat; UINT32_MAX is clean terminal, UINT32_MAX-1 is error + u32 length + UTF8.
+        try:world=int(q.get('world',['0'])[0])
+        except (ValueError,TypeError):return self.reply({'error':'Invalid world'},400)
+        mode=q.get('mode',[''])[0];after=q.get('after',[''])[0]
+        if world not in (0,1,2) or mode not in VIDEO_FORMATS or len(after)>80:return self.reply({'error':'Invalid stream request'},400)
+        with m.lock:
+            run=m.state['run'];stream=m.stream
+            if q.get('run')!=[run] or not m.state.get('native_observation'):return self.reply({'error':'No active native run'},404)
+            if m.state.get('native_presentation',{}).get('format')!=mode:return self.reply({'error':'Video not selected'},409)
+        if not stream:return self.reply(b'',204)
+        if not self.video_stream_slots.acquire(blocking=False):return self.reply({'error':'Too many video streams'},503)
+        try:
+            self.connection.settimeout(2.0)
+            self.connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+            self.connection.setsockopt(socket.SOL_SOCKET,socket.SO_SNDBUF,128*1024)
+            self.send_response(200);self.send_header('Content-Type','application/x-flutter-video');self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Cross-Origin-Resource-Policy','same-origin');self.send_header('Connection','close');self.end_headers()
+            self.close_connection=True
+            # v1 retains its original record framing and connection lifetime.
+            # v2 adds send wall time and a pre-subscription flag to media records
+            # only. The local browser and server share the host clock.
+            timed=q.get('timing')==['2']
+            opened=time.perf_counter()
+            while timed or time.perf_counter()-opened<30:
+                with m.lock:
+                    if m.state['run']!=run or m.stream is not stream or m.state.get('native_presentation',{}).get('format')!=mode or m.state.get('phase')=='failed':return
+                    terminal=m.state.get('phase') in ('completed','stopped')
+                try:entry=stream.video.get(world,after,not terminal,stream.get(6,world)[1],recover=q.get('recover')==['1'])
+                except RuntimeError as e:
+                    detail=str(e).encode('utf-8')[:4096];self.wfile.write(struct.pack('<III',0xfffffffe,0,len(detail)));self.wfile.write(detail);return
+                with m.lock:
+                    if m.state['run']!=run or m.stream is not stream or m.state.get('native_presentation',{}).get('format')!=mode:return
+                if entry:
+                    tag,data,_,at=entry
+                    age=max(0,(time.perf_counter()-at)*1000)
+                    header=(struct.pack('<IfdB',len(data),age,time.time_ns()/1e6,at<opened)
+                            if timed else struct.pack('<If',len(data),age))
+                    self.wfile.write(header)
+                    self.wfile.write(data);after=tag
+                elif terminal:
+                    self.wfile.write(struct.pack('<II',0xffffffff,0));return
+                else:
+                    self.wfile.write(bytes(8));time.sleep(.02)
+        except OSError:pass
+        finally:self.video_stream_slots.release()
     def do_GET(self):
         if not self.local():return self.reply({'error':'Invalid host'},403)
         m=self.server.manager;u=urlsplit(self.path)
         if u.path in ('/','/index.html'):return self.reply((ROOT/'web'/'index.html').read_bytes(),kind='text/html; charset=utf-8')
-        assets={'/videos.js':('videos.js','text/javascript; charset=utf-8'),'/field-view.js':('field-view.js','text/javascript; charset=utf-8'),'/discovery.js':('discovery.js','text/javascript; charset=utf-8'),'/analysis-wire.js':('analysis-wire.js','text/javascript; charset=utf-8'),'/app.js':('app.js','text/javascript; charset=utf-8'),'/environments.js':('environments.js','text/javascript; charset=utf-8'),'/optics.js':('optics.js','text/javascript; charset=utf-8'),'/morphology.js':('morphology.js','text/javascript; charset=utf-8'),'/native-protocol.js':('native-protocol.js','text/javascript; charset=utf-8'),'/native-runtime.js':('native-runtime.js','text/javascript; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8')}
+        assets={'/videos.js':('videos.js','text/javascript; charset=utf-8'),'/field-view.js':('field-view.js','text/javascript; charset=utf-8'),'/discovery.js':('discovery.js','text/javascript; charset=utf-8'),'/analysis-wire.js':('analysis-wire.js','text/javascript; charset=utf-8'),'/app.js':('app.js','text/javascript; charset=utf-8'),'/environments.js':('environments.js','text/javascript; charset=utf-8'),'/optics.js':('optics.js','text/javascript; charset=utf-8'),'/morphology.js':('morphology.js','text/javascript; charset=utf-8'),'/native-protocol.js':('native-protocol.js','text/javascript; charset=utf-8'),'/native-runtime.js':('native-runtime.js','text/javascript; charset=utf-8'),'/native-presenter.js':('native-presenter.js','text/javascript; charset=utf-8'),'/native-decode-worker.js':('native-decode-worker.js','text/javascript; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8')}
         if u.path in assets:
             name,kind=assets[u.path];return self.reply((ROOT/'web'/name).read_bytes(),kind=kind)
-        if u.path=='/api/meta':return self.reply({'version':APP_VERSION,'environments':catalog(),'schema':{k:[v[0].__name__,*v[1:]] for k,v in SCHEMA.items()},'presets':[{'name':n,'description':d,'config':DEFAULT|p,'primary':i<len(ACTIVE_PRESETS)} for i,(n,d,p) in enumerate(PRESETS)],'initial':m.initial,'defaults':DEFAULT,'adapters':{i:v[2] for i,v in m.found.items()},'token':m.token,'native_available':NATIVE['enabled'],'architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4}})
+        if u.path=='/api/meta':return self.reply({'version':APP_VERSION,'environments':catalog(),'schema':{k:[v[0].__name__,*v[1:]] for k,v in SCHEMA.items()},'presets':[{'name':n,'description':d,'config':DEFAULT|p,'primary':i<len(ACTIVE_PRESETS)} for i,(n,d,p) in enumerate(PRESETS)],'initial':m.initial,'defaults':DEFAULT,'adapters':{i:v[2] for i,v in m.found.items()},'adapter_presets':adapter_presets(m.found),'http_backend':getattr(m,'http_backend','Python HTTP'),'http_info':getattr(m,'http_info',{}),'nv12_policy':os.environ.get('FLUTTER_GPU_NV12','auto'),'compact_requested':os.environ.get('FLUTTER_GPU_COMPACT')=='1','native_stream_timing':2,'token':m.token,'native_available':NATIVE['enabled'],'native_stream_version':1,'native_decode_worker':1,'native_video':video_capabilities() if NATIVE['enabled'] else {},'video_hardware':video_report() if NATIVE['enabled'] else {},'adapter_limits':m.adapter_limits,'auto_adapters':choose_adapters(m.found) if any(v[0] in ('DiscreteGpu','IntegratedGpu','VirtualGpu') and v[1] in ('Vulkan','Dx12','Metal') for v in m.found.values()) else [],'architecture':{'parameters':642,'hidden':8,'supported_hidden':[8,16,32,64],'inputs':51,'outputs':18,'channels':16,'ecological_genes':4}})
         if u.path=='/api/videos':return self.reply(m.videos.status())
         if u.path.startswith('/api/videos/file/'):
             try:path=m.videos.path(u.path.split('/')[-1]);return self.video_file(path)
@@ -887,6 +1041,23 @@ class Handler(BaseHTTPRequestHandler):
             with m.lock:
                 if m.state['run']!=run:return self.reply({'error':'Run changed'},404)
             return self.reply(ack)
+        if u.path=='/api/native/stream':return self.native_video_stream(m,parse_qs(u.query))
+        if u.path=='/api/native/capture':
+            if not secrets.compare_digest(self.headers.get('X-Flutter-Token',''),m.token):return self.reply({'error':'Invalid token'},403)
+            q=parse_qs(u.query)
+            with m.lock:run=m.state['run'];stream=m.stream;enabled=m.state.get('native_observation',False);mode=m.state.get('native_presentation',{}).get('format')
+            if q.get('run')!=[run] or not enabled:return self.reply({'error':'No active native run'},404)
+            if mode not in (*VIDEO_FORMATS,'rgba'):return self.reply({'error':'Capture requires hardware-video or raw mode'},409)
+            try:world=int(q.get('world',['0'])[0])
+            except (ValueError,TypeError):return self.reply({'error':'Invalid world'},400)
+            if world not in (0,1,2):return self.reply({'error':'Invalid world'},400)
+            if not stream:return self.reply(b'',204)
+            tag,data=stream.newer(6,q.get('after',[''])[0],world=world)
+            with m.lock:
+                if m.state['run']!=run or m.stream is not stream:return self.reply(b'',204)
+            if data is not None and data[20]==4:return self.reply({'error':'GPU NV12 staging active. Open ?stream=rgba for exact RGBA reference capture.'},409)
+            if data is None or data[20]!=0 or q.get('after')==[tag]:return self.reply(b'',204)
+            return self.reply(data,kind='application/octet-stream',etag=tag)
         if u.path=='/api/native':
             with m.lock:out=m.out;run=m.state['run'];stream=m.stream
             q=parse_qs(u.query)
@@ -895,11 +1066,34 @@ class Handler(BaseHTTPRequestHandler):
             try:world=int(q.get('world',['0'])[0])
             except (ValueError,TypeError):return self.reply({'error':'Invalid world'},400)
             if world not in (0,1,2):return self.reply({'error':'Invalid world'},400)
+            if stream and q.get('video')==['1']:
+                mode=m.state.get('native_presentation',{}).get('format')
+                if mode not in VIDEO_FORMATS:return self.reply({'error':'Video not selected'},409)
+                requested_at=time.perf_counter()
+                try:entry=stream.video.get(world,q.get('after',[''])[0],q.get('wait')==['1'],stream.get(6,world)[1],recover=q.get('recover')==['1'])
+                except RuntimeError as e:return self.reply({'error':str(e),'stage':'encoder'},409)
+                with m.lock:
+                    if m.state['run']!=run or m.stream is not stream:return self.reply(b'',204)
+                if entry:
+                    tag,data,_,at=entry
+                    return self.reply(data,kind='application/octet-stream',etag=tag,headers={
+                        'X-Frame-Queue-Age-Ms':f'{max(0,(time.perf_counter()-at)*1000):.3f}',
+                        'X-Frame-Sent-Ms':str(time.time_ns()/1e6),
+                        'X-Frame-Cached':'1' if at<requested_at else '0'})
+                return self.reply(b'',204)
+            if stream and m.state.get('native_presentation',{}).get('format') in VIDEO_FORMATS and m.state.get('phase') not in ('completed','stopped'):
+                return self.reply(b'',204)  # Never send live uncompressed video input to the browser.
             if stream:
                 tag,data=stream.newer(6,q.get('after',[''])[0],world=world) if q.get('wait')==['1'] else stream.get(6,world)
                 with m.lock:
                     if m.state['run']!=run or m.stream is not stream:return self.reply(b'',204)
-                if data is not None:return self.reply(b'',204,etag=tag) if q.get('after')==[tag] else self.reply(data,kind='application/octet-stream',etag=tag,headers={'X-Frame-Queue-Age-Ms':f'{stream.native_queue_age_ms(world):.3f}'})
+                if data is not None:
+                    if q.get('after')==[tag]:return self.reply(b'',204,etag=tag)
+                    if data[20]==4:
+                        if m.state.get('phase') not in ('completed','stopped'):return self.reply(b'',204)
+                        try:data=staged_nv12_to_rgba(data)
+                        except (OSError,ValueError,subprocess.SubprocessError) as e:return self.reply({'error':str(e)},409)
+                    return self.reply(data,kind='application/octet-stream',etag=tag,headers={'X-Frame-Queue-Age-Ms':f'{stream.native_queue_age_ms(world):.3f}'})
             return self.reply(b'',204)
         if u.path=='/api/live':
             with m.lock:out=m.out;run=m.state['run'];mode=m.state.get('view_mode','live');stream=m.stream
@@ -1002,22 +1196,69 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError,TypeError,OverflowError) as e:return self.reply({'error':str(e)},400)
         except Exception as e:return self.reply({'error':str(e)},500)
 
+def server_choice(explicit, env):
+    if explicit:
+        return explicit, 'command line'
+    raw = env.get('FLUTTER_RUST_SERVER', '').strip().lower()
+    if not raw:
+        return 'python', 'default'
+    if raw in ('1','true','yes','on','axum','rust'):
+        return 'axum', 'FLUTTER_RUST_SERVER'
+    if raw in ('0','false','no','off','python','auto'):
+        return ('auto' if raw=='auto' else 'python'), 'FLUTTER_RUST_SERVER'
+    raise ValueError('Invalid FLUTTER_RUST_SERVER. Use 1, 0 or auto.')
+
+def open_http(engine, port, requested, source):
+    if not 0 <= port <= 65535:
+        raise ValueError('Port must be in 0..65535')
+    edge = fallback = None
+    if requested != 'python':
+        manager = bind_manager(0)
+        try:
+            if manager.server_port == port:
+                other = bind_manager(0)
+                manager.server_close()
+                manager = other
+            edge = ObservatoryEdge(engine,manager.server_port,port,ROOT/'web')
+        except Exception as exc:
+            manager.server_close()
+            if requested == 'axum':
+                raise RuntimeError(f'Axum requested but failed to start ({exc}). Check the port and build, or select Python explicitly.') from exc
+            fallback = str(exc) or type(exc).__name__
+            print('Axum auto fallback to Python HTTP:',fallback,flush=True)
+    if not edge:
+        manager = bind_manager(port)
+    info = dict(requested=requested,source=source,active='Axum HTTP edge' if edge else 'Python HTTP',
+                port=edge.port if edge else manager.server_port, fallback=fallback)
+    return manager,edge,info
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--engine',type=Path,required=True);p.add_argument('--adapters',default='auto');p.add_argument('--perturb',default=None,choices=('weight','position','none'));p.add_argument('--port',type=int,default=8000);p.add_argument('--videos-dir',type=Path,default=ROOT/'videos');p.add_argument('--no-browser',action='store_true');p.add_argument('--auto-start',action='store_true');p.add_argument('--legacy-start',action='store_true');p.add_argument('--record-snapshots',action='store_true',default=None)
     native_group=p.add_mutually_exclusive_group()
     native_group.add_argument('--native-observation',dest='native_observation',action='store_true',help='Use FLUTTER native GPU observation backend')
     native_group.add_argument('--legacy-observation',dest='native_observation',action='store_false',help='Use the browser renderer as a compatibility fallback')
     p.set_defaults(native_observation=True)
+    http=p.add_mutually_exclusive_group()
+    http.add_argument('--server',type=str.lower,choices=('python','axum','auto'),help='HTTP frontend. Auto tries Axum then Python. Explicit Axum fails loudly.')
+    http.add_argument('--rust-server',dest='server',action='store_const',const='axum',help='Alias for --server axum')
     p.add_argument('--native-width',type=int,default=1080);p.add_argument('--native-height',type=int,default=1080)
-    p.add_argument('--native-fps',type=int,default=25);p.add_argument('--native-color',type=int,default=0);p.add_argument('--native-neural-gain',type=float,default=10.0)
+    p.add_argument('--native-fps',type=int,default=120);p.add_argument('--native-color',type=int,default=2);p.add_argument('--native-neural-gain',type=float,default=10.0)
     p.add_argument('--native-format',choices=('jpeg','rgba'),default='jpeg')
     p.add_argument('--native-quality',type=int,default=95);p.add_argument('--native-supersample',action='store_true')
     for k,(typ,_,_,d,_) in SCHEMA.items():p.add_argument('--'+k.replace('_','-'),type=typ,default=None)
     a=p.parse_args();engine=str(a.engine.resolve(strict=True));root=ROOT/'runs';root.mkdir(exist_ok=True)
+    try: requested,source=server_choice(a.server,os.environ)
+    except ValueError as exc:p.error(str(exc))
+    if os.getenv('FLUTTER_GPU_NV12','auto').strip().lower() not in ('auto','1','0'):
+        p.error('FLUTTER_GPU_NV12 must be auto, 0 or 1')
+    os.environ['FLUTTER_GPU_NV12']=os.getenv('FLUTTER_GPU_NV12','auto').strip().lower()
+    if os.getenv('FLUTTER_GPU_COMPACT','0') not in ('0','1'):
+        p.error('FLUTTER_GPU_COMPACT must be 0 or 1')
+    print(f'HTTP request = {requested} ({source}), port = {a.port}, GPU NV12 = {os.environ["FLUTTER_GPU_NV12"]}, compact = {os.environ.get("FLUTTER_GPU_COMPACT","0")}',flush=True)
     NATIVE.update({'enabled':a.native_observation,'width':a.native_width,'height':a.native_height,
                    'fps':a.native_fps,'color':a.native_color,'neural_gain':a.native_neural_gain,'format':a.native_format,
                    'quality':a.native_quality,'supersample':a.native_supersample})
-    listing=subprocess.run([engine,'--list-adapters'],cwd=ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,encoding='utf-8',errors='replace')
+    listing=subprocess.run([engine,'--limits'],cwd=ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,encoding='utf-8',errors='replace')
     print(listing.stdout,flush=True)
     if listing.returncode:raise RuntimeError('GPU enumeration failed')
     found=parse_adapters(listing.stdout)
@@ -1027,16 +1268,44 @@ def main():
     if a.intervention_tick is None and (initial['perturb']=='none' or (initial['ticks'] and initial['ticks']<initial['intervention_tick'])):initial['intervention_tick']=0
     validate(initial,found)
     m=Manager(engine,found,initial,root,a.videos_dir)
-    try:server=ThreadingHTTPServer(('127.0.0.1',a.port),Handler)
-    except OSError:server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
-    server.manager=m;url=f'http://127.0.0.1:{server.server_port}/';print('FLUTTER manager:',url,'\nKeep terminal open; Ctrl+C shuts down all services.',flush=True)
-    if a.auto_start:m.start(initial)
-    if not a.no_browser:
-        try:webbrowser.open(url)
-        except Exception:pass
-    try:server.serve_forever()
+    m.adapter_limits=parse_adapter_limits(listing.stdout)
+    if NATIVE['enabled']:
+        adapter=found[choose_adapters(found,None if initial['adapters']=='auto' else initial['adapters'])[0]][2]
+        # Only suppress irrelevant probes when every hardware adapter has a known vendor.
+        inventory=[adapter_vendor(v[2]) for v in found.values() if v[0] in ('DiscreteGpu','IntegratedGpu','VirtualGpu')]
+        detected=set(inventory) if inventory and all(inventory) else None
+        video_prefer_vendor(adapter_vendor(adapter) or ('videotoolbox' if sys.platform=='darwin' else None), detected, qualify_nv12=os.environ.get('FLUTTER_GPU_NV12','auto')!='0')
+        report=video_report()
+        print('Live video:',json.dumps(report if os.environ.get('FLUTTER_VERBOSE')=='1' else {
+            'selected':report.get('selected',{}),'checks':{k:v.get('status') for k,v in report.get('checks',{}).items()}
+        }),flush=True)
+    edge=None;server=None
+    try:
+        server,edge,m.http_info=open_http(engine,a.port,requested,source)
+        server.manager=m
+        m.http_backend=m.http_info['active']
+        if edge:
+            # Exit deliberately if the front end dies. Never leave an unreachable simulation.
+            def supervise():
+                edge.process.wait()
+                server.shutdown()
+            threading.Thread(target=supervise,daemon=True).start()
+        if edge:print(f'Private manager: 127.0.0.1:{server.server_port}',flush=True)
+        url=f'http://127.0.0.1:{edge.port if edge else server.server_port}/'
+        print('FLUTTER manager:',url,'(Axum HTTP edge)' if edge else '(Python HTTP)', '\nKeep terminal open; Ctrl+C shuts down all services.',flush=True)
+        if a.auto_start:m.start(initial)
+        if not a.no_browser:
+            try:webbrowser.open(url)
+            except Exception:pass
+        server.serve_forever()
+        if edge:raise RuntimeError(f'Axum exited with code {edge.process.returncode}. Stopping manager.')
     except KeyboardInterrupt:print('\nStopping FLUTTER.',flush=True)
-    finally:m.close();server.server_close()
+    except (OSError,RuntimeError,ValueError) as exc:
+        print(f'FLUTTER: {exc}',file=sys.stderr,flush=True);return 1
+    finally:
+        if edge:edge.close()
+        m.close()
+        if server:server.server_close()
     return 0
 if __name__=='__main__':
     sys.modules.setdefault('launch',sys.modules[__name__]);sys.exit(main())

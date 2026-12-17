@@ -1,18 +1,8 @@
-// GPU-resident render projection: FLUTTER authoritative live-cell ABI -> renderer Cell ABI.
-//
-// This is deliberately a read-only projection. It consumes the same 80/96-byte per-slot
-// `live` buffer that FLUTTER's existing observation path packs with live.wgsl, and writes
-// Yannik's 64-byte renderer Cell. No authoritative simulation buffer is modified, and no
-// per-cell data is read back to the CPU.
-//
-// Wire layout (u32 words per slot, from live.wgsl):
-//   0 alive, 1 birth, 2 founder, 3 x(bits), 4 y(bits), 5 vx(bits), 6 vy(bits),
-//   7 energy, 8 age, 9 generation, 10 last action, 11 reserved,
-//   12..19 h[0..7] (f32 bits), 20..23 optional signed 8-bit identity lanes.
-
+// Read-only direct projection of the authoritative FLUTTER cell ABI.
+// Identity quantization deliberately matches live.wgsl for visual parity.
 struct ProjectParams {
     cap: u32,
-    live_words: u32,
+    identity_offset: u32,
     color_mode: u32,
     neural_gain: u32,   // bits of f32
     grid: u32,
@@ -34,9 +24,8 @@ struct Cell {
 };
 
 @group(0) @binding(0) var<uniform> p: ProjectParams;
-@group(0) @binding(1) var<storage, read> live: array<u32>;
+@group(0) @binding(1) var<storage, read> cell_words: array<u32>;
 @group(0) @binding(2) var<storage, read_write> cells: array<Cell>;
-@group(0) @binding(3) var<storage, read> cell_words: array<u32>;
 
 const ALIVE_BIT: u32 = 0x01000000u;
 
@@ -81,36 +70,31 @@ fn hsl_fixed(hue_turns: f32) -> vec3<f32> {
     return vec3<f32>(f0, f8, f4);
 }
 
-fn signed_byte(word: u32, lane: u32) -> f32 {
-    let q = i32((word >> (lane * 8u)) & 255u);
-    let s = select(q, q - 256, q >= 128);
-    return f32(s) / 127.0;
-}
-
 @compute @workgroup_size(64)
 fn project(@builtin(global_invocation_id) gid: vec3<u32>) {
     let id = gid.x;
     if (id >= p.cap) { return; }
-    let a = id * p.live_words;
+    let a = id * p.cell_stride_words;
 
-    let alive = live[a];
-    let founder = live[a + 2u];
-    let energy_units = f32(live[a + 7u]);
-    let generation = live[a + 9u];
-    let x = bitcast<f32>(live[a + 3u]);
-    let y = bitcast<f32>(live[a + 4u]);
-    let vx = bitcast<f32>(live[a + 5u]);
-    let vy = bitcast<f32>(live[a + 6u]);
+    let alive = cell_words[a + 5u];
+    // No render or picking path consumes a dead slot's remaining fields.
+    // Clear its alive bit even if it was live in the previous projection.
+    if (alive == 0u) { cells[id].flags_color = 0u; return; }
+    let founder = cell_words[a + 6u];
+    let energy_units = f32(cell_words[a + 4u]);
+    let generation = cell_words[a + 8u];
+    let x = bitcast<f32>(cell_words[a + 0u]);
+    let y = bitcast<f32>(cell_words[a + 1u]);
+    let vx = bitcast<f32>(cell_words[a + 2u]);
+    let vy = bitcast<f32>(cell_words[a + 3u]);
 
     var h: array<f32, 8>;
     var identity_state: array<f32, 16>;
-    for (var k = 0u; k < 8u; k++) { h[k] = bitcast<f32>(live[a + 12u + k]); }
-    if (p.live_words >= 24u) {
-        for (var k = 0u; k < 4u; k++) {
-            let w = live[a + 20u + k];
-            for (var lane = 0u; lane < 4u; lane++) {
-                identity_state[k * 4u + lane] = signed_byte(w, lane);
-            }
+    for (var k = 0u; k < 8u; k++) { h[k] = bitcast<f32>(cell_words[a + 12u + k]); }
+    if (p.color_mode == 2u && p.identity_offset != 0u) {
+        for (var k = 0u; k < 16u; k++) {
+            let v = bitcast<f32>(cell_words[a + p.identity_offset + k]);
+            identity_state[k] = f32(i32(clamp(v, -1.0, 1.0) * 127.0)) / 127.0;
         }
     }
 
@@ -133,7 +117,7 @@ fn project(@builtin(global_invocation_id) gid: vec3<u32>) {
         let val = clamp(0.42 + 0.28 * sat + 0.18 * clamp(energy_units / 4096.0, 0.0, 1.0)
                         + 0.35 * activity, 0.26, 1.0);
         rgb = hue_rgb(hue, sat, val);
-    } else if (p.color_mode == 2u && p.live_words >= 24u) {
+    } else if (p.color_mode == 2u && p.identity_offset != 0u) {
         // `identityColorInto`: the 16-lane learned identity projection.
         let c1 = clamp(0.6 * (0.7071 * identity_state[0] - 0.5 * identity_state[2] + 0.5 * identity_state[3] + 0.5 * identity_state[4]
                     - 0.5 * identity_state[5] + 0.7071 * identity_state[7] + 0.35 * identity_state[8] - 0.35 * identity_state[9]
@@ -152,7 +136,7 @@ fn project(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (p.color_mode == 5u) {
         rgb = hsl_fixed(fract(atan2(vy, vx) / 6.2831853 + 1.0));
     } else if (p.color_mode == 6u) {
-        rgb = hsl_fixed((220.0 - 180.0 * clamp(f32(live[a + 8u]) / 3000.0, 0.0, 1.0)) / 360.0);
+        rgb = hsl_fixed((220.0 - 180.0 * clamp(f32(cell_words[a + 9u]) / 3000.0, 0.0, 1.0)) / 360.0);
     } else if (p.color_mode == 7u) {
         rgb = vec3<f32>(0.58, 0.77, 0.78);
     } else if (p.color_mode == 8u) {
@@ -165,16 +149,16 @@ fn project(@builtin(global_invocation_id) gid: vec3<u32>) {
     cell.vel = vec2<f32>(vx, vy);
     cell.polarity = vec2<f32>(0.0);
     cell.energy = energy;
-    cell.age = f32(live[a + 8u]);
+    cell.age = f32(cell_words[a + 9u]);
     // Keep the original activity word; two previously unused render-only words hold
     // a signed activation signature for contrast. No genome, simulation or FLV layout changes.
     cell.hidden_packed = array<u32, 4>(bitcast<u32>(activity),
         pack4x8snorm(clamp(vec4<f32>(h[0], h[1], h[2], h[3]), vec4<f32>(-1.0), vec4<f32>(1.0))),
         pack4x8snorm(clamp(vec4<f32>(h[4], h[5], h[6], h[7]), vec4<f32>(-1.0), vec4<f32>(1.0))), 0u);
     // Preserve identity for picking from the exact projected frame.
-    cell.traits_packed = array<u32, 2>(live[a + 1u], generation);
+    cell.traits_packed = array<u32, 2>(cell_words[a + 7u], generation);
     cell.lineage_id = founder;
     let color = pack_rgb(rgb);
-    cell.flags_color = select(color, color | ALIVE_BIT, alive != 0u);
+    cell.flags_color = color | ALIVE_BIT;
     cells[id] = cell;
 }

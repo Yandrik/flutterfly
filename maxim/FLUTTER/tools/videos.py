@@ -5,6 +5,7 @@ interactive FLV/FLF streams remain latest-only. Browser RGBA is accepted in orde
 """
 from collections import deque
 from pathlib import Path
+from ffmpeg_runtime import ffmpeg_path
 import json, os, re, secrets, shutil, socket, struct, subprocess, threading, time
 
 MAX_QUEUE=8
@@ -159,7 +160,7 @@ class Mp4Encoder:
 class VideoManager:
     def __init__(self,manager,directory,engine_args,stop_process,cwd):
         self.manager=manager;self.dir=Path(directory);self.engine_args=engine_args;self.stop_process=stop_process;self.cwd=cwd
-        self.ffmpeg=shutil.which('ffmpeg');self.cv=threading.Condition();self.jobs={};self.queue=deque();self.closed=False
+        self.ffmpeg=ffmpeg_path();self.cv=threading.Condition();self.jobs={};self.queue=deque();self.closed=False
         self.cleanup();self.thread=threading.Thread(target=self.worker,daemon=True,name='flutter-videos');self.thread.start()
     def cleanup(self):
         if not self.dir.exists():return

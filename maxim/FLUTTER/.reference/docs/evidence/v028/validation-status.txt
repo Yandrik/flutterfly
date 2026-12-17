@@ -1,1 +1,0 @@
-Portable suite passed. Manager test timeout after first pass, second test incomplete. No native Cargo or hardware GPU available. Candidate native compile, exact replay and timing pending.

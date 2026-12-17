@@ -4,7 +4,7 @@ These do not compile or execute WGSL; cargo test and no-op GPU validation do tha
 import math,random,re,struct
 from pathlib import Path
 root=Path(__file__).resolve().parent.parent
-shader=(root/'src/sim.wgsl').read_text(); host=(root/'src/main.rs').read_text()
+shader=(root/'src/sim.wgsl').read_text(); host=(root/'src/engine.rs').read_text()
 expected={'F':16,'I':51,'H':64,'O':18,'P':8594}
 for k,n in expected.items():
     assert re.search(rf'const {k}: u32 = {n}u;',shader)

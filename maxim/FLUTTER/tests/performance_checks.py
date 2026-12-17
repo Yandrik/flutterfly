@@ -26,7 +26,7 @@ class Performance(unittest.TestCase):
             out=b.resolve_config(args(config=path,worlds=3),FOUND,0);self.assertEqual((out['genome_seed'],out['spatial_seed'],out['experiment_mode']),(100,200,0))
     def test_split_dispatch(self):
         src=(ROOT/'src/sim.wgsl').read_text(encoding='utf8')
-        host=(ROOT/'src/main.rs').read_text(encoding='utf8')
+        host=(ROOT/'src/engine.rs').read_text(encoding='utf8')
         for v in ('spawn16','stripe-fast','stripe-shard-test'):
             self.assertIn('k=lane;k<P;k+=16u', k.generate(src,v))
             self.assertIn('PHASES[i] == "spawn" && !o.banked()', k.host_variant(host,v))
@@ -34,7 +34,7 @@ class Performance(unittest.TestCase):
             self.assertEqual(sorted(i for lane in range(16) for i in range(lane,count,16)),list(range(count)))
 
     def test_stripe_copy_dispatch(self):
-        src=(ROOT/'src/sim.wgsl').read_text(encoding='utf8');host=(ROOT/'src/main.rs').read_text(encoding='utf8')
+        src=(ROOT/'src/sim.wgsl').read_text(encoding='utf8');host=(ROOT/'src/engine.rs').read_text(encoding='utf8')
         for lanes in (4,8,16,32):
             v=f'stripe-copy{lanes}';s=k.generate(src,v);h=k.host_variant(host,v)
             self.assertIn('cfg.controller_mode!=2u && (cfg.controller_mode!=0u || cfg.mutation_rate==0.0)',s)
@@ -69,7 +69,7 @@ class Performance(unittest.TestCase):
             a=Path(td)/'a';z=Path(td)/'z';a.write_bytes(b'FLCP01'+struct.pack('<I',96)+b'{"build":1}'+payload+b'0'*8);z.write_bytes(b'FLCP01'+struct.pack('<I',96)+b'{"build":"different"}'+payload+b'1'*8)
             self.assertEqual(b.checkpoint_payload(a,c),b.checkpoint_payload(z,c));z.write_bytes(z.read_bytes()[:-9]+b'\x99'+b'1'*8);self.assertNotEqual(b.checkpoint_payload(a,c),b.checkpoint_payload(z,c))
     def test_candidate_generation(self):
-        s=(ROOT/'src/sim.wgsl').read_text();variants=[k.generate(s,v) for v in k.VARIANTS];self.assertEqual(len(set(zip(variants,[k.host_variant((ROOT/'src/main.rs').read_text(encoding='utf8'),v) for v in k.VARIANTS]))),len(k.VARIANTS));self.assertTrue(all(v!=s for v in variants));self.assertIn('bitcast<u32>(v)&(g-1u)',variants[0]);self.assertIn('stencil_sample(st,c,stride)',variants[1]);self.assertIn('q+=4u',variants[2]);self.assertEqual(variants[3].count('&acc[acc_index('),37)
+        s=(ROOT/'src/sim.wgsl').read_text();variants=[k.generate(s,v) for v in k.VARIANTS];self.assertEqual(len(set(zip(variants,[k.host_variant((ROOT/'src/engine.rs').read_text(encoding='utf8'),v) for v in k.VARIANTS]))),len(k.VARIANTS));self.assertTrue(all(v!=s for v in variants));self.assertIn('bitcast<u32>(v)&(g-1u)',variants[0]);self.assertIn('stencil_sample(st,c,stride)',variants[1]);self.assertIn('q+=4u',variants[2]);self.assertEqual(variants[3].count('&acc[acc_index('),37)
         for g in range(1,1025):
             for x in (-1025,-17,-1,0,1,g-1,g,g+1,1025):self.assertEqual((x&(g-1)) if not g&(g-1) else x%g,x%g)
         for n in (1,8,16,32,51,64):self.assertEqual([q+i for q in range(0,n-n%4,4) for i in range(4)]+list(range(n-n%4,n)),list(range(n)))

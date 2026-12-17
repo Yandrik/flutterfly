@@ -1,8 +1,10 @@
-"""Real Vulkan regression suite. Run after the locked MSVC release build."""
+"""Real native GPU regression suite. Run after the locked native release build."""
 import json, subprocess, tempfile, sys, hashlib
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-EXE=ROOT/'target/x86_64-pc-windows-msvc/release/flutter-wgpu.exe'
+sys.path.insert(0,str(ROOT/'tools'))
+from engine_runtime import default_engine
+EXE=default_engine()
 
 def main(root):
     rows={}

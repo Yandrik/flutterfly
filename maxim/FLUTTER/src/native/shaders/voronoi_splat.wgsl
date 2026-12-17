@@ -80,6 +80,7 @@ struct Cell {
 @group(0) @binding(1) var<storage, read> cells: array<Cell>;
 // Adhesion values and polarity bias every cell showed on the last tick (4 x snorm8).
 @group(0) @binding(2) var<storage, read> adhesion: array<u32>;
+@group(0) @binding(3) var<storage, read> visible_slots: array<u32>;
 
 const ALIVE_BIT: u32 = 0x01000000u;
 // Instance layout: instance = (image_y * IMAGE_STRIDE + image_x) * max_cells + slot.
@@ -99,11 +100,8 @@ fn image_offset(delta: f32, k: u32) -> f32 {
 }
 
 fn quad_corner(vi: u32) -> vec2<f32> {
-    // Triangles 0-1-2 and 2-1-3 of the corner set (x = bit 0, y = bit 1).
-    let idx = select(vi, vi - 2u, vi >= 3u);
-    let c = select(idx, 1u, vi == 4u);
-    let k = select(c, 2u, vi == 3u);
-    return vec2<f32>(f32(k & 1u), f32(k >> 1u)) * 2.0 - 1.0;
+    // Four-vertex strip: same two triangles, no duplicate vertex invocations.
+    return vec2<f32>(f32(vi & 1u), f32(vi >> 1u)) * 2.0 - 1.0;
 }
 
 const MODE_ADHESION: u32 = 3u;
@@ -148,8 +146,15 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -
     out.color = vec3<f32>(0.0);
     out.id = 0u;
 
-    let slot = inst % u.max_cells;
-    let image = inst / u.max_cells;
+    var slot = inst % u.max_cells;
+    var image = inst / u.max_cells;
+    // Zero means direct draw. Compact instances preserve image and slot order.
+    if (u._pad_style0 != 0u) {
+        let count = max(1u,visible_slots[0]);
+        slot = visible_slots[1u + inst % count];
+        let tile = inst / count;
+        image = (tile / u._pad_style0) * IMAGE_STRIDE + tile % u._pad_style0;
+    }
     if ((cells[slot].flags_color & ALIVE_BIT) == 0u) {
         return out;
     }
@@ -160,7 +165,15 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -
         image_offset(delta.x, image % IMAGE_STRIDE),
         image_offset(delta.y, image / IMAGE_STRIDE),
     );
-    let radius = u.splat_radius_cells * u.cell_diameter_texels * ppw;
+    // Flutter's overview fill needs the nearest-site map to cover whole cells,
+    // not just the smaller optical border radius. All sites use one shared
+    // radius, so the depth comparison remains a true nearest-centre comparison.
+    let footprint = min(u.mean_spacing, 2.0 * u.splat_radius_cells * u.cell_diameter_texels)
+        * ppw / u.px_scale;
+    let fill_active = u.flutter_optics != 0u && 1.0 - smoothstep(6.0, 14.0, footprint) > 0.001;
+    let site_radius = max(u.splat_radius_cells * u.cell_diameter_texels,
+        select(0.0, 1.5 * u.mean_spacing, fill_active));
+    let radius = site_radius * ppw;
     let half_vp = 0.5 * u.viewport;
     if (!all(abs(d_px) <= half_vp + radius)) {
         return out;

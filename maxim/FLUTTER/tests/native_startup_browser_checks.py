@@ -36,6 +36,15 @@ with sync_playwright() as pw:
     page=browser.new_page(viewport={'width':1500,'height':950});page.set_default_timeout(10000);errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
     page.set_content(html.replace('<script>',stub+'<script>',1),wait_until='domcontentloaded')
     page.wait_for_function("document.querySelector('#c_seed') && !document.querySelector('#start').disabled")
+    # No blanket warning for a 512^2 world; actual adapter limits govern warnings.
+    page.evaluate("""()=>{meta.auto_adapters=[0,0,0];meta.adapter_limits={0:{name:'Mock GPU',backend:'Vulkan',binding:2147483647,buffer:4294967296}};meta.video_hardware={ffmpeg:null,checks:{av1_nvenc:{status:'FFmpeg unavailable'}},selected:{}};FlutterNative.sync();}""")
+    page.wait_for_function("$('streamFFmpeg').textContent==='Unavailable'")
+    assert 'FFmpeg unavailable' in page.locator('#streamReason').text_content()
+    assert 'Mock GPU' in page.locator('#streamGPU').text_content()
+    result=page.evaluate("""()=>{const before=form();apply({...before,grid:512});const normal=$('warning').textContent;meta.adapter_limits[0].binding=1024;estimate();const limited=$('warning').textContent;meta.adapter_limits[0].binding=2147483647;apply(before);return [normal,limited]}""")
+    assert not result[0] and 'Mock GPU' in result[1],result
+    defaults=page.evaluate("()=>({color:$('color').value,edge:$('edgeMode').value,fps:$('nativeFps').value})")
+    assert defaults=={'color':'identity','edge':'lineage','fps':'60'},defaults
     # Balanced is the default. The estimate reacts to manual inputs without
     # correcting or changing those inputs, and global randomization is undoable.
     gauge=page.evaluate("""()=>{const before=form();apply({...before,supply:0,ambient:0});const harsh=$('survivalValue').textContent,low=Number($('survivalMeter').getAttribute('aria-valuenow'));apply({...form(),ambient:12});const high=Number($('survivalMeter').getAttribute('aria-valuenow'));apply(before);const c=form();$('randomizeEnvironment').click();const b=form();$('undoEnvironment').click();return {mode:$('randomizationMode').value,harsh,low,high,unchanged:JSON.stringify(c)===JSON.stringify(form()),sameLifecycle:Boolean(c.turnover_rate)===Boolean(b.turnover_rate),sameController:c.controller_mode===b.controller_mode,note:$('survivalNote').textContent}}""")
@@ -43,13 +52,32 @@ with sync_playwright() as pw:
     page.evaluate("()=>{apply({...form(),experiment_mode:1,perturb:'none',grid:128,initial:625,capacity:5000});$('rendererMode').value='native';$('start').click();}")
     page.wait_for_function("document.querySelector('.native-waiting .native-frame') && mock.viewers.some(x=>x.active)")
     assert page.evaluate("()=>last===null && $('empty').hidden && mock.analysis===0 && mock.live===0 && mock.starts.length===1")
+    # Stable server state must not rewrite select values or option attributes.
+    writes=page.evaluate("""()=>{
+      const targets=new Set(['color','edgeMode','field','nativeFps','streamPreference','nativeSize','nativeOptics','rendererMode','viewMode','layout']);
+      const records=[],restore=[];
+      for(const [proto,keys] of [[HTMLSelectElement.prototype,['value','disabled']],[HTMLOptionElement.prototype,['disabled','textContent']]])for(const key of keys){
+        const d=Object.getOwnPropertyDescriptor(proto,key);if(!d?.set)continue;
+        Object.defineProperty(proto,key,{...d,set(v){const id=this.tagName==='SELECT'?this.id:this.closest('select')?.id;if(targets.has(id))records.push([id,key,v]);return d.set.call(this,v);}});restore.push(()=>Object.defineProperty(proto,key,d));
+      }
+      try{for(let i=0;i<10;i++)acceptStatus(mock.status);}finally{restore.forEach(f=>f());}return records;
+    }""")
+    assert writes==[],writes
     page.evaluate('mock.ready=true')
     page.wait_for_function("FlutterNative.frame(0)?.protocol.tick===10")
     assert page.evaluate("()=>[...panels[0].nativeCanvas.getContext('2d').getImageData(0,0,1,1).data].join(',')==='23,140,210,255' && !panels[0].c.parentElement.classList.contains('native-waiting') && last===null")
     page.wait_for_function("$('renderRows').textContent.includes('FPS / cap') && $('renderRows').textContent.includes('32 × 16')")
     diag=page.evaluate("""()=>{const dl=$('renderRows'),panel=$('renderDiagnostics'),rail=$('readoutRail'),rows=Object.fromEntries([...dl.querySelectorAll('dt')].map((el,i)=>[el.textContent,dl.children[2*i+1].textContent]));return {rows,atBottom:rail.lastElementChild===panel,below:panel.getBoundingClientRect().top>=$('metrics').getBoundingClientRect().bottom,old:!!document.querySelector('.view-controls #nativeStats'),status:$('nativeStats').textContent}}""")
-    assert diag['atBottom'] and not diag['old'] and diag['rows']['FPS / cap'].endswith('/ 30') and diag['rows']['GPU render']=='—' and diag['rows']['Codec']=='RGBA' and diag['rows']['Image tick']=='10',diag
-    page.wait_for_function("$('renderRows').querySelector('dd').textContent.startsWith('0.0 /')",timeout=5000)
+    assert diag['atBottom'] and not diag['old'] and diag['rows']['FPS / cap'].endswith('/ 60') and diag['rows']['GPU render']=='—' and diag['rows']['Codec']=='RGBA' and diag['rows']['Image tick']=='10',diag
+    page.wait_for_function("[...$('renderRows').querySelectorAll('dd')].some(e=>e.textContent.startsWith('0.0 /'))",timeout=5000)
+    # Bounds are a transparent overlay over the real native image, not an opaque canvas.
+    page.evaluate("()=>{$('worldBoundary').checked=true;$('worldBoundary').dispatchEvent(new Event('change'));}")
+    assert page.evaluate("()=>{const b=panels[0].nativeBoundary;return !b.hidden&&getComputedStyle(b).backgroundColor==='rgba(0, 0, 0, 0)'&&[...b.getContext('2d').getImageData(1,1,1,1).data][3]===0}")
+    assert page.locator('#followCell,#analysisNow,[data-mirror=followCell],[data-mirror=analysisNow]').count()==0
+    page.evaluate("()=>{$('worldBoundary').checked=false;$('worldBoundary').dispatchEvent(new Event('change'));mock.status.telemetry={tick:100,active_seconds:2};acceptStatus(mock.status);}")
+    page.wait_for_timeout(350)
+    page.evaluate("()=>{mock.status.telemetry={tick:220,active_seconds:3};acceptStatus(mock.status);}")
+    page.wait_for_function("()=>{const d=$('renderRows');return [...d.querySelectorAll('dt')].some(e=>e.textContent==='Sim TPS'&&e.nextElementSibling.textContent==='120.0')}")
     # A fixed camera and reference density must retain core geometry through population collapse.
     optical=page.evaluate("""()=>{const point={slot:0,born:0,x:64,y:64,vx:.02,vy:0,energy:2048,founder:1,hidden:[0,0,0,0,0,0,0,0]},f={tick:10,grid:128,alpha:1,worlds:[[point,...Array.from({length:99},(_,i)=>({...point,slot:i+1,x:10+i%10,y:10+Math.floor(i/10)}))]]},style=readStyle(),config={initial:625};const cam={x:.5,y:.5,z:4};function core(rows){const p=buildInstances({...f,worlds:[rows]},0,cam,style,640,640,{config});for(let i=0;i<p.settings.coreData.length;i+=8){const a=p.settings.coreData;if(a[i]===.5&&a[i+1]===.5&&a[i+7]===0)return a[i+6];}return null;}return {many:core(f.worlds[0]),few:core([point])};}""")
     assert optical['many'] is not None and optical['many']==optical['few'],optical

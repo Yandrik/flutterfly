@@ -85,6 +85,7 @@ class NativePresentationTests(unittest.TestCase):
         self.assertIn('--native-neural-gain',args)
         self.assertIn('10.0',args)
         manager=launch.Manager.__new__(launch.Manager)
+        manager.stream=None
         manager.command=threading.Lock();manager.lock=threading.RLock();manager.out=Path(self.tmp.name)
         manager.state={'phase':'paused','run':'run-a','config':{'grid':32},'native_observation':True,
                        'native_presentation':presentation,'native_control_sequence':1,'native_pick_sequence':0}

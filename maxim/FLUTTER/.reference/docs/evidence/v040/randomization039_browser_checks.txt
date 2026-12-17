@@ -1,1 +1,0 @@
-PASS: actual Population randomization changes inherited settings, both normal inheritance modes, undo, static landscape stored values, global genome protection and per-field policy labels.

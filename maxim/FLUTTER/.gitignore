@@ -52,11 +52,14 @@ Desktop.ini
 /campaigns/
 /profiles/
 /exports/
-/reference/target/
-/reference/out*/
 /node_modules/
 /web/node_modules/
 /playwright-report/
 /test-results/
 # Captured UI evidence is opt-in; the regression writes this specific image.
 /docs/evidence/v037/observatory.png
+
+# Local chat exports, generated release overlays and benchmark output
+/HistoryLogs/
+/V[0-9][0-9][0-9]_OVERLAY.md
+/live-video-benchmark.json

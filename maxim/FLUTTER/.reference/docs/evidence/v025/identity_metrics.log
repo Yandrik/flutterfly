@@ -1,4 +1,0 @@
-PASS: identical, spatially segregated, mixed, single-cell and unavailable identity states; analytic pair distances.
-PASS: periodic clustering, membership persistence, slot reuse, aligned velocity, uniform/empty controls, lineage distance, smoothing
-PASS: sampled periodic neighbor identity and raw void coverage
-PASS: motion coherence colors distinguish aligned, opposed and sparse cells
